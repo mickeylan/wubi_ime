@@ -1,0 +1,27 @@
+[package]
+name = "wubi-tsf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "wubi_tsf"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+wubi-lex = { path = "../wubi-lex" }
+wubi-ime-core = { path = "../wubi-ime-core" }
+windows = { version = "0.61.3", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_TextServices",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# `#[implement]` expands to `::windows_core::...` paths, so the crate must be
+# a direct dependency as well.
+windows-core = "0.61.2"

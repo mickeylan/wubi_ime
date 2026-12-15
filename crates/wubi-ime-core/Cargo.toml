@@ -1,0 +1,12 @@
+[package]
+name = "wubi-ime-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "wubi_ime_core"
+path = "src/lib.rs"
+
+[dependencies]
+wubi-lex = { path = "../wubi-lex" }

@@ -1,0 +1,9 @@
+[package]
+name = "wubi-lex"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "wubi_lex"
+path = "src/lib.rs"
