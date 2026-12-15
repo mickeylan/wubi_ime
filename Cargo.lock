@@ -168,6 +168,14 @@ name = "wubi-lex"
 version = "0.1.0"
 
 [[package]]
+name = "wubi-settings"
+version = "0.1.0"
+dependencies = [
+ "windows",
+ "wubi-ime-core",
+]
+
+[[package]]
 name = "wubi-tsf"
 version = "0.1.0"
 dependencies = [

@@ -5,6 +5,7 @@ members = [
     "crates/wubi-ime-core",
     "crates/wubi-cli",
     "crates/wubi-tsf",
+    "crates/wubi-settings",
 ]
 
 [workspace.package]

@@ -1,14 +1,61 @@
-//! Process-wide YAML code-table loading for the text service.
+//! Process-wide YAML code-table loading for the text service, plus the
+//! mixed-input data read from the local Microsoft Pinyin lexicon.
 
+use crate::trace::trace;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
-use wubi_lex::Lexicon;
+use wubi_ime_core::Mix;
+use wubi_lex::{Lexicon, PinyinLexicon, ReverseIndex};
 
 static LEXICON: OnceLock<Result<Arc<Lexicon>, String>> = OnceLock::new();
+static MIX: OnceLock<Option<Arc<Mix>>> = OnceLock::new();
+
+/// The Microsoft Pinyin lexicon. It is read in place and never shipped.
+const PINYIN_FILE: &str = r"InputMethod\CHS\ChsPinyin.lex";
 
 /// Return the loaded lexicon, attempting the one-time load on first use.
 pub fn lexicon() -> Result<Arc<Lexicon>, String> {
     LEXICON.get_or_init(load).clone()
+}
+
+/// Mixed-input data if it has finished loading; `None` while loading or
+/// when the Pinyin lexicon is missing.
+pub fn mix_if_ready() -> Option<Arc<Mix>> {
+    MIX.get().cloned().flatten()
+}
+
+/// Start loading the mixed-input data on a background thread (about half a
+/// second), so the first key press does not wait for it.
+pub fn warm_mix() {
+    if MIX.get().is_none() {
+        let _ = std::thread::Builder::new()
+            .name("wubi-pinyin".into())
+            .spawn(|| {
+                MIX.get_or_init(load_mix);
+            });
+    }
+}
+
+fn load_mix() -> Option<Arc<Mix>> {
+    let lex = lexicon().ok()?;
+    let windir = std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into());
+    let path = PathBuf::from(windir).join(PINYIN_FILE);
+    let started = std::time::Instant::now();
+    let pinyin = match PinyinLexicon::open(&path) {
+        Ok(pinyin) => pinyin,
+        Err(error) => {
+            trace!("pinyin {} -> {error}", path.display());
+            return None;
+        }
+    };
+    let codes = ReverseIndex::new(&lex);
+    trace!(
+        "pinyin words={} codes={} in {:?}",
+        pinyin.len(),
+        codes.len(),
+        started.elapsed()
+    );
+    Some(Arc::new(Mix { pinyin, codes }))
 }
 
 fn load() -> Result<Arc<Lexicon>, String> {
@@ -57,10 +104,26 @@ fn load() -> Result<Arc<Lexicon>, String> {
 
 /// Directory containing this DLL (so an installed wubi_tsf.dll finds the
 /// wubi.yaml copied next to it, independent of the host process directory).
-fn dll_dir() -> Option<PathBuf> {
-    use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+pub(crate) fn dll_dir() -> Option<PathBuf> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HMODULE;
+    use windows::Win32::System::LibraryLoader::{
+        GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    };
+    // GetModuleFileNameW(None) would name the host executable, so look up the
+    // module that contains this function instead.
+    let mut module = HMODULE::default();
+    unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            PCWSTR(dll_dir as *const u16),
+            &mut module,
+        )
+        .ok()?;
+    }
     let mut buf = vec![0u16; 4096];
-    let len = unsafe { GetModuleFileNameW(None, &mut buf) } as usize;
+    let len = unsafe { GetModuleFileNameW(Some(module), &mut buf) } as usize;
     if len == 0 || len >= buf.len() {
         return None;
     }

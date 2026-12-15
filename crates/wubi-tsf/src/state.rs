@@ -1,22 +1,65 @@
 //! Shared mutable state of one activated text service.
 
 use crate::candidate_window::CandidateWindow;
+use crate::status_window::StatusWindow;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+use wubi_ime_core::punct::Punctuator;
 use wubi_ime_core::{Session, Settings};
 use windows::Win32::Foundation::RECT;
-use windows::Win32::UI::TextServices::{ITfComposition, ITfContext, ITfRange, ITfThreadMgr};
+use windows::Win32::UI::TextServices::{
+    ITfComposition, ITfContext, ITfKeyEventSink, ITfRange, ITfThreadMgr,
+};
 
 pub type SharedState = Arc<Mutex<State>>;
 
 pub struct State {
     pub tid: u32,
     pub thread_mgr: Option<ITfThreadMgr>,
+    /// The advised key sink, kept alive for the whole activation.
+    pub key_sink: Option<ITfKeyEventSink>,
     pub context: Option<ITfContext>,
+    /// Context watched by the text edit sink, with its `ITfSource` cookie.
+    pub edit_sink: Option<(ITfContext, u32)>,
     pub composition: Option<ITfComposition>,
     pub range: Option<ITfRange>,
     pub session: Session,
     pub anchor: Option<RECT>,
     pub candidate_window: CandidateWindow,
+    /// Chinese input mode; false passes every key to the application.
+    pub chinese: bool,
+    /// Chinese mode converts punctuation to full width.
+    pub full_width_punct: bool,
+    /// Full-width shape (全角): digits, space, Caps Lock letters and ASCII
+    /// symbols typed outside a composition become full-width forms.
+    pub full_shape: bool,
+    /// Shift+Space switches the shape. Off by default, as Microsoft's
+    /// `EnableFullHalfWidthSwitchKey` (default 0); the moon cell always works.
+    pub shape_key: bool,
+    /// Ctrl+. switches punctuation (Microsoft
+    /// `EnableChineseEnglishPunctuationSwitch`, default on).
+    pub punct_key: bool,
+    /// `.` and `:` right after a digit stay ASCII.
+    pub digit_punct: bool,
+    /// The status bar shows the emoji button.
+    pub emoji_button: bool,
+    pub punctuator: Punctuator,
+    /// Shift went down with no other key since; its release toggles the mode.
+    pub shift_pending: bool,
+    /// When the pending Shift went down; a release after 500 ms is ignored.
+    pub shift_since: Option<Instant>,
+    /// Last key-down event `(vk, lparam)`, so the OnTestKeyDown/OnKeyDown pair
+    /// of one press is counted once.
+    pub last_key: Option<(u16, isize)>,
+    /// The last key press typed a digit into the document.
+    pub typed_digit: bool,
+    /// The key before the current one typed a digit, so `.` and `:` stay ASCII.
+    pub after_digit: bool,
+    /// This thread has the focus, so the status bar is shown.
+    pub thread_focus: bool,
+    /// `ITfSource` cookie of the advised thread focus sink.
+    pub focus_cookie: Option<u32>,
+    pub status_window: StatusWindow,
 }
 
 impl State {
@@ -24,12 +67,30 @@ impl State {
         State {
             tid: 0,
             thread_mgr: None,
+            key_sink: None,
             context: None,
+            edit_sink: None,
             composition: None,
             range: None,
             session: Session::new(Settings::default()),
             anchor: None,
             candidate_window: CandidateWindow::new(),
+            chinese: true,
+            full_width_punct: true,
+            full_shape: false,
+            shape_key: false,
+            punct_key: true,
+            digit_punct: true,
+            emoji_button: true,
+            punctuator: Punctuator::new(),
+            shift_pending: false,
+            shift_since: None,
+            last_key: None,
+            typed_digit: false,
+            after_digit: false,
+            thread_focus: false,
+            focus_cookie: None,
+            status_window: StatusWindow::new(),
         }
     }
 }

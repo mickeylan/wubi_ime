@@ -7,6 +7,7 @@
 //! - `ITfTextInputProcessor` (activation, key sink registration)
 //! - `ITfKeyEventSink` (key filtering and candidate navigation)
 //! - `ITfCompositionSink` (external composition termination)
+//! - `ITfThreadFocusSink` (shows the status bar while the thread has focus)
 //! - `ITfEditSession` (composition text updates, commits, cancels)
 //!
 //! The lexicon comes from a YAML code table (`wubi.yaml`), located via
@@ -17,8 +18,12 @@
 mod candidate_window;
 mod engine;
 mod guids;
+mod learning_store;
 mod lexicon;
+mod settings_store;
 mod state;
+mod status_window;
+mod trace;
 
 use engine::{ClassFactory, TextService};
 use guids::CLSID_WUBI_TIP;
@@ -46,6 +51,10 @@ pub unsafe extern "system" fn DllGetClassObject(
     if rclsid.is_null() || riid.is_null() {
         return E_POINTER;
     }
+    trace::trace!(
+        "DllGetClassObject exe={:?}",
+        std::env::current_exe().unwrap_or_default()
+    );
     if *rclsid != CLSID_WUBI_TIP {
         return CLASS_E_CLASSNOTAVAILABLE;
     }

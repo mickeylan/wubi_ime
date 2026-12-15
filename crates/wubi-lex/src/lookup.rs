@@ -10,6 +10,9 @@ pub struct Candidate {
     /// True when the record's code has the same length as the query (the
     /// query matched the full code, including any `z` wildcards).
     pub exact: bool,
+    /// The word came from the pinyin table (mixed input); `code` then holds
+    /// its Wubi code for display (编码互查), or is empty when unknown.
+    pub pinyin: bool,
 }
 
 /// Why an input string is not a usable Wubi code.
@@ -124,6 +127,7 @@ impl Lexicon {
                 code: self.code(entry),
                 weight: entry.weight,
                 exact: entry.code_len as usize == code.len,
+                pinyin: false,
             };
             if candidate.exact {
                 exact.push(candidate);

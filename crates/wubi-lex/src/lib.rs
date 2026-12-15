@@ -24,9 +24,13 @@
 
 mod format;
 mod lookup;
+mod pinyin;
+mod reverse;
 mod yaml;
 
 pub use format::{
     build_lexicon, Entry, LexError, Lexicon, BUCKET_COUNT, FORMAT_VERSION, HEADER_SIZE, MAGIC,
 };
 pub use lookup::{normalize_code, Candidate, CodeError, NormalizedCode};
+pub use pinyin::{PinyinCandidate, PinyinLexicon};
+pub use reverse::ReverseIndex;

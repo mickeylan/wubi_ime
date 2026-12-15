@@ -3,7 +3,8 @@
 [CmdletBinding()]
 param(
     [string]$DllPath = "",
-    [string]$TablePath = ""
+    [string]$TablePath = "",
+    [string]$SettingsPath = ""
 )
 
 $ErrorActionPreference = 'Stop'
@@ -12,22 +13,20 @@ $Clsid = '{8e6f4b2c-0d71-4f5a-9b3e-6c2d8a1f5e90}'
 $ProfileGuid = '{c3a7e5d1-4b92-4e68-9a1f-7d2c6e8b0f34}'
 $LangId = '0x00000804'
 $TipName = 'Wubi IME Replica'
-$ProfileDescription = '五笔复刻'
+# Built from code points so the script stays ASCII: Windows PowerShell 5.1 reads BOM-less
+# UTF-8 scripts in the ANSI code page, which garbles CJK literals.
+$ProfileDescription = -join [char[]](0x4E94, 0x7B14, 0x590D, 0x523B)  # "Wubi Replica" in Chinese
+$ChineseLabel = -join [char[]](0x4E2D, 0x6587)  # "Chinese"
 $DllDescription = 'wubi_tsf.dll'
 $InstallDir = Join-Path $env:ProgramFiles 'WubiIME'
 
-# TSF categories used by the Microsoft Wubi TIP.
+# TSF categories for a plain in-process keyboard TIP. Do not copy the Microsoft Wubi
+# list: its TIPCAP_LOCALSERVER / DUALMODE / COMLESS entries make TSF activate the TIP
+# out of process (ChsIME.exe style), so an InprocServer32 DLL is never loaded.
 $Categories = @(
-    '{046B8C80-1647-40F7-9B21-B93B81AABC1B}',
-    '{13A016DF-560B-46CD-947A-4C3AF1E0E35D}',
-    '{25504FB4-7BAB-4BC1-9C69-CF81890F0EF5}',
-    '{34745C63-B2F0-4784-8B67-5E12C8701A31}',
-    '{364215D9-75BC-11D7-A6EF-00065B84435C}',
-    '{3AF314A2-D79F-4B1B-9992-15086D339B05}',
-    '{49D2F9CE-1F5E-11D7-A6D3-00065B84435C}',
-    '{49D2F9CF-1F5E-11D7-A6D3-00065B84435C}',
-    '{74769ee9-4a66-4f9d-90d6-bf8b7c3eb461}',
-    '{CCF05DD7-4A87-11D7-A6E2-00065B84435C}'
+    '{34745C63-B2F0-4784-8B67-5E12C8701A31}',  # GUID_TFCAT_TIP_KEYBOARD
+    '{13A016DF-560B-46CD-947A-4C3AF1E0E35D}',  # GUID_TFCAT_TIPCAP_IMMERSIVESUPPORT
+    '{25504FB4-7BAB-4BC1-9C69-CF81890F0EF5}'   # GUID_TFCAT_TIPCAP_SYSTRAYSUPPORT
 )
 
 function Assert-Administrator {
@@ -62,22 +61,47 @@ if (-not $DllPath) {
 if (-not $TablePath) {
     $TablePath = Join-Path $repoRoot 'data\wubi.yaml'
 }
+if (-not $SettingsPath) {
+    $SettingsPath = Join-Path $repoRoot 'target\release\wubi-settings.exe'
+}
 if (-not (Test-Path -LiteralPath $DllPath)) {
     throw "DLL not found: $DllPath (run: cargo build --release -p wubi-tsf --offline)"
 }
 if (-not (Test-Path -LiteralPath $TablePath)) {
     throw "Code table not found: $TablePath (generate it with: wubi import-lex <ChsWubiNew.lex> --out data\wubi.yaml)"
 }
+if (-not (Test-Path -LiteralPath $SettingsPath)) {
+    throw "Settings app not found: $SettingsPath (run: cargo build --release -p wubi-settings --offline)"
+}
 
 Write-Host "Installing $TipName"
 Write-Host "  DLL   : $DllPath"
 Write-Host "  Table : $TablePath"
+Write-Host "  Setup : $SettingsPath"
 Write-Host "  Target: $InstallDir"
+
+function Install-Binary {
+    param([string]$Source, [string]$Target)
+    try {
+        Copy-Item -LiteralPath $Source -Destination $Target -Force
+    } catch {
+        # A running app still has the old file loaded. A loaded image cannot be overwritten but
+        # can be renamed; the app keeps the old image and newly started apps load the new file.
+        $stale = "$Target.old-$(Get-Date -Format yyyyMMddHHmmss)"
+        Write-Host "  $(Split-Path -Leaf $Target) is in use; moving it aside to $(Split-Path -Leaf $stale)"
+        Move-Item -LiteralPath $Target -Destination $stale -Force
+        Copy-Item -LiteralPath $Source -Destination $Target -Force
+    }
+    Get-ChildItem -LiteralPath (Split-Path -Parent $Target) -Filter "$(Split-Path -Leaf $Target).old-*" |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+}
 
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 $installedDll = Join-Path $InstallDir 'wubi_tsf.dll'
 $installedTable = Join-Path $InstallDir 'wubi.yaml'
-Copy-Item -LiteralPath $DllPath -Destination $installedDll -Force
+Install-Binary $DllPath $installedDll
+# Opened by right-clicking the status bar; the DLL looks for it next to itself.
+Install-Binary $SettingsPath (Join-Path $InstallDir 'wubi-settings.exe')
 Copy-Item -LiteralPath $TablePath -Destination $installedTable -Force
 
 # COM in-proc server registration.
@@ -90,6 +114,12 @@ Set-ItemProperty -LiteralPath $inprocKey -Name 'ThreadingModel' -Value 'Apartmen
 # TSF TIP registration.
 $tipKey = "HKLM:\SOFTWARE\Microsoft\CTF\TIP\$Clsid"
 Set-KeyDefault $tipKey $TipName
+
+# Rebuild the category subtree so categories dropped by a newer version do not linger.
+$categoryBase = Join-Path $tipKey 'Category'
+if (Test-Path -LiteralPath $categoryBase) {
+    Remove-Item -LiteralPath $categoryBase -Recurse -Force
+}
 
 $categoryItem = Join-Path $tipKey 'Category\Item'
 Ensure-Key $categoryItem
@@ -112,7 +142,24 @@ Ensure-Key $profileKey
 Set-ItemProperty -LiteralPath $profileKey -Name 'Description' -Value $ProfileDescription
 Set-ItemProperty -LiteralPath $profileKey -Name 'Enable' -Value 1 -Type DWord
 
+# Add the profile to the current user's input method list (Win+Space). HKLM registration
+# alone only makes the TIP available; Windows switches only between profiles in this list.
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class WubiInputDll {
+    [DllImport("input.dll", CharSet = CharSet.Unicode)]
+    public static extern bool InstallLayoutOrTip(string psz, uint dwFlags);
+}
+'@
+$userProfile = "0804:$Clsid$ProfileGuid"
+if ([WubiInputDll]::InstallLayoutOrTip($userProfile, 0)) {
+    Write-Host "  Added $userProfile to the current user's input methods."
+} else {
+    Write-Warning "InstallLayoutOrTip($userProfile) failed; add '$ProfileDescription' in Windows Settings instead."
+}
+
 Write-Host 'Installed.'
-Write-Host 'Enable the keyboard in Windows Settings > Time & Language > Language > 中文 > Options > Keyboards'
+Write-Host "Enable the keyboard in Windows Settings > Time & Language > Language > $ChineseLabel > Options > Keyboards"
 Write-Host "look for '$ProfileDescription', then switch with Win+Space."
 Write-Host 'If it does not appear immediately, sign out and back in (or restart ctfmon.exe).'
