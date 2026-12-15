@@ -1,10 +1,11 @@
-# Installs the Wubi IME Replica text service (wubi_tsf.dll) for the current machine.
+# Installs the Mulong Wubi text service (wubi_tsf.dll) for the current machine.
 # Requires an elevated PowerShell session. No third-party software is installed or modified.
 [CmdletBinding()]
 param(
     [string]$DllPath = "",
     [string]$TablePath = "",
-    [string]$SettingsPath = ""
+    [string]$SettingsPath = "",
+    [string]$InstallDir = (Join-Path $env:ProgramFiles 'WubiIME')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -12,13 +13,12 @@ $ErrorActionPreference = 'Stop'
 $Clsid = '{8e6f4b2c-0d71-4f5a-9b3e-6c2d8a1f5e90}'
 $ProfileGuid = '{c3a7e5d1-4b92-4e68-9a1f-7d2c6e8b0f34}'
 $LangId = '0x00000804'
-$TipName = 'Wubi IME Replica'
 # Built from code points so the script stays ASCII: Windows PowerShell 5.1 reads BOM-less
 # UTF-8 scripts in the ANSI code page, which garbles CJK literals.
-$ProfileDescription = -join [char[]](0x4E94, 0x7B14, 0x590D, 0x523B)  # "Wubi Replica" in Chinese
+$TipName = -join [char[]](0x7267, 0x9F99, 0x4E94, 0x7B14)  # Mulong Wubi
+$ProfileDescription = $TipName
 $ChineseLabel = -join [char[]](0x4E2D, 0x6587)  # "Chinese"
 $DllDescription = 'wubi_tsf.dll'
-$InstallDir = Join-Path $env:ProgramFiles 'WubiIME'
 
 # TSF categories for a plain in-process keyboard TIP. Do not copy the Microsoft Wubi
 # list: its TIPCAP_LOCALSERVER / DUALMODE / COMLESS entries make TSF activate the TIP
@@ -55,6 +55,10 @@ function Ensure-Key {
 Assert-Administrator
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
+$RootChartPath = Join-Path $repoRoot 'assets\wubi-roots.jpg'
+$IconPath = Join-Path $repoRoot 'assets\mulong.ico'
+# Persist an absolute DLL path in COM registration, including for custom destinations.
+$InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
 if (-not $DllPath) {
     $DllPath = Join-Path $repoRoot 'target\release\wubi_tsf.dll'
 }
@@ -72,6 +76,12 @@ if (-not (Test-Path -LiteralPath $TablePath)) {
 }
 if (-not (Test-Path -LiteralPath $SettingsPath)) {
     throw "Settings app not found: $SettingsPath (run: cargo build --release -p wubi-settings --offline)"
+}
+if (-not (Test-Path -LiteralPath $RootChartPath -PathType Leaf)) {
+    throw "Root chart not found: $RootChartPath"
+}
+if (-not (Test-Path -LiteralPath $IconPath -PathType Leaf)) {
+    throw "Brand icon not found: $IconPath"
 }
 
 Write-Host "Installing $TipName"
@@ -99,14 +109,17 @@ function Install-Binary {
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 $installedDll = Join-Path $InstallDir 'wubi_tsf.dll'
 $installedTable = Join-Path $InstallDir 'wubi.yaml'
+$installedIcon = Join-Path $InstallDir 'mulong.ico'
 Install-Binary $DllPath $installedDll
 # Opened by right-clicking the status bar; the DLL looks for it next to itself.
 Install-Binary $SettingsPath (Join-Path $InstallDir 'wubi-settings.exe')
 Copy-Item -LiteralPath $TablePath -Destination $installedTable -Force
+Copy-Item -LiteralPath $RootChartPath -Destination (Join-Path $InstallDir 'wubi-roots.jpg') -Force
+Copy-Item -LiteralPath $IconPath -Destination $installedIcon -Force
 
 # COM in-proc server registration.
 $clsidKey = "HKLM:\SOFTWARE\Classes\CLSID\$Clsid"
-Set-KeyDefault $clsidKey 'Wubi IME Replica Text Service'
+Set-KeyDefault $clsidKey $TipName
 $inprocKey = Join-Path $clsidKey 'InprocServer32'
 Set-KeyDefault $inprocKey $installedDll
 Set-ItemProperty -LiteralPath $inprocKey -Name 'ThreadingModel' -Value 'Apartment'
@@ -141,6 +154,9 @@ $profileKey = Join-Path $languageKey $ProfileGuid
 Ensure-Key $profileKey
 Set-ItemProperty -LiteralPath $profileKey -Name 'Description' -Value $ProfileDescription
 Set-ItemProperty -LiteralPath $profileKey -Name 'Enable' -Value 1 -Type DWord
+# A standalone ICO uses index 0. The absolute installed path also supports custom directories.
+Set-ItemProperty -LiteralPath $profileKey -Name 'IconFile' -Value $installedIcon
+Set-ItemProperty -LiteralPath $profileKey -Name 'IconIndex' -Value 0 -Type DWord
 
 # Add the profile to the current user's input method list (Win+Space). HKLM registration
 # alone only makes the TIP available; Windows switches only between profiles in this list.
@@ -159,7 +175,7 @@ if ([WubiInputDll]::InstallLayoutOrTip($userProfile, 0)) {
     Write-Warning "InstallLayoutOrTip($userProfile) failed; add '$ProfileDescription' in Windows Settings instead."
 }
 
-Write-Host 'Installed.'
+Write-Host "Installed $TipName."
 Write-Host "Enable the keyboard in Windows Settings > Time & Language > Language > $ChineseLabel > Options > Keyboards"
 Write-Host "look for '$ProfileDescription', then switch with Win+Space."
 Write-Host 'If it does not appear immediately, sign out and back in (or restart ctfmon.exe).'

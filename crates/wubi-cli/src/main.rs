@@ -267,10 +267,7 @@ fn need<'a>(args: &'a [String], index: usize, flag: &str) -> Result<&'a str, Str
         .ok_or_else(|| format!("{flag} requires a value"))
 }
 
-fn load_lexicon(
-    table: Option<PathBuf>,
-    lex: Option<PathBuf>,
-) -> Result<(Lexicon, String), String> {
+fn load_lexicon(table: Option<PathBuf>, lex: Option<PathBuf>) -> Result<(Lexicon, String), String> {
     if let Some(path) = table {
         let lex = open_yaml(&path)?;
         return Ok((lex, path.display().to_string()));
@@ -306,7 +303,10 @@ fn load_lexicon(
             return Ok((lex, p.display().to_string()));
         }
     }
-    Err("no code table or lexicon file found (use --table PATH, --lex PATH or WUBI_TABLE)".to_string())
+    Err(
+        "no code table or lexicon file found (use --table PATH, --lex PATH or WUBI_TABLE)"
+            .to_string(),
+    )
 }
 
 fn open_lex(path: &Path) -> Result<Lexicon, String> {

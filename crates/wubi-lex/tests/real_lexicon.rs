@@ -63,7 +63,9 @@ fn old_lexicon_counts_and_samples() {
     // wildcard: second letter any key -> all 2-letter w? codes, includes 你 (wq)
     let wz = lex.lookup_exact("wz");
     assert!(!wz.is_empty());
-    assert!(wz.iter().all(|c| c.code.len() == 2 && c.code.starts_with('w')));
+    assert!(wz
+        .iter()
+        .all(|c| c.code.len() == 2 && c.code.starts_with('w')));
     assert!(wz.iter().any(|c| c.word == "你"));
 
     // invalid inputs
@@ -158,19 +160,23 @@ fn yaml_roundtrip_preserves_every_code_and_order() {
     }
     assert_eq!(roundtripped.len(), expected.len(), "same code set");
     for (code, words) in &expected {
-        assert_eq!(roundtripped.get(code), Some(words), "ranked words for {code}");
+        assert_eq!(
+            roundtripped.get(code),
+            Some(words),
+            "ranked words for {code}"
+        );
     }
-    assert_eq!(parsed.entry_count(), lex.entry_count(), "every record preserved");
+    assert_eq!(
+        parsed.entry_count(),
+        lex.entry_count(),
+        "every record preserved"
+    );
 
     // Exact-code lookups agree in ranked order. Wildcard queries can only be
     // compared as sets: YAML weights are assigned in document order, so
     // cross-code priority depends on the YAML line layout.
     for code in ["a", "aa", "q", "w", "g", "wq", "aawt", "aaaa"] {
-        let left: Vec<String> = lex
-            .lookup_exact(code)
-            .into_iter()
-            .map(|c| c.word)
-            .collect();
+        let left: Vec<String> = lex.lookup_exact(code).into_iter().map(|c| c.word).collect();
         let right: Vec<String> = parsed
             .lookup_exact(code)
             .into_iter()
@@ -179,7 +185,11 @@ fn yaml_roundtrip_preserves_every_code_and_order() {
         assert_eq!(right, left, "lookup_exact({code})");
     }
     let mut left_wz: Vec<String> = lex.lookup_exact("wz").into_iter().map(|c| c.word).collect();
-    let mut right_wz: Vec<String> = parsed.lookup_exact("wz").into_iter().map(|c| c.word).collect();
+    let mut right_wz: Vec<String> = parsed
+        .lookup_exact("wz")
+        .into_iter()
+        .map(|c| c.word)
+        .collect();
     left_wz.sort();
     right_wz.sort();
     assert_eq!(right_wz, left_wz, "wildcard word set");

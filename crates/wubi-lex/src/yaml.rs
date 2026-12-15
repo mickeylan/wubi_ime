@@ -166,8 +166,12 @@ impl Lexicon {
         }
         let mut out = String::with_capacity(self.entries.len() * 6);
         out.push_str("# Wubi code table (YAML)\n");
-        out.push_str("# format: `code: word1 word2 ...` or `code: [word1, word2]` or a block list\n");
-        out.push_str("# candidate order = priority (first = default); code letters a-y, length 1-4\n");
+        out.push_str(
+            "# format: `code: word1 word2 ...` or `code: [word1, word2]` or a block list\n",
+        );
+        out.push_str(
+            "# candidate order = priority (first = default); code letters a-y, length 1-4\n",
+        );
         for (code, mut words) in grouped {
             words.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             out.push_str(&code);
@@ -217,7 +221,10 @@ fn push_word(
 fn validate_code(key: &str, line_no: usize) -> Result<(Vec<u8>, String), LexError> {
     let key = key.trim();
     if key.starts_with('"') || key.starts_with('\'') {
-        return Err(line_err(line_no, "code keys must be plain, unquoted scalars"));
+        return Err(line_err(
+            line_no,
+            "code keys must be plain, unquoted scalars",
+        ));
     }
     let bytes = key.as_bytes();
     if bytes.is_empty() || bytes.len() > 4 {
@@ -481,8 +488,22 @@ fn quote_if_needed(word: &str) -> String {
             c.is_whitespace()
                 || matches!(
                     c,
-                    '#' | ':' | ',' | '[' | ']' | '{' | '}' | '"' | '\'' | '&' | '*' | '!' | '|'
-                        | '>' | '%' | '@' | '`'
+                    '#' | ':'
+                        | ','
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '"'
+                        | '\''
+                        | '&'
+                        | '*'
+                        | '!'
+                        | '|'
+                        | '>'
+                        | '%'
+                        | '@'
+                        | '`'
                 )
         });
     if !needs_quote {
@@ -565,8 +586,14 @@ mod tests {
         let back = Lexicon::from_yaml(&exported).unwrap();
         assert_eq!(back.entry_count(), lex.entry_count());
         assert_eq!(
-            back.lookup("aawt").iter().map(|c| c.word.clone()).collect::<Vec<_>>(),
-            lex.lookup("aawt").iter().map(|c| c.word.clone()).collect::<Vec<_>>()
+            back.lookup("aawt")
+                .iter()
+                .map(|c| c.word.clone())
+                .collect::<Vec<_>>(),
+            lex.lookup("aawt")
+                .iter()
+                .map(|c| c.word.clone())
+                .collect::<Vec<_>>()
         );
     }
 }

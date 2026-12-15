@@ -47,7 +47,8 @@ pub enum EnterAction {
 /// to match Microsoft's shipped defaults.
 #[derive(Clone, Debug)]
 pub struct Settings {
-    /// Maximum number of candidates shown and selectable.
+    /// Candidates shown per page, clamped to 1..=9 for digit selection.
+    /// This is not a cap on the retrievable candidate list.
     pub max_candidates: usize,
     /// Commit automatically when the fourth code letter yields an exact match.
     pub auto_finalize: bool,
@@ -114,11 +115,22 @@ impl Outcome {
     }
 }
 
+/// A selection held in the candidate area until the phrase is committed.
+struct Staged {
+    word: String,
+    input: String,
+    initials: String,
+    pinyin: bool,
+}
+
 /// Mutable input session for one text service / context.
 pub struct Session {
     settings: Settings,
     buffer: String,
     candidates: Vec<Candidate>,
+    /// Syllable initials aligned with `candidates`; empty for Wubi/unknown readings.
+    candidate_initials: Vec<String>,
+    staged: Vec<Staged>,
     selected: usize,
     composing: bool,
     /// The buffer holds literal English text instead of a code (librime
@@ -138,6 +150,8 @@ impl Session {
             settings,
             buffer: String::new(),
             candidates: Vec::new(),
+            candidate_initials: Vec::new(),
+            staged: Vec::new(),
             selected: 0,
             composing: false,
             inline_ascii: false,
@@ -174,8 +188,9 @@ impl Session {
 
     /// True when `letters` start some pinyin word and mixed input is on.
     fn pinyin_prefix(&self, letters: &str) -> bool {
-        self.active_mix()
-            .is_some_and(|mix| mix.pinyin.has_prefix(letters))
+        self.active_mix().is_some_and(|mix| {
+            mix.pinyin.has_prefix(letters) || !self.learning.phrases(letters).is_empty()
+        })
     }
 
     /// True when a `z` typed with no composition starts pinyin.
@@ -187,7 +202,9 @@ impl Session {
     /// mode has its own option, as in Microsoft Wubi (`Wubi Auto-finalize
     /// Enable` and `WubiAutoFinalizeForMixEnable`).
     fn auto_finalize_now(&self) -> bool {
-        if self.active_mix().is_some() {
+        if !self.staged.is_empty() {
+            false
+        } else if self.active_mix().is_some() {
             self.settings.auto_finalize_for_mix
         } else {
             self.settings.auto_finalize
@@ -198,16 +215,10 @@ impl Session {
         &self.settings
     }
 
-    /// Replace settings. If a composition is active the caller should call
-    /// [`Session::refresh`] with the lexicon to apply candidate-count changes.
+    /// Replace settings without discarding later pages. Call [`Session::refresh`]
+    /// with the lexicon when lookup/ranking options change.
     pub fn set_settings(&mut self, settings: Settings) {
         self.settings = settings;
-        if self.candidates.len() > self.settings.max_candidates {
-            self.candidates.truncate(self.settings.max_candidates);
-            if self.selected >= self.candidates.len() {
-                self.selected = self.candidates.len().saturating_sub(1);
-            }
-        }
     }
 
     /// True while a composition (typed code string) is active.
@@ -225,20 +236,45 @@ impl Session {
         &self.buffer
     }
 
-    /// Current candidate list.
-    pub fn candidates(&self) -> &[Candidate] {
-        &self.candidates
+    /// Selected text held only in the candidate area, not yet committed.
+    pub fn staged_text(&self) -> String {
+        self.staged.iter().map(|part| part.word.as_str()).collect()
     }
 
-    /// Index of the selected candidate.
+    /// Header of the candidate area: selected text followed by active letters.
+    pub fn candidate_text(&self) -> String {
+        format!("{}{}", self.staged_text(), self.buffer)
+    }
+
+    fn page_size(&self) -> usize {
+        self.settings.max_candidates.clamp(1, 9)
+    }
+
+    fn page_start(&self) -> usize {
+        self.selected / self.page_size() * self.page_size()
+    }
+
+    /// Visible page, numbered locally from 1 for both TSF and CLI consumers.
+    pub fn candidates(&self) -> &[Candidate] {
+        let start = self.page_start();
+        &self.candidates[start..(start + self.page_size()).min(self.candidates.len())]
+    }
+
+    /// Whether the active candidate list spans more than one page.
+    pub fn has_multiple_pages(&self) -> bool {
+        self.composing && self.candidates.len() > self.page_size()
+    }
+
+    /// Page-local index of the selected candidate.
     pub fn selected(&self) -> usize {
-        self.selected
+        self.selected % self.page_size()
     }
 
     /// Recompute candidates for the current buffer.
     pub fn refresh(&mut self, lex: &Lexicon) {
         if self.buffer.is_empty() || self.inline_ascii {
             self.candidates.clear();
+            self.candidate_initials.clear();
             self.selected = 0;
             return;
         }
@@ -246,17 +282,14 @@ impl Session {
         // wildcard (see `wubi_lex::normalize_code`); without it `type_letter`
         // only appends 'z' for pinyin. Pinyin longer than a code finds no
         // Wubi words.
-        let limit = self.settings.max_candidates.max(1);
         let wubi = lex.lookup(&self.buffer);
-        let mut list = match self.active_mix() {
-            Some(mix) => self.mixed(wubi, mix, limit),
-            None => wubi,
+        let list = match self.active_mix() {
+            Some(mix) => self.mixed(wubi, mix),
+            None => wubi.into_iter().map(|c| (c, String::new())).collect(),
         };
-        list.truncate(limit);
-        self.candidates = list;
-        if self.selected >= self.candidates.len() {
-            self.selected = 0;
-        }
+        (self.candidates, self.candidate_initials) = list.into_iter().unzip();
+        // A new query starts on page one; no candidate is lost to a UI limit.
+        self.selected = 0;
     }
 
     /// Code shown after a candidate (编码互查): the pinyin of a Wubi word, the
@@ -274,43 +307,72 @@ impl Session {
         mix.pinyin.pinyin_of(&candidate.word).map(str::to_string)
     }
 
-    /// Wubi and pinyin candidates in the order: exact Wubi codes, whole
-    /// pinyin, longer Wubi codes, longer pinyin. A word is listed once.
-    /// Pinyin words carry their Wubi code in `code` for display. Within each
-    /// pinyin tier, words committed more often come first (Wubi order never
-    /// changes).
-    fn mixed(&self, wubi: Vec<Candidate>, mix: &Mix, limit: usize) -> Vec<Candidate> {
-        let (wubi_exact, wubi_prefix): (Vec<_>, Vec<_>) = wubi.into_iter().partition(|c| c.exact);
-        // A larger pool lets a learned word rise from just below the page.
-        let pool = limit.saturating_mul(4);
-        let pinyin: Vec<Candidate> = mix
-            .pinyin
-            .lookup(&self.buffer, pool)
+    /// Exact Wubi, exact user initials, whole pinyin, longer Wubi, longer
+    /// user initials, longer pinyin. Deduplication keeps the first source and
+    /// its reading. Learning never changes the relative order of Wubi words.
+    fn mixed(&self, wubi: Vec<Candidate>, mix: &Mix) -> Vec<(Candidate, String)> {
+        let (wubi_exact, wubi_prefix): (Vec<_>, Vec<_>) = wubi
             .into_iter()
-            .map(|p| Candidate {
-                code: if self.settings.candidate_encoding {
-                    mix.codes.code(&p.word).unwrap_or_default()
-                } else {
-                    String::new()
-                },
-                word: p.word,
-                weight: p.rank,
-                exact: p.exact,
-                pinyin: true,
+            .map(|c| (c, String::new()))
+            .partition(|(c, _)| c.exact);
+        // Rank and deduplicate before paging, including words beyond the
+        // former fixed pool. Carry the actual reading, not a reverse guess.
+        let pinyin: Vec<(Candidate, String)> = mix
+            .pinyin
+            .lookup_with_initials(&self.buffer, usize::MAX)
+            .into_iter()
+            .map(|(p, initials)| {
+                (
+                    Candidate {
+                        code: if self.settings.candidate_encoding {
+                            mix.codes.code(&p.word).unwrap_or_default()
+                        } else {
+                            String::new()
+                        },
+                        word: p.word,
+                        weight: p.rank,
+                        exact: p.exact,
+                        pinyin: true,
+                    },
+                    initials,
+                )
             })
             .collect();
         let (mut pinyin_exact, mut pinyin_prefix): (Vec<_>, Vec<_>) =
-            pinyin.into_iter().partition(|c| c.exact);
+            pinyin.into_iter().partition(|(c, _)| c.exact);
+        let (user_exact, user_prefix): (Vec<_>, Vec<_>) = self
+            .learning
+            .phrases(&self.buffer)
+            .into_iter()
+            .map(|(initials, word, _)| {
+                (
+                    Candidate {
+                        code: if self.settings.candidate_encoding {
+                            mix.codes.code(word).unwrap_or_default()
+                        } else {
+                            String::new()
+                        },
+                        word: word.to_string(),
+                        weight: 0,
+                        exact: initials == self.buffer,
+                        pinyin: true,
+                    },
+                    initials.to_string(),
+                )
+            })
+            .partition(|(c, _)| c.exact);
         // Stable: ties keep the lexicon's frequency order.
-        pinyin_exact.sort_by_key(|c| Reverse(self.learning.count(&c.word)));
-        pinyin_prefix.sort_by_key(|c| Reverse(self.learning.count(&c.word)));
+        pinyin_exact.sort_by_key(|(c, _)| Reverse(self.learning.count(&c.word)));
+        pinyin_prefix.sort_by_key(|(c, _)| Reverse(self.learning.count(&c.word)));
         let mut seen = HashSet::new();
         wubi_exact
             .into_iter()
+            .chain(user_exact)
             .chain(pinyin_exact)
             .chain(wubi_prefix)
+            .chain(user_prefix)
             .chain(pinyin_prefix)
-            .filter(|c| seen.insert(c.word.clone()))
+            .filter(|(c, _)| seen.insert(c.word.clone()))
             .collect()
     }
 
@@ -336,8 +398,13 @@ impl Session {
         if self.buffer.is_empty() && lower == 'z' && !pinyin_next {
             return Outcome::ignored();
         }
-        // Pinyin may run past the Wubi code length.
-        if self.buffer.len() >= MAX_CODE_LEN && pinyin_next && self.buffer.len() < MAX_PINYIN_LEN {
+        // Only Wubi can finalize on overflow. Keep a mistyped pinyin tail
+        // editable instead of selecting the previous match on the user's behalf.
+        let pinyin_top = self.candidates.first().is_some_and(|c| c.pinyin);
+        if self.buffer.len() >= MAX_CODE_LEN && (pinyin_next || pinyin_top) {
+            if self.buffer.len() >= MAX_PINYIN_LEN {
+                return Outcome::consumed_only();
+            }
             self.buffer.push(lower);
             self.refresh(lex);
             return Outcome {
@@ -351,7 +418,21 @@ impl Session {
             // A full code with no match is dropped and the letter starts a new
             // code, so typing continues (librime `auto_clear: max_length`).
             if self.candidates.is_empty() {
-                self.reset();
+                // A staged phrase must not silently lose the unfinished tail.
+                // Keep it editable; ordinary Wubi retains its auto-clear rule.
+                if !self.staged.is_empty() {
+                    if self.buffer.len() >= MAX_PINYIN_LEN {
+                        return Outcome::consumed_only();
+                    }
+                    self.buffer.push(lower);
+                    self.refresh(lex);
+                    return Outcome {
+                        consumed: true,
+                        changed: true,
+                        ..Outcome::default()
+                    };
+                }
+                self.buffer.clear();
                 self.buffer.push(lower);
                 self.composing = true;
                 self.refresh(lex);
@@ -365,6 +446,16 @@ impl Session {
             // Buffer full: optional 5th-key auto-finalize, then start over
             // with the new letter as the first code letter.
             if self.settings.auto_finalize || self.settings.auto_finalize_at_5th_key {
+                if !self.staged.is_empty() {
+                    self.stage(0);
+                    self.buffer.push(lower);
+                    self.refresh(lex);
+                    return Outcome {
+                        consumed: true,
+                        changed: true,
+                        ..Outcome::default()
+                    };
+                }
                 if let Some(top) = self.candidates.first().cloned() {
                     self.learn(&top.word);
                     self.reset();
@@ -385,7 +476,12 @@ impl Session {
         self.composing = true;
         self.refresh(lex);
         if self.buffer.len() == MAX_CODE_LEN && self.auto_finalize_now() {
-            if let Some(top) = self.candidates.iter().find(|c| c.exact && !c.pinyin).cloned() {
+            if let Some(top) = self
+                .candidates
+                .iter()
+                .find(|c| c.exact && !c.pinyin)
+                .cloned()
+            {
                 self.reset();
                 return Outcome {
                     consumed: true,
@@ -405,11 +501,27 @@ impl Session {
 
     /// Feed Backspace.
     pub fn backspace(&mut self, lex: &Lexicon) -> Outcome {
-        if !self.composing || self.buffer.is_empty() {
+        if !self.composing {
+            return Outcome::ignored();
+        }
+        if self.buffer.is_empty() {
+            if let Some(part) = self.staged.pop() {
+                self.buffer = part.input;
+                // Staged selections originated in code mode. Inline ASCII
+                // must not suppress lookup or turn the restored code literal.
+                self.inline_ascii = false;
+                self.inline_from.clear();
+                self.refresh(lex);
+                return Outcome {
+                    consumed: true,
+                    changed: true,
+                    ..Outcome::default()
+                };
+            }
             return Outcome::ignored();
         }
         self.buffer.pop();
-        if self.buffer.is_empty() {
+        if self.buffer.is_empty() && self.staged.is_empty() {
             self.reset();
             return Outcome {
                 consumed: true,
@@ -427,20 +539,30 @@ impl Session {
         }
     }
 
-    /// Feed Space: commits the selected candidate while composing.
+    /// Feed Space: commit the staged phrase and current selection together.
     pub fn space(&mut self) -> Outcome {
         if self.inline_ascii {
             let text = format!("{} ", self.buffer);
             return self.commit_word(text);
         }
-        if !self.composing || self.candidates.is_empty() {
+        if !self.composing {
             return Outcome::ignored();
+        }
+        if self.buffer.is_empty() && !self.staged.is_empty() {
+            return self.commit_word(String::new());
+        }
+        if self.candidates.is_empty() {
+            return if self.staged.is_empty() {
+                Outcome::ignored()
+            } else {
+                Outcome::consumed_only()
+            };
         }
         let word = self.candidates[self.selected].word.clone();
         self.commit_word(word)
     }
 
-    /// Feed a digit `1..=9` selecting the n-th candidate.
+    /// Feed a digit `1..=9`: stage pinyin, but commit standalone Wubi as before.
     pub fn digit(&mut self, digit: u32) -> Outcome {
         if self.inline_ascii {
             return match char::from_digit(digit, 10) {
@@ -448,14 +570,19 @@ impl Session {
                 None => Outcome::ignored(),
             };
         }
-        if !self.composing || digit == 0 {
+        if !self.composing || !(1..=9).contains(&digit) || digit as usize > self.candidates().len()
+        {
             return Outcome::ignored();
         }
-        let index = (digit - 1) as usize;
+        let index = self.page_start() + (digit - 1) as usize;
         match self.candidates.get(index) {
             Some(c) => {
-                let word = c.word.clone();
-                self.commit_word(word)
+                if c.pinyin || !self.staged.is_empty() {
+                    self.stage(index)
+                } else {
+                    let word = c.word.clone();
+                    self.commit_word(word)
+                }
             }
             None => Outcome::ignored(),
         }
@@ -500,8 +627,8 @@ impl Session {
         if !self.composing || self.candidates.is_empty() {
             return Outcome::ignored();
         }
-        let len = self.candidates.len() as i32;
-        let next = ((self.selected as i32 + delta) % len + len) % len;
+        let len = self.candidates.len() as i64;
+        let next = (self.selected as i64 + delta as i64).rem_euclid(len);
         let changed = next as usize != self.selected;
         self.selected = next as usize;
         Outcome {
@@ -514,8 +641,23 @@ impl Session {
 
     /// Page through candidates by `direction` (+1 next page, -1 previous page).
     pub fn page(&mut self, direction: i32) -> Outcome {
-        let step = self.settings.max_candidates.max(1) as i32;
-        self.move_selection(direction * step)
+        if !self.composing || self.candidates.is_empty() {
+            return Outcome::ignored();
+        }
+        let size = self.page_size();
+        let pages = self.candidates.len().div_ceil(size);
+        let page =
+            ((self.selected / size) as i64 + direction as i64).rem_euclid(pages as i64) as usize;
+        let start = page * size;
+        let row = self.selected % size;
+        let next = start + row.min(self.candidates.len() - start - 1);
+        let changed = next != self.selected;
+        self.selected = next;
+        Outcome {
+            consumed: true,
+            changed,
+            ..Outcome::default()
+        }
     }
 
     /// End the composition, returning the selected candidate, or the typed
@@ -528,9 +670,7 @@ impl Session {
             Some(c) => c.word.clone(),
             None => self.buffer.clone(),
         };
-        self.learn(&word);
-        self.reset();
-        Some(word)
+        self.commit_word(word).commit
     }
 
     /// End the composition, returning the typed code letters. Used when
@@ -539,9 +679,9 @@ impl Session {
         if !self.composing {
             return None;
         }
-        let code = std::mem::take(&mut self.buffer);
+        let text = self.candidate_text();
         self.reset();
-        Some(code)
+        Some(text)
     }
 
     /// Turns the composition into literal English text: the typed code
@@ -552,11 +692,12 @@ impl Session {
         self.inline_ascii = true;
         self.composing = true;
         self.candidates.clear();
+        self.candidate_initials.clear();
         self.selected = 0;
         if let Some(ch) = ch {
             self.buffer.push(ch);
         }
-        if self.buffer.is_empty() {
+        if self.buffer.is_empty() && self.staged.is_empty() {
             self.reset();
             return Outcome::ignored();
         }
@@ -624,8 +765,55 @@ impl Session {
         }
     }
 
+    /// Select without committing or learning. Wubi selections only enter this
+    /// path when a pinyin phrase is already being assembled.
+    fn stage(&mut self, index: usize) -> Outcome {
+        let candidate = &self.candidates[index];
+        self.staged.push(Staged {
+            word: candidate.word.clone(),
+            input: std::mem::take(&mut self.buffer),
+            initials: self.candidate_initials[index].clone(),
+            pinyin: candidate.pinyin,
+        });
+        self.candidates.clear();
+        self.candidate_initials.clear();
+        self.selected = 0;
+        Outcome {
+            consumed: true,
+            changed: true,
+            ..Outcome::default()
+        }
+    }
+
     fn commit_word(&mut self, word: String) -> Outcome {
+        let final_initials = self
+            .candidates
+            .iter()
+            .position(|c| c.pinyin && c.word == word)
+            .map(|i| self.candidate_initials[i].clone());
+        let mut initials: String = self
+            .staged
+            .iter()
+            .map(|part| part.initials.as_str())
+            .collect();
+        let complete = self
+            .staged
+            .iter()
+            .all(|part| part.pinyin && !part.initials.is_empty())
+            && (word.is_empty() || final_initials.as_ref().is_some_and(|s| !s.is_empty()));
+        for part in &self.staged {
+            if part.pinyin {
+                self.learning.record(&part.word);
+            }
+        }
         self.learn(&word);
+        if let Some(tail) = final_initials {
+            initials.push_str(&tail);
+        }
+        let word = format!("{}{}", self.staged_text(), word);
+        if complete {
+            self.learning.record_phrase(&initials, &word);
+        }
         self.reset();
         Outcome {
             consumed: true,
@@ -638,6 +826,8 @@ impl Session {
     fn reset(&mut self) {
         self.buffer.clear();
         self.candidates.clear();
+        self.candidate_initials.clear();
+        self.staged.clear();
         self.selected = 0;
         self.composing = false;
         self.inline_ascii = false;
@@ -740,7 +930,10 @@ mod tests {
         let lex = test_lexicon();
         // Default (Microsoft WubiAutoFinalizeForMixEnable = 1): aawt commits.
         let mut s = mixed_session(Settings::default(), &lex);
-        let commits: Vec<_> = "aawt".chars().filter_map(|ch| s.type_letter(ch, &lex).commit).collect();
+        let commits: Vec<_> = "aawt"
+            .chars()
+            .filter_map(|ch| s.type_letter(ch, &lex).commit)
+            .collect();
         assert_eq!(commits, ["工作"]);
         // Off: aawt stays open and pinyin aawtxx can be finished.
         let settings = Settings {
@@ -761,13 +954,19 @@ mod tests {
             },
             &lex,
         );
-        let commits: Vec<_> = "aawt".chars().filter_map(|ch| s.type_letter(ch, &lex).commit).collect();
+        let commits: Vec<_> = "aawt"
+            .chars()
+            .filter_map(|ch| s.type_letter(ch, &lex).commit)
+            .collect();
         assert_eq!(commits, ["工作"]);
         let mut s = Session::new(Settings {
             auto_finalize_for_mix: false,
             ..Settings::default()
         });
-        let commits: Vec<_> = "aawt".chars().filter_map(|ch| s.type_letter(ch, &lex).commit).collect();
+        let commits: Vec<_> = "aawt"
+            .chars()
+            .filter_map(|ch| s.type_letter(ch, &lex).commit)
+            .collect();
         assert_eq!(commits, ["工作"]);
     }
 
@@ -804,7 +1003,10 @@ mod tests {
         s.type_letter('n', &lex);
         s.type_letter('i', &lex);
         assert_eq!(words(&s), ["你", "尼"]);
-        assert_eq!(s.digit(2).commit.as_deref(), Some("尼"));
+        assert!(s.digit(2).commit.is_none());
+        assert_eq!(s.staged_text(), "尼");
+        assert_eq!(s.learning().count("尼"), 0);
+        assert_eq!(s.space().commit.as_deref(), Some("尼"));
         assert_eq!(s.learning().count("尼"), 1);
         s.type_letter('n', &lex);
         s.type_letter('i', &lex);
@@ -820,7 +1022,407 @@ mod tests {
         s.type_letter('a', &lex);
         assert_eq!(s.learning().count(&second), 0);
         assert!(!s.learning_mut().take_dirty());
-        assert_eq!(words(&s), before.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(
+            words(&s),
+            before.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn pinyin_selections_stage_then_space_commits_and_recalls_a_new_phrase() {
+        let lex = test_lexicon();
+        let mut s = mixed_session(Settings::default(), &lex);
+        for key in "ni".chars() {
+            s.type_letter(key, &lex);
+        }
+        let out = s.digit(1);
+        assert!(out.consumed && out.changed && out.commit.is_none());
+        assert!(s.is_composing() && s.buffer().is_empty());
+        assert_eq!(s.candidate_text(), "你");
+        assert!(s.learning().is_empty());
+        for key in "zai".chars() {
+            assert!(s.type_letter(key, &lex).commit.is_none());
+        }
+        assert_eq!(s.candidate_text(), "你zai");
+        assert_eq!(s.space().commit.as_deref(), Some("你在"));
+        assert!(!s.is_composing());
+        assert_eq!(s.learning().phrases("nz"), [("nz", "你在", 1)]);
+        let saved = s.learning().to_text();
+        let mut restored = mixed_session(Settings::default(), &lex);
+        *restored.learning_mut() = Learning::parse(&saved);
+        for key in "nz".chars() {
+            restored.type_letter(key, &lex);
+        }
+        assert_eq!(words(&restored), ["你在"]);
+        assert!(restored.candidates()[0].pinyin);
+        assert_eq!(restored.space().commit.as_deref(), Some("你在"));
+        assert_eq!(restored.learning().phrases("nz")[0].2, 2);
+    }
+
+    #[test]
+    fn stage_backspace_escape_and_external_termination_never_learn() {
+        let lex = test_lexicon();
+        let mut s = mixed_session(Settings::default(), &lex);
+        for key in "ni".chars() {
+            s.type_letter(key, &lex);
+        }
+        s.digit(2);
+        s.type_letter('z', &lex);
+        assert!(!s.backspace(&lex).cancelled);
+        assert_eq!(s.staged_text(), "尼");
+        assert!(s.backspace(&lex).changed);
+        assert_eq!(s.buffer(), "ni");
+        assert!(s.staged_text().is_empty());
+        assert_eq!(words(&s), ["你", "尼"]);
+        s.digit(1);
+        assert!(s.escape().cancelled);
+        assert!(s.staged_text().is_empty() && s.learning().is_empty());
+        for key in "ni".chars() {
+            s.type_letter(key, &lex);
+        }
+        s.digit(1);
+        assert!(s.composition_terminated().cancelled);
+        assert!(!s.is_composing() && s.learning().is_empty());
+    }
+
+    #[test]
+    fn staged_phrase_survives_wubi_codes_and_unmatched_letters() {
+        let lex = test_lexicon();
+        let mut s = mixed_session(Settings::default(), &lex);
+        for key in "ni".chars() {
+            s.type_letter(key, &lex);
+        }
+        s.digit(1);
+        for key in "aawt".chars() {
+            assert!(s.type_letter(key, &lex).commit.is_none());
+        }
+        assert!(s.digit(1).commit.is_none());
+        assert_eq!(s.space().commit.as_deref(), Some("你工作"));
+        assert!(s.learning().phrases("ngz").is_empty()); // not a pinyin selection
+        for key in "ni".chars() {
+            s.type_letter(key, &lex);
+        }
+        s.digit(1);
+        for key in "qqqq".chars() {
+            s.type_letter(key, &lex);
+        }
+        assert!(s.space().commit.is_none()); // cannot silently lose raw letters
+        s.type_letter('n', &lex);
+        assert_eq!(s.candidate_text(), "你qqqqn");
+        assert!(s.space().commit.is_none());
+        for _ in 0..5 {
+            s.backspace(&lex);
+        }
+        assert_eq!(s.staged_text(), "你");
+        for key in "ni".chars() {
+            s.type_letter(key, &lex);
+        }
+        assert_eq!(s.space().commit.as_deref(), Some("你你"));
+    }
+
+    #[test]
+    fn invalid_pinyin_continuation_never_selects_or_commits_the_previous_match() {
+        let lex = test_lexicon();
+        let mut s = Session::new(Settings::default());
+        s.set_mix(Some(Arc::new(Mix {
+            pinyin: PinyinLexicon::from_words(&[("ni", "你"), ("chong", "重")]),
+            codes: ReverseIndex::new(&lex),
+        })));
+        for prefix in ["", "你"] {
+            for code in ["chon", "chong"] {
+                if !prefix.is_empty() {
+                    for key in "ni".chars() {
+                        s.type_letter(key, &lex);
+                    }
+                    assert!(s.digit(1).commit.is_none());
+                }
+                for key in code.chars() {
+                    assert!(s.type_letter(key, &lex).commit.is_none());
+                }
+                assert_eq!(words(&s), ["重"]);
+                assert!(s.type_letter('x', &lex).commit.is_none());
+                assert_eq!(s.candidate_text(), format!("{prefix}{code}x"));
+                assert_eq!(s.staged_text(), prefix);
+                s.backspace(&lex);
+                assert_eq!(words(&s), ["重"]);
+                assert!(s.escape().commit.is_none());
+                assert!(s.learning().is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn multi_syllable_selections_learn_actual_readings_even_from_prefixes() {
+        let lex = test_lexicon();
+        let mut s = Session::new(Settings::default());
+        s.set_mix(Some(Arc::new(Mix {
+            pinyin: PinyinLexicon::from_words(&[
+                ("ni", "你"),
+                ("zhong", "重"),
+                ("chong", "重"),
+                ("chong qing", "重庆"),
+            ]),
+            codes: ReverseIndex::new(&lex),
+        })));
+        for key in "ni".chars() {
+            s.type_letter(key, &lex);
+        }
+        s.digit(1);
+        for key in "chongqing".chars() {
+            assert!(s.type_letter(key, &lex).commit.is_none());
+        }
+        assert_eq!(words(&s), ["重庆"]);
+        assert!(s.digit(1).commit.is_none());
+        assert_eq!(s.staged_text(), "你重庆");
+        assert!(s.learning().is_empty());
+        assert_eq!(s.space().commit.as_deref(), Some("你重庆"));
+        assert_eq!(s.learning().phrases("ncq"), [("ncq", "你重庆", 1)]);
+        assert!(s.learning().phrases("nzq").is_empty());
+        for key in "nc".chars() {
+            s.type_letter(key, &lex);
+        }
+        assert_eq!(words(&s), ["你重庆"]);
+        s.digit(1);
+        assert_eq!(s.space().commit.as_deref(), Some("你重庆"));
+        assert_eq!(s.learning().phrases("ncq")[0].2, 2);
+        assert!(s
+            .learning()
+            .phrases("nc")
+            .iter()
+            .all(|(key, _, _)| *key == "ncq"));
+        s.learning_mut().record_phrase("ncncn", "你重你重你");
+        for key in "ncncn".chars() {
+            assert!(s.type_letter(key, &lex).commit.is_none());
+        }
+        assert_eq!(s.buffer(), "ncncn");
+        assert_eq!(s.space().commit.as_deref(), Some("你重你重你"));
+    }
+
+    #[test]
+    fn learned_initials_keep_wubi_priority_and_obey_mixed_input_switch() {
+        let lex = test_lexicon();
+        let mut s = mixed_session(Settings::default(), &lex);
+        s.learning_mut().record_phrase("aa", "阿啊");
+        for key in "aa".chars() {
+            s.type_letter(key, &lex);
+        }
+        assert_eq!(words(&s)[..2], ["式", "阿啊"]);
+        assert!(!s.candidates()[0].pinyin);
+        assert_eq!(s.digit(1).commit.as_deref(), Some("式"));
+        let mut settings = s.settings().clone();
+        settings.pinyin_mix = false;
+        s.set_settings(settings);
+        for key in "aa".chars() {
+            s.type_letter(key, &lex);
+        }
+        assert!(!words(&s).contains(&"阿啊"));
+    }
+
+    #[test]
+    fn inline_ascii_backspace_restores_staged_code_mode_and_reading() {
+        let lex = test_lexicon();
+        let mut s = mixed_session(Settings::default(), &lex);
+        for key in "ni".chars() {
+            s.type_letter(key, &lex);
+        }
+        s.digit(1);
+        s.enter_inline_ascii(Some('A'));
+        assert!(s.is_inline_ascii());
+        assert!(s.backspace(&lex).changed);
+        assert!(s.is_inline_ascii() && s.buffer().is_empty());
+        assert!(s.backspace(&lex).changed);
+        assert!(!s.is_inline_ascii());
+        assert!(s.inline_from.is_empty());
+        assert_eq!(s.buffer(), "ni");
+        assert_eq!(words(&s), ["你", "尼"]);
+        assert!(s.learning().is_empty());
+        s.digit(2);
+        for key in "zai".chars() {
+            s.type_letter(key, &lex);
+        }
+        assert_eq!(s.space().commit.as_deref(), Some("尼在"));
+        assert_eq!(s.learning().phrases("nz"), [("nz", "尼在", 1)]);
+        assert_eq!(s.learning().count("你"), 0);
+    }
+
+    #[test]
+    fn builtin_spellings_stage_and_learn_actual_initials_without_mode_switches() {
+        let lex = Lexicon::from_bytes(build_lexicon(&[
+            ("sh", 1, "五笔"),
+            ("iphg", 2, "上海"),
+            ("khgy", 3, "中国"),
+        ]))
+        .unwrap();
+        let mix = Arc::new(Mix {
+            pinyin: PinyinLexicon::from_words(&[
+                ("shang hai", "上海"),
+                ("zhong guo", "中国"),
+                ("zhong", "重"),
+                ("chong", "重"),
+                ("qing", "庆"),
+            ]),
+            codes: ReverseIndex::new(&lex),
+        });
+        for (input, word, initials) in [
+            ("sh", "上海", "sh"),
+            ("shanghai", "上海", "sh"),
+            ("zg", "中国", "zg"),
+            ("zhongguo", "中国", "zg"),
+            ("zhongg", "中国", "zg"),
+            ("zguo", "中国", "zg"),
+        ] {
+            let mut s = Session::new(Settings::default());
+            s.set_mix(Some(mix.clone()));
+            for key in input.chars() {
+                assert!(s.type_letter(key, &lex).commit.is_none());
+            }
+            let index = s.candidates().iter().position(|c| c.word == word).unwrap();
+            assert!(s.candidates()[index].pinyin);
+            assert_eq!(
+                s.hint(&s.candidates()[index]).as_deref(),
+                Some(if word == "上海" { "iphg" } else { "khgy" })
+            );
+            if input == "sh" {
+                assert_eq!(words(&s)[0], "五笔");
+                assert!(!s.candidates()[0].pinyin);
+            }
+            assert!(s.digit(index as u32 + 1).commit.is_none());
+            assert!(s.learning().is_empty());
+            assert_eq!(s.staged_text(), word);
+            assert_eq!(s.space().commit.as_deref(), Some(word));
+            let saved = s.learning().to_text();
+            let restored = Learning::parse(&saved);
+            assert_eq!(restored.phrases(initials), [(initials, word, 1)]);
+        }
+        // Abbreviated polyphonic selection learns chong, not default zhong.
+        let mut s = Session::new(Settings::default());
+        s.set_mix(Some(mix));
+        s.type_letter('c', &lex);
+        s.digit(1);
+        s.type_letter('q', &lex);
+        assert_eq!(s.space().commit.as_deref(), Some("重庆"));
+        assert_eq!(s.learning().phrases("cq"), [("cq", "重庆", 1)]);
+        assert!(s.learning().phrases("zq").is_empty());
+    }
+
+    #[test]
+    fn later_pages_reach_user_and_builtin_pinyin_after_exact_wubi() {
+        let lex = Lexicon::from_bytes(build_lexicon(&[
+            ("sh", 1, "甲"),
+            ("sh", 2, "乙"),
+            ("sh", 3, "丙"),
+            ("sh", 4, "丁"),
+            ("sh", 5, "戊"),
+        ]))
+        .unwrap();
+        let mut s = Session::new(Settings::default());
+        s.set_mix(Some(Arc::new(Mix {
+            pinyin: PinyinLexicon::from_words(&[("shang hai", "上海")]),
+            codes: ReverseIndex::new(&lex),
+        })));
+        s.learning_mut().record_phrase("sh", "山河");
+        for key in "sh".chars() {
+            s.type_letter(key, &lex);
+        }
+        assert_eq!(words(&s), ["甲", "乙", "丙", "丁", "戊"]);
+        assert!(s.page(1).changed);
+        assert_eq!(words(&s), ["山河", "上海"]);
+        assert_eq!(s.selected(), 0);
+        assert!(!s.digit(3).consumed); // no hidden selection off this page
+        assert!(!s.digit(10).consumed);
+        assert!(s.page(-1).changed);
+        assert_eq!(words(&s), ["甲", "乙", "丙", "丁", "戊"]);
+        s.move_selection(-1); // arrow wrap also changes the visible page
+        assert_eq!(words(&s), ["山河", "上海"]);
+        assert_eq!(s.selected(), 1);
+        assert!(s.digit(2).commit.is_none());
+        assert_eq!(s.staged_text(), "上海");
+        assert_eq!(s.space().commit.as_deref(), Some("上海"));
+        for key in "sh".chars() {
+            s.type_letter(key, &lex);
+        }
+        s.page(1);
+        // 上海 is now a learned phrase too; lexical ties may move 山河.
+        let index = s
+            .candidates()
+            .iter()
+            .position(|c| c.word == "山河")
+            .unwrap();
+        s.digit(index as u32 + 1);
+        assert_eq!(s.space().commit.as_deref(), Some("山河"));
+        assert_eq!(s.learning().phrases("sh")[0], ("sh", "山河", 2));
+        // Changing page size never destroys later candidates or their readings.
+        for key in "sh".chars() {
+            s.type_letter(key, &lex);
+        }
+        for size in [0, 1, 9, usize::MAX] {
+            let mut settings = s.settings().clone();
+            settings.max_candidates = size;
+            s.set_settings(settings);
+            assert_eq!(s.candidates.len(), 7);
+            assert!(s.candidates().len() <= 9);
+        }
+    }
+
+    #[test]
+    fn pinyin_beyond_old_pool_is_reachable_and_can_be_learned() {
+        let lex = test_lexicon();
+        let entries: Vec<_> = (0..25)
+            .map(|i| ("ni", char::from_u32(0x4e00 + i).unwrap().to_string()))
+            .collect();
+        let pairs: Vec<_> = entries
+            .iter()
+            .map(|(key, word)| (*key, word.as_str()))
+            .collect();
+        let mut s = Session::new(Settings::default());
+        s.set_mix(Some(Arc::new(Mix {
+            pinyin: PinyinLexicon::from_words(&pairs),
+            codes: ReverseIndex::new(&lex),
+        })));
+        for key in "ni".chars() {
+            s.type_letter(key, &lex);
+        }
+        for _ in 0..4 {
+            assert!(s.page(1).changed);
+        }
+        let word = entries[24].1.as_str();
+        assert_eq!(s.candidates()[4].word, word);
+        assert!(s.digit(5).commit.is_none());
+        assert_eq!(s.space().commit.as_deref(), Some(word));
+        for key in "ni".chars() {
+            s.type_letter(key, &lex);
+        }
+        assert_eq!(s.candidates()[0].word, word);
+        assert_eq!(s.learning().count(word), 1);
+    }
+
+    #[test]
+    fn staged_selections_are_preserved_by_enter_punctuation_and_ascii_switches() {
+        let lex = test_lexicon();
+        let mut s = mixed_session(Settings::default(), &lex);
+        for key in "ni".chars() {
+            s.type_letter(key, &lex);
+        }
+        s.digit(1);
+        assert_eq!(s.take_selection().as_deref(), Some("你"));
+        for key in "ni".chars() {
+            s.type_letter(key, &lex);
+        }
+        s.digit(1);
+        s.enter_inline_ascii(Some('A'));
+        assert_eq!(s.space().commit.as_deref(), Some("你A "));
+        for key in "ni".chars() {
+            s.type_letter(key, &lex);
+        }
+        s.digit(1);
+        s.type_letter('z', &lex);
+        assert_eq!(s.take_raw().as_deref(), Some("你z"));
+        assert!(s.staged_text().is_empty());
+        for key in "ni".chars() {
+            s.type_letter(key, &lex);
+        }
+        s.digit(1);
+        assert_eq!(s.enter().commit.as_deref(), Some("你"));
     }
 
     #[test]
@@ -830,7 +1432,11 @@ mod tests {
         for ch in "aaw".chars() {
             s.type_letter(ch, &lex);
         }
-        let hints: Vec<_> = s.candidates().iter().map(|c| (c.word.as_str(), s.hint(c))).collect();
+        let hints: Vec<_> = s
+            .candidates()
+            .iter()
+            .map(|c| (c.word.as_str(), s.hint(c)))
+            .collect();
         // 工作 has pinyin in the test table, 工伤 does not.
         assert!(hints.contains(&("工作", Some("gongzuo".to_string()))));
         assert!(hints.contains(&("工伤", None)));
@@ -1095,6 +1701,47 @@ mod tests {
         assert!(!s.is_composing());
         assert!(s.buffer().is_empty());
         assert_eq!(s.take_raw(), None);
+    }
+
+    #[test]
+    fn multiple_pages_query_tracks_page_size_and_composition() {
+        let lex = Lexicon::from_bytes(build_lexicon(&[
+            ("aa", 1, "甲"),
+            ("aa", 2, "乙"),
+            ("aa", 3, "丙"),
+            ("aa", 4, "丁"),
+            ("aa", 5, "戊"),
+            ("aa", 6, "己"),
+        ]))
+        .unwrap();
+        let mut s = Session::new(Settings::default());
+        assert!(!s.has_multiple_pages());
+        s.type_letter('a', &lex);
+        assert!(s.has_multiple_pages());
+        s.page(1);
+        assert_eq!(words(&s), ["己"]);
+        assert!(s.has_multiple_pages()); // the short last page is still pageable
+        for (size, multiple) in [
+            (0, true),
+            (1, true),
+            (6, false),
+            (9, false),
+            (usize::MAX, false),
+        ] {
+            let mut settings = s.settings().clone();
+            settings.max_candidates = size;
+            s.set_settings(settings);
+            assert_eq!(s.has_multiple_pages(), multiple, "page size {size}");
+        }
+        s.type_letter('x', &lex);
+        assert!(s.is_composing() && s.candidates().is_empty());
+        assert!(!s.has_multiple_pages());
+        s.escape();
+        s.type_letter('a', &lex);
+        s.enter_inline_ascii(Some('A'));
+        assert!(!s.has_multiple_pages());
+        s.escape();
+        assert!(!s.has_multiple_pages());
     }
 
     #[test]

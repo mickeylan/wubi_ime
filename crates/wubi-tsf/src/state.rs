@@ -4,12 +4,13 @@ use crate::candidate_window::CandidateWindow;
 use crate::status_window::StatusWindow;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
-use wubi_ime_core::punct::Punctuator;
-use wubi_ime_core::{Session, Settings};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::UI::TextServices::{
     ITfComposition, ITfContext, ITfKeyEventSink, ITfRange, ITfThreadMgr,
 };
+use wubi_ime_core::punct::Punctuator;
+use wubi_ime_core::{Mix, Session, Settings};
+use wubi_lex::Lexicon;
 
 pub type SharedState = Arc<Mutex<State>>;
 
@@ -24,6 +25,10 @@ pub struct State {
     pub composition: Option<ITfComposition>,
     pub range: Option<ITfRange>,
     pub session: Session,
+    /// Lexicon snapshot retained for the whole active composition.
+    pub lexicon: Option<Arc<Lexicon>>,
+    /// Mixed-input snapshot paired with the current reverse index.
+    pub mix: Option<Arc<Mix>>,
     pub anchor: Option<RECT>,
     pub candidate_window: CandidateWindow,
     /// Chinese input mode; false passes every key to the application.
@@ -73,6 +78,8 @@ impl State {
             composition: None,
             range: None,
             session: Session::new(Settings::default()),
+            lexicon: None,
+            mix: None,
             anchor: None,
             candidate_window: CandidateWindow::new(),
             chinese: true,

@@ -350,40 +350,76 @@ fn window_height(item_count: usize) -> i32 {
 mod placement_tests {
     use super::*;
 
-    const WORK: RECT = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+    const WORK: RECT = RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1040,
+    };
 
     fn caret(left: i32, top: i32) -> RECT {
-        RECT { left, top, right: left + 40, bottom: top + 20 }
+        RECT {
+            left,
+            top,
+            right: left + 40,
+            bottom: top + 20,
+        }
     }
 
     #[test]
     fn below_the_caret_when_it_fits() {
-        assert_eq!(place(caret(100, 300), 200, 150, Some(WORK), false), (100, 322, false));
+        assert_eq!(
+            place(caret(100, 300), 200, 150, Some(WORK), false),
+            (100, 322, false)
+        );
     }
 
     #[test]
     fn flips_above_near_the_bottom() {
         // 1000 + 20 + 2 + 150 > 1040, so the window goes above: 1000 - 2 - 150.
-        assert_eq!(place(caret(100, 1000), 200, 150, Some(WORK), false), (100, 848, true));
+        assert_eq!(
+            place(caret(100, 1000), 200, 150, Some(WORK), false),
+            (100, 848, true)
+        );
     }
 
     #[test]
     fn stays_above_once_flipped_while_it_fits() {
         // A shorter list would fit below, but the window keeps its side.
-        assert_eq!(place(caret(100, 900), 200, 60, Some(WORK), true), (100, 838, true));
-        assert_eq!(place(caret(100, 900), 200, 60, Some(WORK), false), (100, 922, false));
+        assert_eq!(
+            place(caret(100, 900), 200, 60, Some(WORK), true),
+            (100, 838, true)
+        );
+        assert_eq!(
+            place(caret(100, 900), 200, 60, Some(WORK), false),
+            (100, 922, false)
+        );
         // Above no longer fits: fall back to below.
-        assert_eq!(place(caret(100, 50), 200, 150, Some(WORK), true), (100, 72, false));
+        assert_eq!(
+            place(caret(100, 50), 200, 150, Some(WORK), true),
+            (100, 72, false)
+        );
     }
 
     #[test]
     fn shifts_left_at_the_right_edge() {
-        assert_eq!(place(caret(1850, 300), 200, 150, Some(WORK), false), (1720, 322, false));
+        assert_eq!(
+            place(caret(1850, 300), 200, 150, Some(WORK), false),
+            (1720, 322, false)
+        );
     }
 
     #[test]
     fn stays_below_when_neither_side_fits() {
-        let short = RECT { left: 0, top: 0, right: 1920, bottom: 200 };
-        assert_eq!(place(caret(100, 100), 200, 150, Some(short), false), (100, 122, false));
+        let short = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 200,
+        };
+        assert_eq!(
+            place(caret(100, 100), 200, 150, Some(short), false),
+            (100, 122, false)
+        );
     }
 }

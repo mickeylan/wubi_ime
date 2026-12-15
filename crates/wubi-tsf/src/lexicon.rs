@@ -3,41 +3,102 @@
 
 use crate::trace::trace;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use wubi_ime_core::Mix;
+use wubi_lex::user_table_store::{UserTableCache, UserTableStore};
 use wubi_lex::{Lexicon, PinyinLexicon, ReverseIndex};
 
-static LEXICON: OnceLock<Result<Arc<Lexicon>, String>> = OnceLock::new();
-static MIX: OnceLock<Option<Arc<Mix>>> = OnceLock::new();
+struct Tables {
+    cache: UserTableCache,
+    store: UserTableStore,
+    last_poll: Option<Instant>,
+}
+
+static TABLES: OnceLock<Result<Mutex<Tables>, String>> = OnceLock::new();
+static MIX: OnceLock<Mutex<Option<Arc<Mix>>>> = OnceLock::new();
+const USER_TABLE_POLL: Duration = Duration::from_secs(1);
 
 /// The Microsoft Pinyin lexicon. It is read in place and never shipped.
 const PINYIN_FILE: &str = r"InputMethod\CHS\ChsPinyin.lex";
 
 /// Return the loaded lexicon, attempting the one-time load on first use.
 pub fn lexicon() -> Result<Arc<Lexicon>, String> {
-    LEXICON.get_or_init(load).clone()
+    let tables = TABLES
+        .get_or_init(load_tables)
+        .as_ref()
+        .map_err(Clone::clone)?;
+    Ok(tables
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .cache
+        .lexicon())
+}
+
+/// Poll the user overlay at a bounded rate. A bad update leaves the cache and
+/// its Arc untouched. Callers only use the returned Arc between compositions.
+pub fn refresh_user_table() -> Result<Arc<Lexicon>, String> {
+    let tables = TABLES
+        .get_or_init(load_tables)
+        .as_ref()
+        .map_err(Clone::clone)?;
+    let mut tables = tables.lock().unwrap_or_else(|e| e.into_inner());
+    if tables
+        .last_poll
+        .is_some_and(|at| at.elapsed() < USER_TABLE_POLL)
+    {
+        return Ok(tables.cache.lexicon());
+    }
+    tables.last_poll = Some(Instant::now());
+    let store = tables.store.clone();
+    match tables.cache.refresh(&store) {
+        Ok(true) => {
+            let lex = tables.cache.lexicon();
+            drop(tables);
+            // Reverse lookup must describe the same overlay as direct lookup.
+            if let Some(mix) = load_mix_for(&lex) {
+                *MIX.get_or_init(|| Mutex::new(None))
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(mix);
+            }
+            Ok(lex)
+        }
+        Ok(false) => Ok(tables.cache.lexicon()),
+        Err(error) => {
+            trace!("user table {} -> {error}", tables.store.path().display());
+            Ok(tables.cache.lexicon())
+        }
+    }
 }
 
 /// Mixed-input data if it has finished loading; `None` while loading or
 /// when the Pinyin lexicon is missing.
 pub fn mix_if_ready() -> Option<Arc<Mix>> {
-    MIX.get().cloned().flatten()
+    MIX.get()
+        .and_then(|mix| mix.lock().unwrap_or_else(|e| e.into_inner()).clone())
 }
 
 /// Start loading the mixed-input data on a background thread (about half a
 /// second), so the first key press does not wait for it.
 pub fn warm_mix() {
-    if MIX.get().is_none() {
+    let mix = MIX.get_or_init(|| Mutex::new(None));
+    if mix.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
         let _ = std::thread::Builder::new()
             .name("wubi-pinyin".into())
             .spawn(|| {
-                MIX.get_or_init(load_mix);
+                let loaded = lexicon().ok().and_then(|lex| load_mix_for(&lex));
+                let mut slot = MIX
+                    .get_or_init(|| Mutex::new(None))
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if slot.is_none() {
+                    *slot = loaded;
+                }
             });
     }
 }
 
-fn load_mix() -> Option<Arc<Mix>> {
-    let lex = lexicon().ok()?;
+fn load_mix_for(lex: &Lexicon) -> Option<Arc<Mix>> {
     let windir = std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into());
     let path = PathBuf::from(windir).join(PINYIN_FILE);
     let started = std::time::Instant::now();
@@ -48,7 +109,7 @@ fn load_mix() -> Option<Arc<Mix>> {
             return None;
         }
     };
-    let codes = ReverseIndex::new(&lex);
+    let codes = ReverseIndex::new(lex);
     trace!(
         "pinyin words={} codes={} in {:?}",
         pinyin.len(),
@@ -58,7 +119,27 @@ fn load_mix() -> Option<Arc<Mix>> {
     Some(Arc::new(Mix { pinyin, codes }))
 }
 
-fn load() -> Result<Arc<Lexicon>, String> {
+fn load_tables() -> Result<Mutex<Tables>, String> {
+    let base = load_base()?;
+    let appdata = std::env::var_os("APPDATA").ok_or_else(|| "APPDATA is not set".to_string())?;
+    let store = UserTableStore::new(
+        PathBuf::from(appdata)
+            .join("WubiIME")
+            .join("user_dict.yaml"),
+    );
+    let mut cache = UserTableCache::new(base);
+    // Missing is an empty overlay; malformed data must not prevent the system table loading.
+    if let Err(error) = cache.refresh(&store) {
+        trace!("user table {} -> {error}", store.path().display());
+    }
+    Ok(Mutex::new(Tables {
+        cache,
+        store,
+        last_poll: Some(Instant::now()),
+    }))
+}
+
+fn load_base() -> Result<Arc<Lexicon>, String> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     for var in ["WUBI_YAML", "WUBI_TABLE"] {
         if let Ok(value) = std::env::var(var) {

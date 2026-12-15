@@ -1,20 +1,17 @@
 //! TSF text service: key sink, composition edit sessions, and candidate UI.
 
 use crate::learning_store;
-use crate::lexicon::{dll_dir, lexicon, mix_if_ready, warm_mix};
+use crate::lexicon::{dll_dir, lexicon, mix_if_ready, refresh_user_table, warm_mix};
 use crate::settings_store;
 use crate::state::{lock, SharedState, State};
 use crate::status_window::StatusItem;
 use crate::trace::trace;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
-use wubi_ime_core::punct::{full_shape, has_full_width, Punctuator};
-use wubi_ime_core::{Outcome, Session};
-use wubi_lex::{Candidate, Lexicon};
-use windows::core::{implement, Interface, IUnknown, Ref, Result, BOOL};
+use windows::core::{implement, IUnknown, Interface, Ref, Result, BOOL};
 use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
-use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::System::Com::{IClassFactory, IClassFactory_Impl};
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
@@ -22,15 +19,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::TextServices::{
     ITfCompartmentMgr, ITfComposition, ITfCompositionSink, ITfCompositionSink_Impl, ITfContext,
     ITfContextComposition, ITfEditRecord, ITfEditSession, ITfEditSession_Impl,
-    ITfInsertAtSelection, ITfKeyEventSink,
-    ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfRange, ITfSource, ITfTextEditSink,
-    ITfTextEditSink_Impl, ITfTextInputProcessor,
+    ITfInsertAtSelection, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfRange,
+    ITfSource, ITfTextEditSink, ITfTextEditSink_Impl, ITfTextInputProcessor,
     ITfTextInputProcessor_Impl, ITfThreadFocusSink, ITfThreadFocusSink_Impl, ITfThreadMgr,
     GUID_COMPARTMENT_EMPTYCONTEXT, GUID_COMPARTMENT_KEYBOARD_DISABLED,
     GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, TF_AE_NONE, TF_ANCHOR_END, TF_ANCHOR_START,
     TF_CONTEXT_EDIT_CONTEXT_FLAGS, TF_ES_ASYNCDONTCARE, TF_ES_READWRITE, TF_ES_SYNC,
     TF_IAS_QUERYONLY, TF_SELECTION, TF_SELECTIONSTYLE,
 };
+use wubi_ime_core::punct::{full_shape, has_full_width, Punctuator};
+use wubi_ime_core::{Outcome, Session};
+use wubi_lex::{Candidate, Lexicon};
 
 const VK_BACK: u16 = 0x08;
 const VK_RETURN: u16 = 0x0D;
@@ -47,6 +46,10 @@ const VK_Y: u16 = 0x59;
 const VK_Z: u16 = 0x5A;
 const VK_NUMPAD0: u16 = 0x60;
 const VK_NUMPAD9: u16 = 0x69;
+const VK_ADD: u16 = 0x6B;
+const VK_SUBTRACT: u16 = 0x6D;
+const VK_OEM_PLUS: u16 = 0xBB;
+const VK_OEM_MINUS: u16 = 0xBD;
 const VK_OEM_PERIOD: u16 = 0xBE;
 /// Scan code of the right Shift key.
 const RIGHT_SHIFT_SCAN: isize = 0x36;
@@ -58,10 +61,17 @@ const SHIFT_TAP: Duration = Duration::from_millis(500);
 pub enum DocOp {
     None,
     /// Replace the composition text with the typed code letters.
-    Update { text: String },
+    Update {
+        text: String,
+    },
     /// Replace the composition text with `text` and end the composition;
     /// optionally start a new composition containing `next`.
-    Commit { text: String, next: Option<String> },
+    Commit {
+        text: String,
+        next: Option<String>,
+    },
+    /// Close only the document preedit; keep selected words in the popup.
+    Stage,
     /// Remove the composition text and end the composition.
     Cancel,
 }
@@ -95,20 +105,32 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
         }
         .into();
         let advised = unsafe { keystroke_mgr.AdviseKeyEventSink(tid, &key_sink, true) };
-        trace!("Activate tid={tid} AdviseKeyEventSink={:?}", advised.as_ref().map_err(|e| e.code()));
+        trace!(
+            "Activate tid={tid} AdviseKeyEventSink={:?}",
+            advised.as_ref().map_err(|e| e.code())
+        );
         advised?;
         // A Chinese keyboard TIP starts in the open (Chinese input) state, as
         // SampleIME and Weasel do; TSF and CUAS treat a closed IME as English mode.
         let opened = set_keyboard_open(&tm, tid, Some(1));
         trace!("Activate OPENCLOSE=1 -> {:?}", opened.map_err(|e| e.code()));
-        trace!("Activate lexicon -> {:?}", lexicon().err().map(|e| e.to_string()));
+        trace!(
+            "Activate lexicon -> {:?}",
+            lexicon().err().map(|e| e.to_string())
+        );
         warm_mix();
         let focus_cookie = tm
             .cast::<ITfSource>()
             .and_then(|source| unsafe { source.AdviseSink(&ITfThreadFocusSink::IID, &key_sink) });
-        trace!("Activate ThreadFocusSink={:?}", focus_cookie.as_ref().map_err(|e| e.code()));
-        let focused = unsafe { tm.IsThreadFocus() }.map(|f| f.as_bool()).unwrap_or(false);
+        trace!(
+            "Activate ThreadFocusSink={:?}",
+            focus_cookie.as_ref().map_err(|e| e.code())
+        );
+        let focused = unsafe { tm.IsThreadFocus() }
+            .map(|f| f.as_bool())
+            .unwrap_or(false);
         let mut st = lock(&self.state);
+        attach_tables(&mut st);
         learning_store::load(st.session.learning_mut());
         apply_config(&mut st, true);
         st.tid = tid;
@@ -130,7 +152,12 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
         // invoked synchronously and lock it.
         let (tm, tid, focus_cookie, edit_sink) = {
             let mut st = lock(&self.state);
-            (st.thread_mgr.clone(), st.tid, st.focus_cookie.take(), st.edit_sink.take())
+            (
+                st.thread_mgr.clone(),
+                st.tid,
+                st.focus_cookie.take(),
+                st.edit_sink.take(),
+            )
         };
         unwatch(edit_sink);
         if let Some(tm) = tm {
@@ -155,6 +182,8 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
         st.thread_mgr = None;
         st.tid = 0;
         st.session = Session::new(wubi_ime_core::Settings::default());
+        st.lexicon = None;
+        st.mix = None;
         st.candidate_window.hide();
         st.candidate_window.destroy();
         st.status_window.destroy();
@@ -213,7 +242,12 @@ fn cancel_active_composition(state: &SharedState) {
 
 /// Sink object: receives key events, composition termination, thread focus
 /// and the end of document edits.
-#[implement(ITfKeyEventSink, ITfCompositionSink, ITfThreadFocusSink, ITfTextEditSink)]
+#[implement(
+    ITfKeyEventSink,
+    ITfCompositionSink,
+    ITfThreadFocusSink,
+    ITfTextEditSink
+)]
 pub struct EventSink {
     pub state: SharedState,
 }
@@ -247,14 +281,18 @@ impl ITfKeyEventSink_Impl for EventSink_Impl {
             trace!("OnTestKeyDown vk={vk:#x} -> 0 (modifier down)");
             return Ok(BOOL(0));
         }
-        if let Err(error) = lexicon() {
-            trace!("OnTestKeyDown vk={vk:#x} -> 0 (lexicon: {error})");
+        let mut st = lock(&self.state);
+        attach_tables(&mut st);
+        if st.lexicon.is_none() {
+            trace!("OnTestKeyDown vk={vk:#x} -> 0 (no lexicon)");
             return Ok(BOOL(0));
         }
-        let mut st = lock(&self.state);
         attach_mix(&mut st);
         let eaten = would_consume(&st, vk);
-        trace!("OnTestKeyDown vk={vk:#x} pic={} -> {eaten}", !_pic.is_null());
+        trace!(
+            "OnTestKeyDown vk={vk:#x} pic={} -> {eaten}",
+            !_pic.is_null()
+        );
         Ok(BOOL(eaten as i32))
     }
 
@@ -270,12 +308,7 @@ impl ITfKeyEventSink_Impl for EventSink_Impl {
         Ok(BOOL((vk == VK_SHIFT.0 && shift_tap_ready(&st)) as i32))
     }
 
-    fn OnKeyDown(
-        &self,
-        pic: Ref<'_, ITfContext>,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> Result<BOOL> {
+    fn OnKeyDown(&self, pic: Ref<'_, ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
         let vk = (wparam.0 & 0xFF) as u16;
         // Some hosts (e.g. Chromium) call OnKeyDown without OnTestKeyDown.
         note_key_down(&self.state, vk, lparam);
@@ -290,10 +323,6 @@ impl ITfKeyEventSink_Impl for EventSink_Impl {
         if modifiers_down() {
             return Ok(BOOL(0));
         }
-        let lex = match lexicon() {
-            Ok(lex) => lex,
-            Err(_) => return Ok(BOOL(0)),
-        };
         let ctx = pic.cloned();
         trace!("OnKeyDown vk={vk:#x} pic={}", ctx.is_some());
         let (consumed, op, tid, was_inline) = {
@@ -301,7 +330,11 @@ impl ITfKeyEventSink_Impl for EventSink_Impl {
             if let Some(context) = &ctx {
                 st.context = Some(context.clone());
             }
+            attach_tables(&mut st);
             attach_mix(&mut st);
+            let Some(lex) = st.lexicon.clone() else {
+                return Ok(BOOL(0));
+            };
             let was_inline = st.session.is_inline_ascii();
             let (consumed, op) = process_key(&mut st, &lex, vk);
             (consumed, op, st.tid, was_inline)
@@ -331,17 +364,13 @@ impl ITfKeyEventSink_Impl for EventSink_Impl {
 
     /// A quick Shift tap with no other key in between switches modes; see
     /// [`shift_tap`].
-    fn OnKeyUp(
-        &self,
-        pic: Ref<'_, ITfContext>,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> Result<BOOL> {
+    fn OnKeyUp(&self, pic: Ref<'_, ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
         let vk = (wparam.0 & 0xFF) as u16;
         let right = (lparam.0 >> 16) & 0xFF == RIGHT_SHIFT_SCAN;
-        let lex = lexicon().ok();
         let (context, tid, op) = {
             let mut st = lock(&self.state);
+            attach_tables(&mut st);
+            let lex = st.lexicon.clone();
             st.last_key = None;
             if vk != VK_SHIFT.0 || !st.shift_pending {
                 return Ok(BOOL(0));
@@ -424,7 +453,13 @@ impl ITfTextEditSink_Impl for EventSink_Impl {
             st.tid
         };
         // The document is read-only here, so the cancel runs as a queued edit session.
-        run_edit(&self.state, context, tid, DocOp::Cancel, TF_ES_ASYNCDONTCARE);
+        run_edit(
+            &self.state,
+            context,
+            tid,
+            DocOp::Cancel,
+            TF_ES_ASYNCDONTCARE,
+        );
         Ok(())
     }
 }
@@ -562,7 +597,10 @@ impl EditSession {
                     st.range = Some(range);
                 }
             }
-            DocOp::Cancel => {
+            DocOp::Stage | DocOp::Cancel => {
+                // Detach before clearing: Notepad can terminate an empty
+                // composition synchronously. Its callback must not reset the
+                // staged session. The next letter or commit starts a new range.
                 let (comp, range) = {
                     let mut st = lock(&self.state);
                     (st.composition.take(), st.range.take())
@@ -577,7 +615,10 @@ impl EditSession {
         }
         let composition = lock(&self.state).range.clone();
         let anchor = compute_anchor(&self.context, ec, composition.as_ref());
-        trace!("anchor -> {:?}", anchor.map(|rc| (rc.left, rc.top, rc.right, rc.bottom)));
+        trace!(
+            "anchor -> {:?}",
+            anchor.map(|rc| (rc.left, rc.top, rc.right, rc.bottom))
+        );
         let mut st = lock(&self.state);
         // Keep the last good position when the layout cannot be measured, rather
         // than jumping to a fallback such as the edge of the document view.
@@ -700,7 +741,10 @@ fn note_key_down(state: &SharedState, vk: u16, lparam: LPARAM) {
 }
 
 fn shift_tap_ready(st: &State) -> bool {
-    st.shift_pending && st.shift_since.is_some_and(|since| since.elapsed() < SHIFT_TAP)
+    st.shift_pending
+        && st
+            .shift_since
+            .is_some_and(|since| since.elapsed() < SHIFT_TAP)
 }
 
 /// Whether punctuation `ch` is typed full width. `.` and `:` right after a
@@ -743,7 +787,10 @@ fn toggle_mode(st: &mut State) -> DocOp {
     } else {
         st.session
             .take_raw()
-            .map_or(DocOp::None, |code| DocOp::Commit { text: code, next: None })
+            .map_or(DocOp::None, |code| DocOp::Commit {
+                text: code,
+                next: None,
+            })
     };
     refresh_window(st);
     refresh_status(st);
@@ -774,7 +821,11 @@ fn shift_tap(st: &mut State, right: bool, lex: &Lexicon) -> DocOp {
     } else {
         outcome_to_op(st.session.enter_inline_ascii(None), &st.session).1
     };
-    trace!("shift tap right={right} -> chinese={} inline={}", st.chinese, st.session.is_inline_ascii());
+    trace!(
+        "shift tap right={right} -> chinese={} inline={}",
+        st.chinese,
+        st.session.is_inline_ascii()
+    );
     refresh_window(st);
     refresh_status(st);
     op
@@ -859,7 +910,10 @@ fn run_edit(
     .into();
     let hr = unsafe { context.RequestEditSession(tid, &es, flags | TF_ES_READWRITE) };
     // Ok(0x40300) is TF_S_ASYNC: the session was queued.
-    trace!("RequestEditSession -> {:?}", hr.as_ref().map(|h| h.0).map_err(|e| e.code()));
+    trace!(
+        "RequestEditSession -> {:?}",
+        hr.as_ref().map(|h| h.0).map_err(|e| e.code())
+    );
     hr.is_ok()
 }
 
@@ -885,7 +939,10 @@ fn watch_context(state: &SharedState, context: &ITfContext) {
     let cookie = context
         .cast::<ITfSource>()
         .and_then(|source| unsafe { source.AdviseSink(&ITfTextEditSink::IID, &sink) });
-    trace!("TextEditSink -> {:?}", cookie.as_ref().map_err(|e| e.code()));
+    trace!(
+        "TextEditSink -> {:?}",
+        cookie.as_ref().map_err(|e| e.code())
+    );
     lock(state).edit_sink = Some((context.clone(), cookie.unwrap_or(NO_COOKIE)));
 }
 
@@ -909,7 +966,11 @@ fn caret_outside(context: &ITfContext, ec: u32, composition: &ITfRange) -> bool 
     unsafe {
         let mut selections: [TF_SELECTION; 1] = std::array::from_fn(|_| TF_SELECTION::default());
         let mut fetched = 0u32;
-        if context.GetSelection(ec, 0, &mut selections, &mut fetched).is_err() || fetched == 0 {
+        if context
+            .GetSelection(ec, 0, &mut selections, &mut fetched)
+            .is_err()
+            || fetched == 0
+        {
             return false;
         }
         let Some(selection) = std::mem::ManuallyDrop::take(&mut selections[0].range) else {
@@ -945,15 +1006,18 @@ fn input_disabled(state: &SharedState, pic: Option<&ITfContext>) -> bool {
     let Ok(mgr) = context.cast::<ITfCompartmentMgr>() else {
         return false;
     };
-    [GUID_COMPARTMENT_KEYBOARD_DISABLED, GUID_COMPARTMENT_EMPTYCONTEXT]
-        .iter()
-        .any(|guid| unsafe {
-            mgr.GetCompartment(guid)
-                .and_then(|compartment| compartment.GetValue())
-                .ok()
-                .and_then(|value| i32::try_from(&value).ok())
-                .is_some_and(|value| value != 0)
-        })
+    [
+        GUID_COMPARTMENT_KEYBOARD_DISABLED,
+        GUID_COMPARTMENT_EMPTYCONTEXT,
+    ]
+    .iter()
+    .any(|guid| unsafe {
+        mgr.GetCompartment(guid)
+            .and_then(|compartment| compartment.GetValue())
+            .ok()
+            .and_then(|value| i32::try_from(&value).ok())
+            .is_some_and(|value| value != 0)
+    })
 }
 
 /// Status bar click, delivered by the window procedure on the TSF thread.
@@ -1001,7 +1065,11 @@ fn open_settings() {
         return;
     };
     let result = std::process::Command::new(&exe).spawn();
-    trace!("open_settings {} -> {:?}", exe.display(), result.map(|child| child.id()));
+    trace!(
+        "open_settings {} -> {:?}",
+        exe.display(),
+        result.map(|child| child.id())
+    );
 }
 
 fn refresh_status(st: &mut State) {
@@ -1009,7 +1077,8 @@ fn refresh_status(st: &mut State) {
         let chinese = st.chinese && !st.session.is_inline_ascii();
         let (full_shape, full_width_punct) = (st.full_shape, st.full_width_punct);
         let emoji = st.emoji_button;
-        st.status_window.show(chinese, full_shape, full_width_punct, emoji);
+        st.status_window
+            .show(chinese, full_shape, full_width_punct, emoji);
     } else {
         st.status_window.hide();
     }
@@ -1033,11 +1102,43 @@ fn apply_config(st: &mut State, activating: bool) {
 
 /// Gives the session the mixed-input data once the background load is done.
 /// A composition in progress keeps its current candidates until the next key.
-fn attach_mix(st: &mut State) {
-    if !st.session.has_mix() {
-        if let Some(mix) = mix_if_ready() {
-            st.session.set_mix(Some(mix));
+fn attach_tables(st: &mut State) {
+    // Never swap lookup data while candidates from the old table are active.
+    if st.session.is_composing() {
+        return;
+    }
+    match refresh_user_table() {
+        Ok(lex) => st.lexicon = Some(lex),
+        Err(error) => {
+            trace!("user table refresh -> {error}");
+            if st.lexicon.is_none() {
+                st.lexicon = lexicon().ok();
+            }
         }
+    }
+}
+
+fn attach_mix(st: &mut State) {
+    if let Some(mix) = mix_if_ready() {
+        let changed = st.mix.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &mix));
+        if changed {
+            st.session.set_mix(Some(mix.clone()));
+            st.mix = Some(mix);
+        }
+    }
+}
+
+/// Paging aliases precede punctuation only for a multi-page candidate list.
+/// The key sinks have already passed Ctrl/Alt/Win shortcuts through.
+fn paging_key(session: &Session, vk: u16) -> u16 {
+    if !session.has_multiple_pages() {
+        return vk;
+    }
+    match vk {
+        VK_OEM_PLUS | VK_ADD => VK_NEXT, // both '=' and Shift+'='
+        VK_SUBTRACT => VK_PRIOR,
+        VK_OEM_MINUS if !shift_down() => VK_PRIOR, // keep '_' as punctuation
+        _ => vk,
     }
 }
 
@@ -1046,6 +1147,7 @@ fn would_consume(st: &State, vk: u16) -> bool {
     if !st.chinese {
         return false;
     }
+    let vk = paging_key(&st.session, vk);
     let composing = st.session.is_composing();
     if st.session.is_inline_ascii() && matches!(vk, VK_A..=VK_Z | VK_0..=VK_9) {
         return true;
@@ -1080,6 +1182,7 @@ fn process_key(st: &mut State, lex: &Lexicon, vk: u16) -> (bool, DocOp) {
     if !st.chinese {
         return (false, DocOp::None);
     }
+    let vk = paging_key(&st.session, vk);
     if st.session.is_inline_ascii() {
         let ch = match vk {
             VK_A..=VK_Z => Some(letter_char(vk)),
@@ -1206,6 +1309,9 @@ fn outcome_to_op(out: Outcome, session: &Session) -> (bool, DocOp) {
         return (true, DocOp::Cancel);
     }
     if out.changed && session.is_composing() {
+        if session.buffer().is_empty() && !session.staged_text().is_empty() {
+            return (true, DocOp::Stage);
+        }
         return (
             true,
             DocOp::Update {
@@ -1226,18 +1332,27 @@ fn candidate_label(index: usize, candidate: &Candidate, hint: Option<String>) ->
     }
 }
 
+/// Keep staged selections visible even between syllables, when there are no
+/// active candidates. Staged text stays in this popup until the final commit;
+/// document Update operations continue to contain only the active raw letters.
+fn candidate_view(session: &Session) -> Option<(String, Vec<String>, usize)> {
+    if !session.is_composing()
+        || (session.candidates().is_empty() && session.staged_text().is_empty())
+    {
+        return None;
+    }
+    let items = session
+        .candidates()
+        .iter()
+        .enumerate()
+        .map(|(index, candidate)| candidate_label(index, candidate, session.hint(candidate)))
+        .collect();
+    Some((session.candidate_text(), items, session.selected()))
+}
+
 fn refresh_window(st: &mut State) {
-    if st.session.is_composing() && !st.session.candidates().is_empty() {
-        let items: Vec<String> = st
-            .session
-            .candidates()
-            .iter()
-            .enumerate()
-            .map(|(index, candidate)| candidate_label(index, candidate, st.session.hint(candidate)))
-            .collect();
-        let selected = st.session.selected();
+    if let Some((code, items, selected)) = candidate_view(&st.session) {
         let anchor = st.anchor;
-        let code = st.session.buffer().to_string();
         st.candidate_window.show(&code, &items, selected, anchor);
     } else {
         st.candidate_window.hide();
@@ -1253,6 +1368,305 @@ mod com_object_tests {
     use windows::Win32::Foundation::E_NOINTERFACE;
     use windows::Win32::System::Com::IClassFactory;
     use windows::Win32::UI::TextServices::ITfCompositionSink;
+
+    #[test]
+    fn staged_pinyin_stays_in_popup_until_a_single_document_commit() {
+        let lex = Lexicon::from_bytes(wubi_lex::build_lexicon(&[("wq", 1, "你")])).unwrap();
+        let mut session = Session::new(wubi_ime_core::Settings::default());
+        session.set_mix(Some(Arc::new(wubi_ime_core::Mix {
+            pinyin: wubi_lex::PinyinLexicon::from_words(&[("ni", "你"), ("zai", "在")]),
+            codes: wubi_lex::ReverseIndex::new(&lex),
+        })));
+        for key in "ni".chars() {
+            session.type_letter(key, &lex);
+        }
+        let out = session.digit(1);
+        let (consumed, op) = outcome_to_op(out, &session);
+        assert!(consumed);
+        assert!(matches!(op, DocOp::Stage));
+        let (header, items, _) = candidate_view(&session).unwrap();
+        assert_eq!(header, "你");
+        assert!(items.is_empty());
+        for key in "zai".chars() {
+            session.type_letter(key, &lex);
+        }
+        let (header, items, _) = candidate_view(&session).unwrap();
+        assert_eq!(header, "你zai");
+        assert_eq!(items, ["1. 在"]);
+        let out = session.digit(1);
+        assert!(matches!(outcome_to_op(out, &session), (true, DocOp::Stage)));
+        assert_eq!(candidate_view(&session).unwrap().0, "你在");
+        let out = session.space();
+        let (_, op) = outcome_to_op(out, &session);
+        assert!(matches!(op, DocOp::Commit { text, next: None } if text == "你在"));
+        assert!(candidate_view(&session).is_none());
+    }
+
+    #[test]
+    fn paged_mixed_candidates_use_local_numbers_and_one_final_commit() {
+        let lex = Lexicon::from_bytes(wubi_lex::build_lexicon(&[
+            ("sh", 1, "甲"),
+            ("sh", 2, "乙"),
+            ("sh", 3, "丙"),
+            ("sh", 4, "丁"),
+            ("sh", 5, "戊"),
+            ("iphg", 6, "上海"),
+        ]))
+        .unwrap();
+        let mut session = Session::new(wubi_ime_core::Settings::default());
+        session.set_mix(Some(Arc::new(wubi_ime_core::Mix {
+            pinyin: wubi_lex::PinyinLexicon::from_words(&[("shang hai", "上海")]),
+            codes: wubi_lex::ReverseIndex::new(&lex),
+        })));
+        for key in "sh".chars() {
+            session.type_letter(key, &lex);
+        }
+        let (_, items, selected) = candidate_view(&session).unwrap();
+        assert_eq!(items, ["1. 甲", "2. 乙", "3. 丙", "4. 丁", "5. 戊"]);
+        assert_eq!(selected, 0);
+        session.page(1);
+        let (header, items, selected) = candidate_view(&session).unwrap();
+        assert_eq!(header, "sh");
+        assert_eq!(items, ["1. 上海(iphg)"]);
+        assert_eq!(selected, 0);
+        let out = session.digit(1);
+        assert!(matches!(outcome_to_op(out, &session), (true, DocOp::Stage)));
+        assert_eq!(candidate_view(&session).unwrap().0, "上海");
+        assert!(session.learning().is_empty());
+        let out = session.space();
+        assert!(matches!(outcome_to_op(out, &session),
+            (true, DocOp::Commit { text, next: None }) if text == "上海"));
+        assert_eq!(session.learning().phrases("sh"), [("sh", "上海", 1)]);
+        assert!(candidate_view(&session).is_none());
+    }
+
+    #[test]
+    fn inline_ascii_undo_restores_code_document_and_popup_candidates() {
+        let lex = Lexicon::from_bytes(wubi_lex::build_lexicon(&[])).unwrap();
+        let mut session = Session::new(wubi_ime_core::Settings::default());
+        session.set_mix(Some(Arc::new(wubi_ime_core::Mix {
+            pinyin: wubi_lex::PinyinLexicon::from_words(&[("ni", "你")]),
+            codes: wubi_lex::ReverseIndex::new(&lex),
+        })));
+        for key in "ni".chars() {
+            session.type_letter(key, &lex);
+        }
+        session.digit(1);
+        session.enter_inline_ascii(Some('A'));
+        session.backspace(&lex);
+        let out = session.backspace(&lex);
+        assert!(!session.is_inline_ascii());
+        assert!(matches!(outcome_to_op(out, &session),
+            (true, DocOp::Update { text }) if text == "ni"));
+        let (header, items, selected) = candidate_view(&session).unwrap();
+        assert_eq!(header, "ni");
+        assert_eq!(items, ["1. 你"]);
+        assert_eq!(selected, 0);
+        assert!(session.learning().is_empty());
+        let out = session.space();
+        assert!(matches!(outcome_to_op(out, &session),
+            (true, DocOp::Commit { text, next: None }) if text == "你"));
+    }
+
+    #[test]
+    fn cancelling_staged_pinyin_clears_document_composition_and_popup() {
+        let lex = Lexicon::from_bytes(wubi_lex::build_lexicon(&[])).unwrap();
+        let mut session = Session::new(wubi_ime_core::Settings::default());
+        session.set_mix(Some(Arc::new(wubi_ime_core::Mix {
+            pinyin: wubi_lex::PinyinLexicon::from_words(&[("ni", "你")]),
+            codes: wubi_lex::ReverseIndex::new(&lex),
+        })));
+        for key in "ni".chars() {
+            session.type_letter(key, &lex);
+        }
+        session.digit(1);
+        let out = session.escape();
+        assert!(matches!(
+            outcome_to_op(out, &session),
+            (true, DocOp::Cancel)
+        ));
+        assert!(candidate_view(&session).is_none());
+        assert!(session.learning().is_empty());
+    }
+
+    // SetKeyboardState affects only this test thread, not the user's keyboard.
+    struct TestKeyboard([u8; 256]);
+
+    impl TestKeyboard {
+        fn new() -> Self {
+            let mut saved = [0; 256];
+            unsafe {
+                windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardState(&mut saved).unwrap();
+            }
+            let keyboard = Self(saved);
+            keyboard.set(&[]);
+            keyboard
+        }
+
+        fn set(&self, keys: &[u16]) {
+            let mut state = [0; 256];
+            for &key in keys {
+                state[key as usize] = 0x80;
+            }
+            unsafe {
+                windows::Win32::UI::Input::KeyboardAndMouse::SetKeyboardState(&state).unwrap();
+            }
+        }
+    }
+
+    impl Drop for TestKeyboard {
+        fn drop(&mut self) {
+            unsafe {
+                windows::Win32::UI::Input::KeyboardAndMouse::SetKeyboardState(&self.0).unwrap();
+            }
+        }
+    }
+
+    fn paging_test_state(count: usize) -> (State, Lexicon) {
+        let records = [
+            ("aa", 1, "甲"),
+            ("aa", 2, "乙"),
+            ("aa", 3, "丙"),
+            ("aa", 4, "丁"),
+            ("aa", 5, "戊"),
+            ("aa", 6, "己"),
+        ];
+        let lex = Lexicon::from_bytes(wubi_lex::build_lexicon(&records[..count])).unwrap();
+        let mut st = State::new();
+        st.session.type_letter('a', &lex);
+        (st, lex)
+    }
+
+    #[test]
+    fn paging_aliases_match_page_keys_in_both_directions_and_wrap() {
+        let keyboard = TestKeyboard::new();
+        for shift in [false, true] {
+            keyboard.set(if shift { &[VK_SHIFT.0] } else { &[] });
+            for (alias, page) in [
+                (VK_OEM_PLUS, VK_NEXT),
+                (VK_ADD, VK_NEXT),
+                (VK_OEM_MINUS, VK_PRIOR),
+                (VK_SUBTRACT, VK_PRIOR),
+            ] {
+                if shift && alias == VK_OEM_MINUS {
+                    continue;
+                }
+                let (mut st, lex) = paging_test_state(6);
+                let (mut reference, _) = paging_test_state(6);
+                st.session.move_selection(3);
+                reference.session.move_selection(3);
+                for _ in 0..3 {
+                    assert!(would_consume(&st, alias));
+                    assert!(matches!(
+                        process_key(&mut st, &lex, alias),
+                        (true, DocOp::None)
+                    ));
+                    assert!(matches!(
+                        process_key(&mut reference, &lex, page),
+                        (true, DocOp::None)
+                    ));
+                    assert_eq!(
+                        candidate_view(&st.session),
+                        candidate_view(&reference.session)
+                    );
+                    assert_eq!(st.session.buffer(), "a");
+                    assert!(st.session.is_composing());
+                    assert!(st.session.learning().is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn paging_aliases_preserve_punctuation_and_passthrough_without_multiple_pages() {
+        let keyboard = TestKeyboard::new();
+        for shift in [false, true] {
+            keyboard.set(if shift { &[VK_SHIFT.0] } else { &[] });
+            for count in [0, 1, 5] {
+                for (key, punctuation) in [
+                    (VK_OEM_PLUS, if shift { "+" } else { "=" }),
+                    (VK_OEM_MINUS, if shift { "——" } else { "-" }),
+                ] {
+                    let (mut st, lex) = paging_test_state(count);
+                    assert!(would_consume(&st, key));
+                    let prefix = if count == 0 { "a" } else { "甲" };
+                    assert!(matches!(process_key(&mut st, &lex, key),
+                        (true, DocOp::Commit { text, next: None }) if text == format!("{prefix}{punctuation}")));
+                    assert!(!st.session.is_composing());
+                    // Outside composition, retain existing punctuation handling.
+                    assert_eq!(would_consume(&st, key), shift && key == VK_OEM_MINUS);
+                    if shift && key == VK_OEM_MINUS {
+                        assert!(matches!(process_key(&mut st, &lex, key),
+                            (true, DocOp::Commit { text, next: None }) if text == "——"));
+                    } else {
+                        assert!(matches!(
+                            process_key(&mut st, &lex, key),
+                            (false, DocOp::None)
+                        ));
+                    }
+                }
+                for key in [VK_ADD, VK_SUBTRACT] {
+                    let (mut st, lex) = paging_test_state(count);
+                    assert!(!would_consume(&st, key));
+                    assert!(matches!(
+                        process_key(&mut st, &lex, key),
+                        (false, DocOp::None)
+                    ));
+                    assert_eq!(st.session.buffer(), "a");
+                }
+            }
+        }
+        keyboard.set(&[VK_SHIFT.0]);
+        let (mut st, lex) = paging_test_state(6);
+        assert!(would_consume(&st, VK_OEM_MINUS));
+        assert!(matches!(process_key(&mut st, &lex, VK_OEM_MINUS),
+            (true, DocOp::Commit { text, next: None }) if text == "甲——"));
+    }
+
+    #[test]
+    fn paging_aliases_do_not_override_english_modes_or_shortcut_guard() {
+        let keyboard = TestKeyboard::new();
+        let (mut st, lex) = paging_test_state(6);
+        st.chinese = false;
+        for key in [VK_OEM_PLUS, VK_OEM_MINUS, VK_ADD, VK_SUBTRACT] {
+            assert!(!would_consume(&st, key));
+            assert!(matches!(
+                process_key(&mut st, &lex, key),
+                (false, DocOp::None)
+            ));
+        }
+        st.chinese = true;
+        st.session.enter_inline_ascii(None);
+        for key in [VK_OEM_PLUS, VK_OEM_MINUS] {
+            assert!(would_consume(&st, key));
+            assert!(matches!(
+                process_key(&mut st, &lex, key),
+                (true, DocOp::Update { .. })
+            ));
+        }
+        assert_eq!(st.session.buffer(), "a=-");
+        for key in [VK_ADD, VK_SUBTRACT] {
+            assert!(!would_consume(&st, key));
+            assert!(matches!(
+                process_key(&mut st, &lex, key),
+                (false, DocOp::None)
+            ));
+        }
+        for modifier in [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN] {
+            for shift in [false, true] {
+                let keys = if shift {
+                    vec![modifier.0, VK_SHIFT.0]
+                } else {
+                    vec![modifier.0]
+                };
+                keyboard.set(&keys);
+                assert!(
+                    modifiers_down(),
+                    "shortcut guard must reject modifier {modifier:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn punctuation_keys_follow_the_us_layout() {
@@ -1276,7 +1690,10 @@ mod com_object_tests {
         let service: IUnknown = TextService::new().into();
         let tip: ITfTextInputProcessor = service.cast().expect("QI ITfTextInputProcessor");
         let key: windows::core::Result<ITfKeyEventSink> = tip.cast();
-        assert!(key.is_err(), "text service itself is not the key sink object");
+        assert!(
+            key.is_err(),
+            "text service itself is not the key sink object"
+        );
     }
 
     #[test]

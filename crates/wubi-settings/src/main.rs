@@ -5,36 +5,45 @@
 
 #![windows_subsystem = "windows"]
 
+mod editor;
+mod icon;
+mod user_tables;
+
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::path::PathBuf;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateFontW, GetDC, GetDeviceCaps, GetSysColorBrush, ReleaseDC, SetBkMode, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, COLOR_WINDOW, DEFAULT_CHARSET, FW_BOLD, FW_NORMAL, HDC, HFONT,
-    LOGPIXELSY, OUT_DEFAULT_PRECIS, TRANSPARENT,
+    CLIP_DEFAULT_PRECIS, COLOR_WINDOW, DEFAULT_CHARSET, FW_BOLD, FW_NORMAL, HDC, HFONT, LOGPIXELSY,
+    OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD, RRF_RT_REG_DWORD,
 };
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
+    OPENFILENAMEW,
+};
 use windows::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED};
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRect, CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetDlgItem,
     GetMessageW, IsDialogMessageW, LoadCursorW, MessageBoxW, PostQuitMessage, RegisterClassExW,
-    SendMessageW, SetForegroundWindow, SetProcessDPIAware, SetWindowPos, ShowWindow,
+    SendMessageW, SetForegroundWindow, SetProcessDPIAware, SetWindowPos, ShowWindow, UnregisterClassW,
     TranslateMessage, BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_PUSHBUTTON,
     CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CW_USEDEFAULT,
-    HMENU, IDC_ARROW, IDOK, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_OKCANCEL, MSG,
-    SWP_NOMOVE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND,
-    WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_SETFONT, WNDCLASSEXW, WS_CAPTION,
-    WS_CHILD, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    HMENU, IDC_ARROW, IDOK, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_OKCANCEL, MSG, SWP_NOMOVE,
+    SWP_NOZORDER, SW_RESTORE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_CTLCOLORBTN,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_SETFONT, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use wubi_ime_core::config::{Config, KEY, MAX_CANDIDATES_LIMIT, MIN_CANDIDATES};
 use wubi_ime_core::EnterAction;
 
 const CLASS_NAME: PCWSTR = w!("WubiReplicaSettings");
-const TITLE: &str = "五笔复刻 设置";
+const TITLE: &str = "牧龙五笔 设置";
 
 const ID_DEFAULT_MODE: i32 = 101;
 const ID_INPUT_MODE: i32 = 102;
@@ -48,6 +57,10 @@ const ID_SHAPE_KEY: i32 = 109;
 const ID_CANDIDATES: i32 = 110;
 const ID_EMOJI: i32 = 111;
 const ID_RESTORE: i32 = 112;
+const ID_TABLE_BACKUP: i32 = 113;
+const ID_TABLE_RESTORE: i32 = 114;
+const ID_TABLE_RESET: i32 = 115;
+const ID_TABLE_MANAGE: i32 = 116;
 
 /// Layout at 96 DPI.
 const MARGIN: i32 = 20;
@@ -55,8 +68,11 @@ const WIDTH: i32 = 560;
 const COMBO_WIDTH: i32 = 220;
 
 /// Enter key choices in list order: Microsoft's two, then the replica's.
-const ENTER_ACTIONS: [EnterAction; 3] =
-    [EnterAction::CommitRaw, EnterAction::Clear, EnterAction::CommitTopCandidate];
+const ENTER_ACTIONS: [EnterAction; 3] = [
+    EnterAction::CommitRaw,
+    EnterAction::Clear,
+    EnterAction::CommitTopCandidate,
+];
 
 thread_local! {
     static CONFIG: RefCell<Config> = RefCell::new(Config::default());
@@ -108,7 +124,15 @@ impl Layout {
         (value as f32 * self.scale).round() as i32
     }
 
-    fn control(&self, class: PCWSTR, text: &str, style: WINDOW_STYLE, id: i32, rect: (i32, i32, i32, i32), bold: bool) -> HWND {
+    fn control(
+        &self,
+        class: PCWSTR,
+        text: &str,
+        style: WINDOW_STYLE,
+        id: i32,
+        rect: (i32, i32, i32, i32),
+        bold: bool,
+    ) -> HWND {
         let (x, y, width, height) = rect;
         let hwnd = unsafe {
             CreateWindowExW(
@@ -129,36 +153,74 @@ impl Layout {
         .unwrap_or_default();
         let font = if bold { self.bold } else { self.font };
         unsafe {
-            SendMessageW(hwnd, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+            SendMessageW(
+                hwnd,
+                WM_SETFONT,
+                Some(WPARAM(font.0 as usize)),
+                Some(LPARAM(1)),
+            );
         }
         hwnd
     }
 
     fn header(&mut self, text: &str) {
         self.y += 10;
-        self.control(w!("STATIC"), text, WINDOW_STYLE(0), 0, (MARGIN, self.y, WIDTH - 2 * MARGIN, 24), true);
+        self.control(
+            w!("STATIC"),
+            text,
+            WINDOW_STYLE(0),
+            0,
+            (MARGIN, self.y, WIDTH - 2 * MARGIN, 24),
+            true,
+        );
         self.y += 30;
     }
 
     fn label(&mut self, text: &str) {
-        self.control(w!("STATIC"), text, WINDOW_STYLE(0), 0, (MARGIN, self.y, WIDTH - 2 * MARGIN, 20), false);
+        self.control(
+            w!("STATIC"),
+            text,
+            WINDOW_STYLE(0),
+            0,
+            (MARGIN, self.y, WIDTH - 2 * MARGIN, 20),
+            false,
+        );
         self.y += 22;
     }
 
     fn check(&mut self, id: i32, text: &str) {
         let style = WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP;
-        self.control(w!("BUTTON"), text, style, id, (MARGIN, self.y, WIDTH - 2 * MARGIN, 24), false);
+        self.control(
+            w!("BUTTON"),
+            text,
+            style,
+            id,
+            (MARGIN, self.y, WIDTH - 2 * MARGIN, 24),
+            false,
+        );
         self.y += 30;
     }
 
     fn combo(&mut self, id: i32, label: &str, items: &[&str]) {
         self.label(label);
         let style = WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_TABSTOP | WS_VSCROLL;
-        let combo = self.control(w!("COMBOBOX"), "", style, id, (MARGIN, self.y, COMBO_WIDTH, 240), false);
+        let combo = self.control(
+            w!("COMBOBOX"),
+            "",
+            style,
+            id,
+            (MARGIN, self.y, COMBO_WIDTH, 240),
+            false,
+        );
         for item in items {
             let text = HSTRING::from(*item);
             unsafe {
-                SendMessageW(combo, CB_ADDSTRING, None, Some(LPARAM(text.as_ptr() as isize)));
+                SendMessageW(
+                    combo,
+                    CB_ADDSTRING,
+                    None,
+                    Some(LPARAM(text.as_ptr() as isize)),
+                );
             }
         }
         self.y += 38;
@@ -176,12 +238,19 @@ fn checked(hwnd: HWND, id: i32) -> bool {
 fn set_checked(hwnd: HWND, id: i32, on: bool) {
     let state = if on { BST_CHECKED } else { BST_UNCHECKED };
     unsafe {
-        SendMessageW(item(hwnd, id), BM_SETCHECK, Some(WPARAM(state.0 as usize)), None);
+        SendMessageW(
+            item(hwnd, id),
+            BM_SETCHECK,
+            Some(WPARAM(state.0 as usize)),
+            None,
+        );
     }
 }
 
 fn selection(hwnd: HWND, id: i32) -> usize {
-    unsafe { SendMessageW(item(hwnd, id), CB_GETCURSEL, None, None) }.0.max(0) as usize
+    unsafe { SendMessageW(item(hwnd, id), CB_GETCURSEL, None, None) }
+        .0
+        .max(0) as usize
 }
 
 fn select(hwnd: HWND, id: i32, index: usize) {
@@ -204,14 +273,21 @@ fn show_config(hwnd: HWND, config: &Config) {
     select(hwnd, ID_DEFAULT_MODE, config.default_english as usize);
     select(hwnd, ID_INPUT_MODE, config.pinyin_mix as usize);
     set_checked(hwnd, ID_AUTO_FINALIZE, auto_finalize(config));
-    let enter = ENTER_ACTIONS.iter().position(|a| *a == config.enter_action).unwrap_or(2);
+    let enter = ENTER_ACTIONS
+        .iter()
+        .position(|a| *a == config.enter_action)
+        .unwrap_or(2);
     select(hwnd, ID_ENTER, enter);
     set_checked(hwnd, ID_PINYIN_CAND_CODE, config.pinyin_cand_code);
     set_checked(hwnd, ID_WUBI_CAND_PINYIN, config.wubi_cand_pinyin);
     set_checked(hwnd, ID_DIGIT_PUNCT, config.digit_punct);
     set_checked(hwnd, ID_PUNCT_KEY, config.punct_key);
     set_checked(hwnd, ID_SHAPE_KEY, config.shape_key);
-    select(hwnd, ID_CANDIDATES, (config.max_candidates - MIN_CANDIDATES) as usize);
+    select(
+        hwnd,
+        ID_CANDIDATES,
+        (config.max_candidates - MIN_CANDIDATES) as usize,
+    );
     set_checked(hwnd, ID_EMOJI, config.emoji_button);
 }
 
@@ -220,22 +296,50 @@ fn build(hwnd: HWND) -> i32 {
         let hdc = GetDC(None);
         let dpi = GetDeviceCaps(Some(hdc), LOGPIXELSY);
         ReleaseDC(None, hdc);
-        if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 }
+        if dpi > 0 {
+            dpi as f32 / 96.0
+        } else {
+            1.0
+        }
     };
     let font = |weight: i32| unsafe {
         CreateFontW(
-            -(15.0 * scale).round() as i32, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0,
+            -(15.0 * scale).round() as i32,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            0,
             w!("Microsoft YaHei UI"),
         )
     };
-    let mut ui = Layout { parent: hwnd, scale, font: font(FW_NORMAL.0 as i32), bold: font(FW_BOLD.0 as i32), y: 6 };
+    let mut ui = Layout {
+        parent: hwnd,
+        scale,
+        font: font(FW_NORMAL.0 as i32),
+        bold: font(FW_BOLD.0 as i32),
+        y: 6,
+    };
 
     ui.header("常规");
     ui.combo(ID_DEFAULT_MODE, "选择输入法默认模式", &["中文", "英语"]);
     ui.combo(ID_INPUT_MODE, "选择输入模式", &["五笔输入", "五笔拼音混输"]);
-    ui.check(ID_AUTO_FINALIZE, "如果候选项是唯一与 4 字母编码匹配的候选项，则自动完成该候选项");
-    ui.combo(ID_ENTER, "Enter 键", &["上屏五笔编码", "清除五笔编码", "上屏候选项"]);
+    ui.check(
+        ID_AUTO_FINALIZE,
+        "如果候选项是唯一与 4 字母编码匹配的候选项，则自动完成该候选项",
+    );
+    ui.combo(
+        ID_ENTER,
+        "Enter 键",
+        &["上屏五笔编码", "清除五笔编码", "上屏候选项"],
+    );
     ui.check(ID_PINYIN_CAND_CODE, "显示拼音候选项的五笔编码");
     ui.check(ID_WUBI_CAND_PINYIN, "显示五笔候选项的拼音");
     ui.check(ID_DIGIT_PUNCT, "在数字字符串中输入时，自动调整句点和冒号");
@@ -245,16 +349,63 @@ fn build(hwnd: HWND) -> i32 {
     ui.check(ID_SHAPE_KEY, "全/半角切换：Shift + 空格");
 
     ui.header("外观");
-    let counts: Vec<String> = (MIN_CANDIDATES..=MAX_CANDIDATES_LIMIT).map(|n| n.to_string()).collect();
+    let counts: Vec<String> = (MIN_CANDIDATES..=MAX_CANDIDATES_LIMIT)
+        .map(|n| n.to_string())
+        .collect();
     let counts: Vec<&str> = counts.iter().map(String::as_str).collect();
     ui.combo(ID_CANDIDATES, "候选词数", &counts);
     ui.check(ID_EMOJI, "显示表情及符号面板按钮");
+
+    ui.header("用户码表管理");
+    ui.label("用户码表：%APPDATA%\\WubiIME\\user_dict.yaml（系统码表只读）");
+    let table_button = WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP;
+    ui.control(
+        w!("BUTTON"),
+        "管理词条…",
+        table_button,
+        ID_TABLE_MANAGE,
+        (MARGIN, ui.y, 110, 30),
+        false,
+    );
+    ui.control(
+        w!("BUTTON"),
+        "备份码表…",
+        table_button,
+        ID_TABLE_BACKUP,
+        (MARGIN + 120, ui.y, 105, 30),
+        false,
+    );
+    ui.control(
+        w!("BUTTON"),
+        "恢复码表…",
+        table_button,
+        ID_TABLE_RESTORE,
+        (MARGIN + 235, ui.y, 105, 30),
+        false,
+    );
+    ui.control(
+        w!("BUTTON"),
+        "清空用户码表",
+        table_button,
+        ID_TABLE_RESET,
+        (MARGIN + 350, ui.y, 130, 30),
+        false,
+    );
+    ui.y += 44;
+    ui.label("备份/恢复仅处理用户码表，不会读写学习文件；恢复前会校验并保留原文件。");
 
     ui.header("还原输入法默认设置");
     ui.label("这将还原为输入法的默认设置");
     ui.y += 4;
     let button = WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP;
-    ui.control(w!("BUTTON"), "还原", button, ID_RESTORE, (MARGIN, ui.y, 100, 30), false);
+    ui.control(
+        w!("BUTTON"),
+        "还原",
+        button,
+        ID_RESTORE,
+        (MARGIN, ui.y, 100, 30),
+        false,
+    );
     ui.y += 44;
     ui.label("更改后，回到正在打字的程序即可生效。");
     ui.y += MARGIN - 10;
@@ -263,7 +414,120 @@ fn build(hwnd: HWND) -> i32 {
     ui.px(ui.y)
 }
 
+fn choose_yaml(hwnd: HWND, save: bool) -> Option<PathBuf> {
+    let mut buffer = [0u16; 32768];
+    let mut filter: Vec<u16> = "用户码表 (*.yaml)\0*.yaml\0所有文件\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_mut_ptr()),
+        lpstrFile: windows::core::PWSTR(buffer.as_mut_ptr()),
+        nMaxFile: buffer.len() as u32,
+        lpstrDefExt: w!("yaml"),
+        Flags: OFN_PATHMUSTEXIST
+            | if save {
+                OFN_OVERWRITEPROMPT
+            } else {
+                OFN_FILEMUSTEXIST
+            },
+        ..Default::default()
+    };
+    let ok = unsafe {
+        if save {
+            GetSaveFileNameW(&mut dialog)
+        } else {
+            GetOpenFileNameW(&mut dialog)
+        }
+    }
+    .as_bool();
+    if !ok {
+        return None;
+    }
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    Some(PathBuf::from(String::from_utf16_lossy(&buffer[..len])))
+}
+
+fn table_action(hwnd: HWND, id: i32) {
+    let result = (|| -> std::io::Result<String> {
+        let user = user_tables::user_table_path()?;
+        // Restoring must also work if the current user table is corrupt.
+        let store = wubi_lex::user_table_store::UserTableStore::new(user);
+        match id {
+            ID_TABLE_BACKUP => {
+                let Some(path) = choose_yaml(hwnd, true) else {
+                    return Ok(String::new());
+                };
+                store.backup_to(&path)?;
+                Ok(format!("码表已备份到：\n{}", path.display()))
+            }
+            ID_TABLE_RESTORE => {
+                let Some(path) = choose_yaml(hwnd, false) else {
+                    return Ok(String::new());
+                };
+                let inspected = wubi_lex::user_table_store::ValidatedBackup::open(&path)?;
+                let target = store.prepare_restore()?;
+                let summary = user_tables::TableManager::summary(inspected.table());
+                let answer = unsafe {
+                    MessageBoxW(Some(hwnd),&HSTRING::from(format!("已通过格式与校验和校验。\n{summary}\n\n恢复将先保留当前用户码表，是否继续？")),&HSTRING::from("恢复用户码表"),MB_OKCANCEL|MB_ICONQUESTION)
+                };
+                if answer != IDOK {
+                    return Ok(String::new());
+                }
+                let kept = store.restore(&target, &inspected)?;
+                Ok(match kept {
+                    Some(p) => format!("恢复成功。原码表保留在：\n{}", p.display()),
+                    None => "恢复成功（此前没有用户码表）。".into(),
+                })
+            }
+            ID_TABLE_RESET => {
+                let mut snapshot = store.load()?;
+                let answer = unsafe {
+                    MessageBoxW(
+                        Some(hwnd),
+                        &HSTRING::from(
+                            "将清空全部用户增删和排序记录。建议先使用“备份码表”。是否继续？",
+                        ),
+                        &HSTRING::from("清空用户码表"),
+                        MB_OKCANCEL | MB_ICONQUESTION,
+                    )
+                };
+                if answer != IDOK {
+                    return Ok(String::new());
+                }
+                snapshot.table = Default::default();
+                store.save(&mut snapshot)?;
+                Ok("用户码表已恢复为空。".into())
+            }
+            _ => Ok(String::new()),
+        }
+    })();
+    match result {
+        Ok(s) if !s.is_empty() => unsafe {
+            MessageBoxW(Some(hwnd), &HSTRING::from(s), &HSTRING::from(TITLE), MB_OK);
+        },
+        Err(e) => unsafe {
+            MessageBoxW(
+                Some(hwnd),
+                &HSTRING::from(e.to_string()),
+                &HSTRING::from(TITLE),
+                MB_OK | MB_ICONWARNING,
+            );
+        },
+        _ => {}
+    }
+}
+
 fn on_command(hwnd: HWND, id: i32, code: u32) {
+    if code == BN_CLICKED && id == ID_TABLE_MANAGE {
+        editor::open(hwnd);
+        return;
+    }
+    if code == BN_CLICKED && matches!(id, ID_TABLE_BACKUP | ID_TABLE_RESTORE | ID_TABLE_RESET) {
+        table_action(hwnd, id);
+        return;
+    }
     let changed = CONFIG.with(|config| {
         let mut config = config.borrow_mut();
         let picked = code == CBN_SELCHANGE;
@@ -283,7 +547,8 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
                 }
             }
             ID_ENTER if picked => {
-                config.enter_action = ENTER_ACTIONS[selection(hwnd, id).min(ENTER_ACTIONS.len() - 1)];
+                config.enter_action =
+                    ENTER_ACTIONS[selection(hwnd, id).min(ENTER_ACTIONS.len() - 1)];
             }
             ID_PINYIN_CAND_CODE if clicked => config.pinyin_cand_code = checked(hwnd, id),
             ID_WUBI_CAND_PINYIN if clicked => config.wubi_cand_pinyin = checked(hwnd, id),
@@ -291,7 +556,8 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
             ID_PUNCT_KEY if clicked => config.punct_key = checked(hwnd, id),
             ID_SHAPE_KEY if clicked => config.shape_key = checked(hwnd, id),
             ID_CANDIDATES if picked => {
-                config.max_candidates = (MIN_CANDIDATES + selection(hwnd, id) as u32).min(MAX_CANDIDATES_LIMIT);
+                config.max_candidates =
+                    (MIN_CANDIDATES + selection(hwnd, id) as u32).min(MAX_CANDIDATES_LIMIT);
             }
             ID_EMOJI if clicked => config.emoji_button = checked(hwnd, id),
             ID_RESTORE if clicked => {
@@ -327,7 +593,12 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
     }
 }
 
-unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     match msg {
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as i32;
@@ -363,10 +634,13 @@ fn main() {
     CONFIG.with(|config| *config.borrow_mut() = Config::from_values(read_dword));
     unsafe {
         let module = GetModuleHandleW(None).unwrap_or_default();
+        let icons = icon::WindowIcons::new();
         let class = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(wnd_proc),
             hInstance: HINSTANCE(module.0),
+            hIcon: icons.large,
+            hIconSm: icons.small,
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             hbrBackground: GetSysColorBrush(COLOR_WINDOW),
             lpszClassName: CLASS_NAME,
@@ -390,13 +664,22 @@ fn main() {
             Some(HINSTANCE(module.0)),
             None,
         ) else {
+            if UnregisterClassW(CLASS_NAME, Some(HINSTANCE(module.0))).is_err() {
+                // A surviving class must retain its icons until process exit.
+                std::mem::forget(icons);
+            }
             return;
         };
         let height = build(hwnd);
         let hdc = GetDC(None);
         let dpi = GetDeviceCaps(Some(hdc), LOGPIXELSY).max(96);
         ReleaseDC(None, hdc);
-        let mut rect = RECT { left: 0, top: 0, right: WIDTH * dpi / 96, bottom: height };
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: WIDTH * dpi / 96,
+            bottom: height,
+        };
         let _ = AdjustWindowRect(&mut rect, style, false);
         let _ = SetWindowPos(
             hwnd,
@@ -416,6 +699,11 @@ fn main() {
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+        // Release the class before its icons; if Windows keeps the class alive,
+        // keep its handles valid until process exit rather than destroying them.
+        if UnregisterClassW(CLASS_NAME, Some(HINSTANCE(module.0))).is_err() {
+            std::mem::forget(icons);
         }
     }
 }

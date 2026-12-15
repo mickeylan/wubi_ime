@@ -159,7 +159,10 @@ mod tests {
             ..Config::default()
         };
         let stored: HashMap<_, _> = changed.values().into_iter().collect();
-        assert_eq!(Config::from_values(|name| stored.get(name).copied()), changed);
+        assert_eq!(
+            Config::from_values(|name| stored.get(name).copied()),
+            changed
+        );
 
         assert_eq!(Config::from_values(|_| None), Config::default());
         let bad = Config::from_values(|name| match name {

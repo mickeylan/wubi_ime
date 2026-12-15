@@ -1,12 +1,15 @@
-# Removes the Wubi IME Replica text service registration and installed files.
+# Removes the Mulong Wubi text service registration and installed files.
 # Requires an elevated PowerShell session.
 [CmdletBinding()]
-param()
+param(
+    [string]$InstallDir = ""
+)
 
 $ErrorActionPreference = 'Stop'
 
 $Clsid = '{8e6f4b2c-0d71-4f5a-9b3e-6c2d8a1f5e90}'
-$InstallDir = Join-Path $env:ProgramFiles 'WubiIME'
+# Code points preserve the brand in BOM-less scripts on Windows PowerShell 5.1.
+$TipName = -join [char[]](0x7267, 0x9F99, 0x4E94, 0x7B14)  # Mulong Wubi
 
 function Assert-Administrator {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -17,9 +20,26 @@ function Assert-Administrator {
 }
 
 Assert-Administrator
+Write-Host "Uninstalling $TipName"
 
 $clsidKey = "HKLM:\SOFTWARE\Classes\CLSID\$Clsid"
 $tipKey = "HKLM:\SOFTWARE\Microsoft\CTF\TIP\$Clsid"
+
+# Read the registered DLL location before deleting COM registration. This also
+# finds custom installations without requiring the user to repeat the path.
+if (-not $InstallDir) {
+    $inprocKey = Join-Path $clsidKey 'InprocServer32'
+    if (Test-Path -LiteralPath $inprocKey) {
+        $registeredDll = (Get-Item -LiteralPath $inprocKey).GetValue('')
+        if ($registeredDll) {
+            $InstallDir = Split-Path -Parent $registeredDll
+        }
+    }
+    if (-not $InstallDir) {
+        $InstallDir = Join-Path $env:ProgramFiles 'WubiIME'
+    }
+}
+$InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
 
 foreach ($key in @($tipKey, $clsidKey)) {
     if (Test-Path -LiteralPath $key) {
@@ -28,9 +48,22 @@ foreach ($key in @($tipKey, $clsidKey)) {
     }
 }
 
-if (Test-Path -LiteralPath $InstallDir) {
-    Remove-Item -LiteralPath $InstallDir -Recurse -Force
-    Write-Host "Removed $InstallDir"
+if (Test-Path -LiteralPath $InstallDir -PathType Container) {
+    # Custom directories may contain unrelated files: remove only our payload.
+    foreach ($name in @('wubi_tsf.dll', 'wubi-settings.exe', 'wubi.yaml', 'wubi-roots.jpg', 'mulong.ico')) {
+        $path = Join-Path $InstallDir $name
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            Remove-Item -LiteralPath $path -Force
+        }
+    }
+    foreach ($binary in @('wubi_tsf.dll', 'wubi-settings.exe')) {
+        Get-ChildItem -LiteralPath $InstallDir -Filter "$binary.old-*" -File |
+            Remove-Item -Force
+    }
+    if (@(Get-ChildItem -LiteralPath $InstallDir -Force).Count -eq 0) {
+        Remove-Item -LiteralPath $InstallDir -Force
+    }
+    Write-Host "Removed installed files from $InstallDir"
 }
 
-Write-Host 'Uninstalled.'
+Write-Host "Uninstalled $TipName."

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 128 128">
+  <title>牧龙五笔 — 原创朱红白文龙字印章</title>
+  <!-- Original geometric lettering, not a font glyph or third-party image. -->
+  <rect x="4" y="4" width="120" height="120" rx="10" fill="#c63727"/>
+  <rect x="10" y="10" width="108" height="108" rx="5" fill="none" stroke="#ffffff" stroke-width="2"/>
+  <g fill="#ffffff">
+    <polygon points="70,19 86,26 82,35 67,28"/>
+    <polygon points="24,39 102,39 102,48 24,48"/>
+    <polygon points="55,24 66,25 62,53 54,75 42,93 27,105 21,98 35,86 45,70 52,50"/>
+    <polygon points="69,51 79,51 76,91 79,97 94,97 98,90 107,93 103,104 97,107 76,107 67,101 66,93"/>
+    <polygon points="94,53 102,60 90,72 74,83 58,90 54,83 70,75 84,65"/>
+  </g>
+</svg>

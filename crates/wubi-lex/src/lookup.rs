@@ -149,10 +149,7 @@ impl Lexicon {
 
     /// Only same-length matches (full code + wildcards).
     pub fn lookup_exact(&self, input: &str) -> Vec<Candidate> {
-        self.lookup(input)
-            .into_iter()
-            .filter(|c| c.exact)
-            .collect()
+        self.lookup(input).into_iter().filter(|c| c.exact).collect()
     }
 }
 

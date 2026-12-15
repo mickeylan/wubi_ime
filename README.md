@@ -1,9 +1,30 @@
-# 五笔输入法复刻（Wubi IME Replica）
+# 牧龙五笔
 
 基于对 Windows 10 自带五笔（`ChsWubiDS.dll` / `ChsIME.exe` / `ChsWubi.lex` / `ChsWubiNew.lex`）的逆向分析，
 用 Rust 独立复刻的五笔码表工具 + 最小 TSF（Text Services Framework）输入法。
 
 分析资料见本机 `D:\temp\wubi\ANALYSIS.md`（不在本仓库内）。
+
+## 品牌与图标
+
+对外唯一名称为 **牧龙五笔**，用于 Windows 输入法选择器、设置窗口和安装卸载提示。
+内部 crate、`wubi_tsf.dll`、`wubi-settings.exe`、CLI `wubi`、CLSID/Profile GUID、注册表设置键及
+`%ProgramFiles%\WubiIME` / `%APPDATA%\WubiIME` 路径保持不变；换名不迁移或重置已有用户数据。
+
+图标为原创朱红印章、白色“龙”字几何笔画，不依赖字体或第三方图片。可编辑原稿为
+[`assets/mulong.svg`](assets/mulong.svg)，分发文件为 [`assets/mulong.ico`](assets/mulong.ico)，
+包含 16、20、24、32、40、48、64、128、256 px 九种 32 位透明通道尺寸。
+安装脚本将 ICO 复制到安装目录并通过 TSF profile 的 `IconFile` / `IconIndex=0` 注册；
+设置窗口内嵌同一 ICO，直接运行 release EXE 也不依赖安装目录或当前工作目录。
+
+使用仓库现有 Rust 工具链离线再生成图标（无额外依赖）：
+
+```powershell
+cargo run -p wubi-settings --example generate_icon --offline
+cargo test -p wubi-settings --example generate_icon --offline
+```
+
+生成器同时输出 `target/mulong-preview.png` 供预览；该文件不随仓库分发。
 
 ## 组成
 
@@ -13,6 +34,7 @@
 | `crates/wubi-ime-core` | lib | 与平台无关的输入会话状态机：组字、候选、翻页、数字选词、空格/回车/ESC/退格、四码自动上屏 |
 | `crates/wubi-cli` | bin `wubi` | 码表统计、查询、转 YAML、交互模拟 |
 | `crates/wubi-tsf` | cdylib `wubi_tsf.dll` | 最小 TSF TIP：按键捕获、组字编辑会话、候选窗（键盘选择） |
+| `crates/wubi-settings` | bin `wubi-settings.exe` | 牧龙五笔设置、用户码表管理 |
 
 ## 码表（YAML）
 
@@ -84,18 +106,40 @@ wubi sim [--max-candidates N] [--no-auto-finalize] [--enter raw|top] <steps...>
 - 码表定位（DLL 进程内只加载一次）：环境变量 `WUBI_YAML`/`WUBI_TABLE` → DLL 所在目录的 `wubi.yaml`/`wubi.yml`
   → exe 所在目录 → 当前目录 `data/` → 当前目录。TSF 不做 `.lex` 回退。
 - 候选窗为不抢焦点的 Win32 弹出窗口（`WS_EX_NOACTIVATE`，`WM_MOUSEACTIVATE` 返回 `MA_NOACTIVATE`），
-  定位在光标/选区附近；键盘 `1`～`9`、上/下、PgUp/PgDn 选择，空格上屏首候选，回车按设置上屏，ESC 取消，退格删码。
-- 四码且存在精确候选时自动上屏首候选；已满四码继续输入时提交当前首候选并以新字母重新组字。
-- 首字母 `z` 不拦截（直接交给应用）；组字后 `z` 作为通配符。
+  定位在光标/选区附近；键盘 `1`～`9`、上/下、PgUp/PgDn 选择，空格提交当前选词或整段组词，回车按设置上屏，ESC 取消，退格删码。
+- 五笔单独组字时保留四码自动上屏、第五码顶屏与数字选词直接上屏的设置行为。
+- 首字母 `z` 在能够匹配拼音或用户词首字母时参与混输，否则交给应用；组字后仍可按设置作为五笔通配符。
 - 发布配置：`opt-level="z"`、LTO、`codegen-units=1`、`panic="abort"`、`strip="symbols"`；
   当前 `wubi_tsf.dll` 实测 **165,888 字节（约 162 KB）**。
+
+### 拼音组词与用户词
+
+- 开启拼音混输后，无需切换模式即可输入五笔、全拼、简拼、全简混拼。内置拼音词库按实际音节建立共享前缀索引，
+  每个音节可输入全拼或一个首字母；末尾音节也支持未输入完的前缀，不展开全部混拼组合。
+  例如 `sh` / `shanghai` → “上海”，`zg` / `zhongguo` / `zhongg` / `zguo` → “中国”；
+  候选按精确五笔 → 精确用户词首字母 → 完整拼音匹配（含简拼、混拼）→ 五笔前缀 → 用户词前缀 → 拼音前缀排序并去重。
+- 数字键选中拼音候选后，文字暂存在候选窗顶部，不立即提交文档；可以继续输入拼音并选字。
+  空格一次提交暂存文字与当前候选，也可在选字后直接按空格提交暂存整词。
+- 例如：`ni` → 数字选“你” → `zai` → 空格，提交“你在”；之后可用 `nz` 召回。
+  首字母取自所选读音的每个音节（`zhong guo` → `zg`，不是 `zhg`），支持 2～32 音节的用户词组。
+- 退格先删除当前编码；当前编码为空时，退格撤回最后一个暂选并恢复其编码及编码输入模式，包含从英文内联模式撤回的情况。
+  Esc 或外部组字终止取消整段，不学习。标点沿用现有行为，提交整段选词后输出标点；回车仍遵循原设置。
+- 候选数设置是每页数量（1～9），不是总候选上限。PgUp/PgDn 翻页，上/下跨页移动；数字对应当前页编号，空格提交高亮候选。
+  精确五笔占满首页时，用户词和内置拼音仍可在后续页选择。
+- 仅在最终提交时学习。用户词与旧调频记录共存于 `%APPDATA%\WubiIME\pinyin_learning.txt`，沿用失焦/停用时保存，
+  不改基础五笔 YAML 码表。读音首字母随候选保留，多音字不按默认读音反推编码；只有读音完整已知的拼音选词才生成用户词组。
+  缩写候选不抢占精确五笔候选，五笔候选之间的顺序不因学习改变；关闭拼音混输后不召回。
+  新读取器兼容旧调频行；回退旧版本前请备份学习文件，旧版重新保存可能丢弃新增用户词记录。
+- 若完整拼音在第四键与五笔精确码冲突，可关闭混输四码自动上屏（`WubiAutoFinalizeForMixEnable`），原默认设置不变。
+  本功能已覆盖索引、核心状态机与 TSF 文档操作测试；真实拼音词库测试无需本地五笔 YAML，但真实五笔混输集成测试仍需要该文件。
+  真实应用中的候选窗、空组字区及磁盘保存时机仍需桌面实测。
 
 ### 构建与测试
 
 ```powershell
-cargo test -p wubi-lex -p wubi-ime-core -p wubi-tsf --offline
-cargo build --release -p wubi-tsf --offline
-cargo build --release -p wubi-cli --offline
+cargo test --offline
+cargo test -p wubi-settings --example generate_icon --offline
+cargo build --release -p wubi-tsf -p wubi-cli -p wubi-settings --offline
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\smoke.ps1 -DllPath target\release\wubi_tsf.dll
 ```
 
@@ -103,21 +147,23 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\smoke.ps1 -DllPath t
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File install\install.ps1
-# 可选参数: -DllPath <dll> -TablePath <yaml>
+# 可选参数: -DllPath <dll> -TablePath <yaml> -SettingsPath <exe> -InstallDir <安装目录>
 powershell -ExecutionPolicy Bypass -File install\uninstall.ps1
 ```
 
 `install.ps1` 的改动（仅此机器，幂等）：
 
-- 复制 `wubi_tsf.dll` 与 `wubi.yaml` 到 `%ProgramFiles%\WubiIME\`
+- 复制 `wubi_tsf.dll`、`wubi-settings.exe`、`wubi.yaml`、`assets/wubi-roots.jpg` 与 `assets/mulong.ico` 到 `%ProgramFiles%\WubiIME\`（可用 `-InstallDir` 自定义）。
+  信息栏的字根表按钮按实际加载的 DLL 目录打开 `wubi-roots.jpg`，不依赖原始图片路径或当前工作目录。
 - 写入注册表：
   - `HKLM\SOFTWARE\Classes\CLSID\{CLSID}\InprocServer32`（`ThreadingModel=Apartment`）
-  - `HKLM\SOFTWARE\Microsoft\CTF\TIP\{CLSID}` 及 `LanguageProfile\0x00000804\{Profile}`（`Description=五笔复刻`, `Enable=1`）
+  - `HKLM\SOFTWARE\Microsoft\CTF\TIP\{CLSID}` 及 `LanguageProfile\0x00000804\{Profile}`（`Description=牧龙五笔`, `Enable=1`，`IconFile` 为安装目录的 `mulong.ico` 绝对路径，`IconIndex=0`）
   - `Category\Category\{cat}\{CLSID}` 与 `Category\Item\{CLSID}` 下的 TSF 类别子键
-- 安装后到 **设置 → 时间和语言 → 语言 → 中文 → 选项 → 键盘** 添加“五笔复刻”，用 `Win+Space` 切换；
+- 安装后到 **设置 → 时间和语言 → 语言 → 中文 → 选项 → 键盘** 添加“牧龙五笔”，用 `Win+Space` 切换；
   若未立即出现，注销/重新登录或重启 `ctfmon.exe`。
 
-`uninstall.ps1` 删除上述注册表键和 `%ProgramFiles%\WubiIME\`。
+`uninstall.ps1` 在删除上述注册表键前读取已注册的 DLL 目录，清理其中的安装文件（包括品牌 ICO、字根图与旧二进制备份），仅在目录为空时删除目录，保留无关文件。
+也可用 `-InstallDir <安装目录>` 显式指定；无注册信息时默认 `%ProgramFiles%\WubiIME\`。
 
 ## 已知限制与未验证项
 
@@ -126,7 +172,9 @@ powershell -ExecutionPolicy Bypass -File install\uninstall.ps1
   以及 ThreadMgr 正常 `Activate` 返回有效 tid 的情况），因此 `TextService::Activate` 在此环境无法成功。
   `scripts\smoke.ps1` 会做 COM 对象级检查并在激活处输出 `SKIP`；真实桌面会话下的按键接收、组字、候选窗需安装后实测。
 - 仅支持键盘选词；候选窗鼠标点击未实现。
-- 未实现微软私有扩展（云候选、EUDP/私有接口、自学习/用户词典、TSF 候选 UI 集成、图标/设置界面）。
+- 未实现微软私有扩展（云候选、EUDP/私有接口、微软用户词典格式）及 TSF 候选 UI 集成。
+- 品牌图标已覆盖 Windows 原生 ICO 解码测试；选择器名称/图标、设置窗口标题栏在真实桌面中的最终显示仍需安装后人工验证。
+  仅构建与测试不代表已安装，本次品牌更新不执行安装或发布。
 - 候选排序按“权重/文档顺序 + 精确长度优先 + 按词去重”实现，**未声明与微软最终排序完全一致**。
 - 首次按键需解析 YAML（534k 条约 0.65 秒）。
 - `DllCanUnloadNow` 恒返回 `S_FALSE`（进程内保留窗口类与已加载码表）。

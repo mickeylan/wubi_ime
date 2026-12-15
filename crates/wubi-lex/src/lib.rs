@@ -26,6 +26,8 @@ mod format;
 mod lookup;
 mod pinyin;
 mod reverse;
+pub mod user_table;
+pub mod user_table_store;
 mod yaml;
 
 pub use format::{

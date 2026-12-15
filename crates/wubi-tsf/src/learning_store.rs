@@ -8,7 +8,11 @@ use wubi_ime_core::Learning;
 const FILE: &str = "pinyin_learning.txt";
 
 fn path() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("WubiIME").join(FILE))
+    Some(
+        PathBuf::from(std::env::var_os("APPDATA")?)
+            .join("WubiIME")
+            .join(FILE),
+    )
 }
 
 fn read() -> Option<Learning> {
@@ -45,5 +49,9 @@ pub fn save(learning: &mut Learning) {
             std::fs::write(&tmp, learning.to_text())?;
             std::fs::rename(&tmp, &path)
         });
-    trace!("learning saved {} words -> {:?}", learning.len(), result.map_err(|e| e.to_string()));
+    trace!(
+        "learning saved {} words -> {:?}",
+        learning.len(),
+        result.map_err(|e| e.to_string())
+    );
 }

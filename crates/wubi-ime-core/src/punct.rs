@@ -70,7 +70,9 @@ impl Punctuator {
                 self.double_open = !self.double_open;
                 if self.double_open { "“" } else { "”" }.to_string()
             }
-            _ => fixed(ch).map(str::to_string).unwrap_or_else(|| ch.to_string()),
+            _ => fixed(ch)
+                .map(str::to_string)
+                .unwrap_or_else(|| ch.to_string()),
         }
     }
 }

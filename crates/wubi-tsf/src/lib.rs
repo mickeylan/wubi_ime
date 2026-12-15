@@ -27,7 +27,7 @@ mod trace;
 
 use engine::{ClassFactory, TextService};
 use guids::CLSID_WUBI_TIP;
-use windows::core::{GUID, HRESULT, IUnknown, Interface};
+use windows::core::{IUnknown, Interface, GUID, HRESULT};
 use windows::Win32::Foundation::{CLASS_E_CLASSNOTAVAILABLE, E_POINTER, S_FALSE};
 use windows::Win32::System::Com::IClassFactory;
 use windows::Win32::UI::TextServices::ITfTextInputProcessor;

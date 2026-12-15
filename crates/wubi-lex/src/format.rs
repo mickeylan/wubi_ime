@@ -36,10 +36,16 @@ impl fmt::Display for LexError {
             LexError::BadMagic(m) => write!(f, "bad magic: {m:?}"),
             LexError::BadVersion(v) => write!(f, "unsupported format version: 0x{v:08x}"),
             LexError::BadLayout { table1, table2 } => {
-                write!(f, "bad table layout: table1=0x{table1:x} table2=0x{table2:x}")
+                write!(
+                    f,
+                    "bad table layout: table1=0x{table1:x} table2=0x{table2:x}"
+                )
             }
             LexError::SizeMismatch { declared, actual } => {
-                write!(f, "declared size {declared} does not match file size {actual}")
+                write!(
+                    f,
+                    "declared size {declared} does not match file size {actual}"
+                )
             }
             LexError::BadBuckets => write!(f, "bucket table is not monotonic or out of range"),
             LexError::Record { offset, reason } => {

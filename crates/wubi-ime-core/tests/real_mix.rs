@@ -28,8 +28,81 @@ fn load() -> Option<(Lexicon, Arc<Mix>)> {
 fn typed(settings: Settings, lex: &Lexicon, mix: &Arc<Mix>, keys: &str) -> (Session, Vec<String>) {
     let mut s = Session::new(settings);
     s.set_mix(Some(Arc::clone(mix)));
-    let commits = keys.chars().filter_map(|ch| s.type_letter(ch, lex).commit).collect();
+    let commits = keys
+        .chars()
+        .filter_map(|ch| s.type_letter(ch, lex).commit)
+        .collect();
     (s, commits)
+}
+
+/// Exercise the production-sized pinyin index even without the private YAML.
+/// The Wubi side is an explicit fixture, not a claim of real Wubi-table parity.
+#[test]
+fn real_pinyin_sessions_without_local_yaml() {
+    if !Path::new(PINYIN).is_file() {
+        eprintln!("skip: {PINYIN} not present");
+        return;
+    }
+    let lex = Lexicon::from_bytes(wubi_lex::build_lexicon(&[
+        ("sh", 1, "五笔"),
+        ("iphg", 2, "上海"),
+        ("khgy", 3, "中国"),
+    ]))
+    .unwrap();
+    let mix = Arc::new(Mix {
+        pinyin: PinyinLexicon::open(PINYIN).expect("pinyin parses"),
+        codes: ReverseIndex::new(&lex),
+    });
+    assert_eq!(mix.pinyin.len(), 528_262);
+    for (input, word, initials) in [
+        ("sh", "上海", "sh"),
+        ("shanghai", "上海", "sh"),
+        ("zg", "中国", "zg"),
+        ("zhongguo", "中国", "zg"),
+        ("zhongg", "中国", "zg"),
+        ("zguo", "中国", "zg"),
+        ("cq", "重庆", "cq"),
+        ("cqing", "重庆", "cq"),
+    ] {
+        let (mut s, commits) = typed(Settings::default(), &lex, &mix, input);
+        assert!(commits.is_empty(), "{input}");
+        assert_eq!(s.buffer(), input);
+        if input == "sh" {
+            assert_eq!(s.candidates()[0].word, "五笔");
+            assert!(!s.candidates()[0].pinyin);
+        }
+        let mut found = None;
+        for _ in 0..=mix.pinyin.len().div_ceil(5) {
+            if let Some(i) = s.candidates().iter().position(|c| c.word == word) {
+                found = Some(i);
+                break;
+            }
+            if !s.page(1).changed {
+                break;
+            }
+        }
+        let index = found.unwrap_or_else(|| panic!("{input} must reach {word}"));
+        assert!(s.candidates()[index].pinyin);
+        assert!(s.digit(index as u32 + 1).commit.is_none());
+        assert!(s.learning().is_empty());
+        assert_eq!(s.staged_text(), word);
+        assert_eq!(s.space().commit.as_deref(), Some(word));
+        let saved = s.learning().to_text();
+        let mut restored = Session::new(Settings::default());
+        restored.set_mix(Some(mix.clone()));
+        *restored.learning_mut() = wubi_ime_core::Learning::parse(&saved);
+        assert_eq!(restored.learning().phrases(initials), [(initials, word, 1)]);
+    }
+    let mut slowest = Duration::ZERO;
+    for letter in 'a'..='z' {
+        let started = Instant::now();
+        let _ = typed(Settings::default(), &lex, &mix, &letter.to_string());
+        slowest = slowest.max(started.elapsed());
+    }
+    eprintln!("real pinyin + fixture Wubi: slowest one-letter session {slowest:?}");
+    if !cfg!(debug_assertions) {
+        assert!(slowest < Duration::from_millis(100), "{slowest:?}");
+    }
 }
 
 #[test]
@@ -39,16 +112,28 @@ fn real_mixed_input() {
     };
     // ni is not a full Wubi word list on its own: 你 shows with its code.
     let (s, _) = typed(Settings::default(), &lex, &mix, "ni");
-    let ni = s.candidates().iter().find(|c| c.word == "你").expect("你 offered for ni");
+    let ni = s
+        .candidates()
+        .iter()
+        .find(|c| c.word == "你")
+        .expect("你 offered for ni");
     assert!(ni.pinyin);
     assert_eq!(ni.code, "wqiy");
 
     // Wubi words show their pinyin (编码互查).
     let (s, _) = typed(Settings::default(), &lex, &mix, "a");
-    let gong = s.candidates().iter().find(|c| c.word == "工").expect("工 offered for a");
+    let gong = s
+        .candidates()
+        .iter()
+        .find(|c| c.word == "工")
+        .expect("工 offered for a");
     assert_eq!(s.hint(gong).as_deref(), Some("gong"));
     let (s, _) = typed(Settings::default(), &lex, &mix, "wq");
-    let ni = s.candidates().iter().find(|c| c.word == "你").expect("你 offered for wq");
+    let ni = s
+        .candidates()
+        .iter()
+        .find(|c| c.word == "你")
+        .expect("你 offered for wq");
     assert_eq!(s.hint(ni).as_deref(), Some("ni"));
 
     // Wubi stays first and unchanged.
