@@ -260,6 +260,13 @@ impl Session {
         &self.candidates[start..(start + self.page_size()).min(self.candidates.len())]
     }
 
+    /// Candidates starting at the current keyboard page, for expanded views.
+    /// The view limit never changes keyboard page size or candidate ordering.
+    pub fn display_candidates(&self, limit: usize) -> &[Candidate] {
+        let start = self.page_start();
+        &self.candidates[start..start.saturating_add(limit).min(self.candidates.len())]
+    }
+
     /// Whether the active candidate list spans more than one page.
     pub fn has_multiple_pages(&self) -> bool {
         self.composing && self.candidates.len() > self.page_size()
@@ -574,7 +581,18 @@ impl Session {
         {
             return Outcome::ignored();
         }
-        let index = self.page_start() + (digit - 1) as usize;
+        self.select_candidate((digit - 1) as usize)
+    }
+
+    /// Select an offset from the current page, including expanded-view items.
+    /// Shares the digit path: pinyin/phrases stage, standalone Wubi commits.
+    pub fn select_candidate(&mut self, offset: usize) -> Outcome {
+        if !self.composing || self.inline_ascii {
+            return Outcome::ignored();
+        }
+        let Some(index) = self.page_start().checked_add(offset) else {
+            return Outcome::ignored();
+        };
         match self.candidates.get(index) {
             Some(c) => {
                 if c.pinyin || !self.staged.is_empty() {
@@ -895,6 +913,42 @@ mod tests {
         let wubi: Vec<&str> = plain.iter().take(5).map(|c| c.word.as_str()).collect();
         assert_eq!(words(&s), wubi);
         assert!(s.candidates().iter().all(|c| !c.pinyin));
+    }
+
+    #[test]
+    fn pointer_selection_matches_digits_and_expanded_pages() {
+        let lex = test_lexicon();
+        for pinyin in [false, true] {
+            let mut digit = mixed_session(Settings::default(), &lex);
+            let mut pointer = mixed_session(Settings::default(), &lex);
+            for ch in if pinyin { "ni" } else { "a" }.chars() {
+                digit.type_letter(ch, &lex);
+                pointer.type_letter(ch, &lex);
+            }
+            let a = digit.digit(2);
+            let b = pointer.select_candidate(1);
+            assert_eq!((a.consumed, a.commit, a.changed), (b.consumed, b.commit, b.changed));
+            assert_eq!(digit.candidate_text(), pointer.candidate_text());
+            assert_eq!(digit.learning().to_text(), pointer.learning().to_text());
+            assert_eq!(digit.space().commit, pointer.space().commit);
+        }
+        let mut s = mixed_session(Settings { max_candidates: 1, ..Settings::default() }, &lex);
+        for ch in "ni".chars() { s.type_letter(ch, &lex); }
+        assert_eq!(s.candidates().len(), 1);
+        assert_eq!(s.display_candidates(10).len(), 2);
+        assert!(!s.select_candidate(usize::MAX).consumed);
+        assert!(s.select_candidate(1).commit.is_none());
+        assert_eq!(s.staged_text(), "尼");
+        assert_eq!(s.learning().count("尼"), 0);
+        assert_eq!(s.space().commit.as_deref(), Some("尼"));
+        assert_eq!(s.learning().count("尼"), 1);
+
+        let mut s = Session::new(Settings { max_candidates: 1, ..Settings::default() });
+        s.type_letter('a', &lex);
+        s.page(1);
+        let expected = s.candidates()[0].word.clone();
+        assert_eq!(s.select_candidate(0).commit, Some(expected));
+        assert!(!s.select_candidate(0).consumed);
     }
 
     #[test]

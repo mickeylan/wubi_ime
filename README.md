@@ -33,7 +33,7 @@ cargo test -p wubi-settings --example generate_icon --offline
 | `crates/wubi-lex` | lib | 码表读取：YAML 码表（维护格式）+ 只读 `imscwubi`（`.lex`）导入/对照；候选查询与排序 |
 | `crates/wubi-ime-core` | lib | 与平台无关的输入会话状态机：组字、候选、翻页、数字选词、空格/回车/ESC/退格、四码自动上屏 |
 | `crates/wubi-cli` | bin `wubi` | 码表统计、查询、转 YAML、交互模拟 |
-| `crates/wubi-tsf` | cdylib `wubi_tsf.dll` | 最小 TSF TIP：按键捕获、组字编辑会话、候选窗（键盘选择） |
+| `crates/wubi-tsf` | cdylib `wubi_tsf.dll` | 最小 TSF TIP：按键捕获、组字编辑会话、候选窗（键盘/鼠标选择） |
 | `crates/wubi-settings` | bin `wubi-settings.exe` | 牧龙五笔设置、用户码表管理 |
 
 ## 码表（YAML）
@@ -106,7 +106,12 @@ wubi sim [--max-candidates N] [--no-auto-finalize] [--enter raw|top] <steps...>
 - 码表定位（DLL 进程内只加载一次）：环境变量 `WUBI_YAML`/`WUBI_TABLE` → DLL 所在目录的 `wubi.yaml`/`wubi.yml`
   → exe 所在目录 → 当前目录 `data/` → 当前目录。TSF 不做 `.lex` 回退。
 - 候选窗为不抢焦点的 Win32 弹出窗口（`WS_EX_NOACTIVATE`，`WM_MOUSEACTIVATE` 返回 `MA_NOACTIVATE`），
-  定位在光标/选区附近；键盘 `1`～`9`、上/下、PgUp/PgDn 选择，空格提交当前选词或整段组词，回车按设置上屏，ESC 取消，退格删码。
+  定位在光标/选区附近；默认横向单行、白底细灰边、灰序号黑字，选中与悬停使用浅蓝高亮。
+  文字按实际字体测宽，长文本在工作区宽度不足时省略；窗口在屏幕边缘左移、上翻或限制到显示器工作区。
+  右侧固定 `‹` / `›` 翻页、`☺` 打开 Windows 系统表情、`▾` / `▴` 展开/收起。
+  展开后从当前键盘页起最多取 36 个候选，按可用空间多行显示（最多六行候选），剩余候选仍可翻页访问。
+  鼠标点击复用数字选词语义（拼音/组词暂存，独立五笔直接提交），滚轮上下翻页；过期点击不会选中新查询。
+  键盘 `1`～`9` 仍只选当前设置页内候选，展开不改变每页数量；上/下、PgUp/PgDn、空格、回车、ESC、退格保持原行为。
 - 五笔单独组字时保留四码自动上屏、第五码顶屏与数字选词直接上屏的设置行为。
 - 首字母 `z` 在能够匹配拼音或用户词首字母时参与混输，否则交给应用；组字后仍可按设置作为五笔通配符。
 - 发布配置：`opt-level="z"`、LTO、`codegen-units=1`、`panic="abort"`、`strip="symbols"`；
@@ -118,7 +123,7 @@ wubi sim [--max-candidates N] [--no-auto-finalize] [--enter raw|top] <steps...>
   每个音节可输入全拼或一个首字母；末尾音节也支持未输入完的前缀，不展开全部混拼组合。
   例如 `sh` / `shanghai` → “上海”，`zg` / `zhongguo` / `zhongg` / `zguo` → “中国”；
   候选按精确五笔 → 精确用户词首字母 → 完整拼音匹配（含简拼、混拼）→ 五笔前缀 → 用户词前缀 → 拼音前缀排序并去重。
-- 数字键选中拼音候选后，文字暂存在候选窗顶部，不立即提交文档；可以继续输入拼音并选字。
+- 数字键或鼠标选中拼音候选后，文字暂存在候选窗编码区，不立即提交文档；可以继续输入拼音并选字。
   空格一次提交暂存文字与当前候选，也可在选字后直接按空格提交暂存整词。
 - 例如：`ni` → 数字选“你” → `zai` → 空格，提交“你在”；之后可用 `nz` 召回。
   首字母取自所选读音的每个音节（`zhong guo` → `zg`，不是 `zhg`），支持 2～32 音节的用户词组。
@@ -171,7 +176,8 @@ powershell -ExecutionPolicy Bypass -File install\uninstall.ps1
   对任何 `ITfKeyEventSink` 都返回 `E_INVALIDARG (0x80070057)`（包括用 C# CCW 实现的标准 sink，
   以及 ThreadMgr 正常 `Activate` 返回有效 tid 的情况），因此 `TextService::Activate` 在此环境无法成功。
   `scripts\smoke.ps1` 会做 COM 对象级检查并在激活处输出 `SKIP`；真实桌面会话下的按键接收、组字、候选窗需安装后实测。
-- 仅支持键盘选词；候选窗鼠标点击未实现。
+- 候选窗已覆盖布局、命中、原生鼠标消息及核心选词回归；真实应用中的编辑区焦点、系统表情插入、滚轮投递和多显示器显示效果仍需桌面实测。
+  当前未执行安装、部署或发布；自动测试及构建通过不代表这些桌面路径已验收。
 - 未实现微软私有扩展（云候选、EUDP/私有接口、微软用户词典格式）及 TSF 候选 UI 集成。
 - 品牌图标已覆盖 Windows 原生 ICO 解码测试；选择器名称/图标、设置窗口标题栏在真实桌面中的最终显示仍需安装后人工验证。
   仅构建与测试不代表已安装，本次品牌更新不执行安装或发布。

@@ -1,5 +1,6 @@
 //! TSF text service: key sink, composition edit sessions, and candidate UI.
 
+use crate::candidate_window::{CandidateAction, EXPANDED_LIMIT};
 use crate::learning_store;
 use crate::lexicon::{dll_dir, lexicon, mix_if_ready, refresh_user_table, warm_mix};
 use crate::settings_store;
@@ -60,6 +61,8 @@ const SHIFT_TAP: Duration = Duration::from_millis(500);
 #[derive(Clone, Debug)]
 pub enum DocOp {
     None,
+    /// Resolve a mouse selection only after TSF grants a document write lock.
+    CandidateSelect { generation: u64, offset: usize },
     /// Replace the composition text with the typed code letters.
     Update {
         text: String,
@@ -138,6 +141,10 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
         st.key_sink = Some(key_sink);
         st.focus_cookie = focus_cookie.ok();
         st.thread_focus = focused;
+        let weak = Arc::downgrade(&self.state);
+        st.candidate_window.set_handler(Arc::new(move |generation, action| {
+            on_candidate_action(&weak, generation, action);
+        }));
         let weak = Arc::downgrade(&self.state);
         st.status_window
             .set_handler(Arc::new(move |item| on_status_click(&weak, item)));
@@ -337,6 +344,11 @@ impl ITfKeyEventSink_Impl for EventSink_Impl {
             };
             let was_inline = st.session.is_inline_ascii();
             let (consumed, op) = process_key(&mut st, &lex, vk);
+            if consumed {
+                // Invalidate mouse targets from the old query while a document
+                // edit is pending. Expansion itself survives normal typing.
+                st.candidate_window.hide();
+            }
             (consumed, op, st.tid, was_inline)
         };
         if !consumed {
@@ -407,6 +419,7 @@ impl ITfThreadFocusSink_Impl for EventSink_Impl {
         let mut st = lock(&self.state);
         apply_config(&mut st, false);
         st.thread_focus = true;
+        refresh_window(&mut st);
         refresh_status(&mut st);
         Ok(())
     }
@@ -414,6 +427,7 @@ impl ITfThreadFocusSink_Impl for EventSink_Impl {
     fn OnKillThreadFocus(&self) -> Result<()> {
         let mut st = lock(&self.state);
         st.thread_focus = false;
+        st.candidate_window.hide();
         st.shift_pending = false;
         st.last_key = None;
         learning_store::save(st.session.learning_mut());
@@ -546,6 +560,26 @@ impl EditSession {
     fn apply(&self, ec: u32) -> Result<()> {
         match &self.op {
             DocOp::None => {}
+            DocOp::CandidateSelect { generation, offset } => {
+                let op = {
+                    let mut st = lock(&self.state);
+                    if !candidate_action_allowed(&st, *generation)
+                        || st.context.as_ref().map(Interface::as_raw) != Some(self.context.as_raw())
+                    {
+                        return Ok(());
+                    }
+                    let op = candidate_selection(&mut st.session, *offset);
+                    // A second queued click must not select from the next query.
+                    st.candidate_window.hide();
+                    op
+                };
+                EditSession {
+                    state: Arc::clone(&self.state),
+                    context: self.context.clone(),
+                    op,
+                }.apply(ec)?;
+                return Ok(());
+            }
             DocOp::Update { text } => {
                 let existing = lock(&self.state).range.clone();
                 let range = match existing {
@@ -1020,6 +1054,52 @@ fn input_disabled(state: &SharedState, pic: Option<&ITfContext>) -> bool {
     })
 }
 
+fn candidate_action_allowed(st: &State, generation: u64) -> bool {
+    st.thread_focus && st.chinese && st.session.is_composing()
+        && st.candidate_window.is_current(generation)
+}
+
+fn candidate_selection(session: &mut Session, offset: usize) -> DocOp {
+    let out = session.select_candidate(offset);
+    outcome_to_op(out, session).1
+}
+
+/// Window callbacks never write the document directly. Selection is resolved
+/// under a TSF edit lock; paging and expansion only refresh the popup.
+fn on_candidate_action(state: &Weak<Mutex<State>>, generation: u64, action: CandidateAction) {
+    let Some(state) = state.upgrade() else { return; };
+    let (context, tid, op) = {
+        let Ok(mut st) = state.try_lock() else { return; };
+        if !candidate_action_allowed(&st, generation) { return; }
+        match action {
+            CandidateAction::Select(offset) => {
+                let Some(context) = st.context.clone() else { return; };
+                (context, st.tid, DocOp::CandidateSelect { generation, offset })
+            }
+            CandidateAction::Page(direction) => {
+                st.session.page(direction);
+                refresh_window(&mut st);
+                return;
+            }
+            CandidateAction::ToggleExpanded => {
+                st.candidate_window.toggle_expanded();
+                refresh_window(&mut st);
+                return;
+            }
+            CandidateAction::Emoji => {
+                drop(st);
+                open_emoji_panel();
+                return;
+            }
+        }
+    };
+    if !run_edit(&state, &context, tid, op, TF_ES_ASYNCDONTCARE) {
+        // Nothing was mutated: keep the composition, but replace old mouse
+        // targets so queued actions cannot reuse a failed selection request.
+        refresh_window(&mut lock(&state));
+    }
+}
+
 /// Status bar click, delivered by the window procedure on the TSF thread.
 fn on_status_click(state: &Weak<Mutex<State>>, item: StatusItem) {
     let Some(state) = state.upgrade() else {
@@ -1336,13 +1416,17 @@ fn candidate_label(index: usize, candidate: &Candidate, hint: Option<String>) ->
 /// active candidates. Staged text stays in this popup until the final commit;
 /// document Update operations continue to contain only the active raw letters.
 fn candidate_view(session: &Session) -> Option<(String, Vec<String>, usize)> {
+    candidate_view_limit(session, session.candidates().len())
+}
+
+fn candidate_view_limit(session: &Session, limit: usize) -> Option<(String, Vec<String>, usize)> {
     if !session.is_composing()
         || (session.candidates().is_empty() && session.staged_text().is_empty())
     {
         return None;
     }
     let items = session
-        .candidates()
+        .display_candidates(limit)
         .iter()
         .enumerate()
         .map(|(index, candidate)| candidate_label(index, candidate, session.hint(candidate)))
@@ -1351,7 +1435,14 @@ fn candidate_view(session: &Session) -> Option<(String, Vec<String>, usize)> {
 }
 
 fn refresh_window(st: &mut State) {
-    if let Some((code, items, selected)) = candidate_view(&st.session) {
+    let view = if !st.thread_focus {
+        None
+    } else if st.candidate_window.is_expanded() {
+        candidate_view_limit(&st.session, EXPANDED_LIMIT)
+    } else {
+        candidate_view(&st.session)
+    };
+    if let Some((code, items, selected)) = view {
         let anchor = st.anchor;
         st.candidate_window.show(&code, &items, selected, anchor);
     } else {
@@ -1368,6 +1459,60 @@ mod com_object_tests {
     use windows::Win32::Foundation::E_NOINTERFACE;
     use windows::Win32::System::Com::IClassFactory;
     use windows::Win32::UI::TextServices::ITfCompositionSink;
+
+    #[test]
+    fn expanded_pointer_selection_preserves_hints_staging_and_keyboard_pages() {
+        let lex = Lexicon::from_bytes(wubi_lex::build_lexicon(&[
+            ("wq", 1, "你"), ("wq", 2, "您"),
+        ])).unwrap();
+        let mut s = Session::new(wubi_ime_core::Settings {
+            max_candidates: 1, ..wubi_ime_core::Settings::default()
+        });
+        s.set_mix(Some(Arc::new(wubi_ime_core::Mix {
+            pinyin: wubi_lex::PinyinLexicon::from_words(&[("ni", "你"), ("ni", "尼")]),
+            codes: wubi_lex::ReverseIndex::new(&lex),
+        })));
+        for ch in "ni".chars() { s.type_letter(ch, &lex); }
+        assert_eq!(candidate_view(&s).unwrap().1, ["1. 你(wq)"]);
+        assert_eq!(candidate_view_limit(&s, EXPANDED_LIMIT).unwrap().1, ["1. 你(wq)", "2. 尼"]);
+        assert!(matches!(candidate_selection(&mut s, 1), DocOp::Stage));
+        assert_eq!(candidate_view(&s).unwrap().0, "尼");
+        assert_eq!(s.learning().count("尼"), 0);
+        let out = s.space();
+        assert!(matches!(outcome_to_op(out, &s).1, DocOp::Commit { text, next: None } if text == "尼"));
+        assert_eq!(s.learning().count("尼"), 1);
+        assert!(matches!(candidate_selection(&mut s, 0), DocOp::None));
+
+        for ch in "wq".chars() { s.type_letter(ch, &lex); }
+        s.page(1);
+        assert_eq!(candidate_view(&s).unwrap().1[0], "1. 您");
+        assert!(matches!(candidate_selection(&mut s, 0), DocOp::Commit { text, next: None } if text == "您"));
+    }
+
+    #[test]
+    fn candidate_actions_require_current_visible_focused_composition() {
+        let lex = Lexicon::from_bytes(wubi_lex::build_lexicon(&[("a", 1, "工")])).unwrap();
+        let mut st = State::new();
+        st.session.type_letter('a', &lex);
+        st.candidate_window.show("a", &["1. 工".into()], 0, None);
+        // First show uses generation 1.
+        assert!(!candidate_action_allowed(&st, 1));
+        st.thread_focus = true;
+        assert!(candidate_action_allowed(&st, 1));
+        assert!(!candidate_action_allowed(&st, 0));
+        st.chinese = false;
+        assert!(!candidate_action_allowed(&st, 1));
+        st.chinese = true;
+        st.thread_focus = false;
+        // A delayed edit completion must not redisplay an unfocused popup.
+        refresh_window(&mut st);
+        assert!(!st.candidate_window.is_current(1));
+        assert!(!candidate_action_allowed(&st, 1));
+        assert!(st.session.is_composing());
+        st.thread_focus = true;
+        refresh_window(&mut st);
+        assert!(candidate_action_allowed(&st, 3));
+    }
 
     #[test]
     fn staged_pinyin_stays_in_popup_until_a_single_document_commit() {

@@ -1,4 +1,4 @@
-//! Status bar fixed at the bottom-right corner of the primary work area,
+//! Draggable status bar initially at the primary work area's bottom-right,
 //! modelled on the Microsoft IME bar: grip, Chinese/English mode, half/full
 //! width shape, punctuation mode, optional emoji and a root chart shortcut.
 //! Mode cells toggle, emoji opens the emoji panel, and the root chart opens in
@@ -11,10 +11,11 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::{w, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC,
-    GetDeviceCaps, InvalidateRect, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
+    BeginPaint, ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
+    FillRect, GetDC, GetDeviceCaps, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ReleaseDC,
+    SelectObject, SetBkMode, SetTextColor, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE,
     DT_VCENTER, FW_NORMAL, HGDIOBJ, LOGPIXELSY, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
 };
@@ -23,15 +24,17 @@ use windows::Win32::UI::Controls::{
     InitCommonControlsEx, ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, TOOLTIPS_CLASSW, TTF_SUBCLASS,
     TTM_ADDTOOLW, TTM_DELTOOLW, TTM_POP, TTS_ALWAYSTIP, TTS_BALLOON, TTS_NOPREFIX, TTTOOLINFOW,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, LoadCursorW,
-    RegisterClassExW, SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SPI_GETWORKAREA,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_STYLE, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowRect, LoadCursorW, RegisterClassExW, SendMessageW, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, SystemParametersInfoW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE,
+    SM_CXDRAG, SM_CYDRAG, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    WINDOW_STYLE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SHOWWINDOW, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const CLASS_NAME: PCWSTR = w!("WubiReplicaStatusWindow");
@@ -139,6 +142,28 @@ fn open_root_chart(hwnd: HWND) {
     }
 }
 
+/// One left-button gesture. Once dragged, returning to the start cannot click.
+#[derive(Clone, Copy)]
+struct Press {
+    screen: POINT,
+    origin: POINT,
+    threshold: (i32, i32),
+    cell: Option<Cell>,
+    dragging: bool,
+}
+
+impl Press {
+    fn advance(&mut self, screen: POINT) -> Option<POINT> {
+        let dx = screen.x - self.screen.x;
+        let dy = screen.y - self.screen.y;
+        self.dragging |= dx.abs() > self.threshold.0 || dy.abs() > self.threshold.1;
+        self.dragging.then_some(POINT {
+            x: self.origin.x + dx,
+            y: self.origin.y + dy,
+        })
+    }
+}
+
 struct StatusUi {
     chinese: bool,
     full_shape: bool,
@@ -146,6 +171,9 @@ struct StatusUi {
     emoji: bool,
     scale: f32,
     on_click: Option<ClickHandler>,
+    press: Option<Press>,
+    // Only a successful user move sets this; no settings or cross-window lifetime.
+    position: Option<POINT>,
 }
 
 static CLASS_ONCE: OnceLock<bool> = OnceLock::new();
@@ -192,6 +220,88 @@ fn cell_at(x: i32, scale: f32, emoji: bool) -> Option<Cell> {
     })
 }
 
+fn hit_cell(point: POINT, scale: f32, emoji: bool) -> Option<Cell> {
+    (point.y >= 0 && point.y < scaled(HEIGHT, scale))
+        .then(|| cell_at(point.x, scale, emoji))
+        .flatten()
+}
+
+fn mouse_point(lparam: LPARAM) -> POINT {
+    POINT {
+        x: lparam.0 as u16 as i16 as i32,
+        y: (lparam.0 >> 16) as u16 as i16 as i32,
+    }
+}
+
+/// Signed screen coordinates are needed for monitors left/above the primary.
+fn work_area(point: Option<POINT>) -> Option<RECT> {
+    unsafe {
+        if let Some(point) = point {
+            let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            return GetMonitorInfoW(monitor, &mut info).as_bool().then_some(info.rcWork);
+        }
+        let mut work = RECT::default();
+        SystemParametersInfoW(
+            SPI_GETWORKAREA, 0, Some(&mut work as *mut RECT as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        ).ok().map(|()| work)
+    }
+}
+
+fn clamp_position(point: POINT, width: i32, height: i32, work: RECT) -> POINT {
+    POINT {
+        x: point.x.clamp(work.left, (work.right - width).max(work.left)),
+        y: point.y.clamp(work.top, (work.bottom - height).max(work.top)),
+    }
+}
+
+unsafe fn cancel_press(hwnd: HWND, release: bool) {
+    let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Mutex<StatusUi>;
+    if !raw.is_null() {
+        if let Ok(mut ui) = (*raw).lock() {
+            ui.press = None;
+        }
+    }
+    // ReleaseCapture synchronously sends WM_CAPTURECHANGED. Never hold ui here,
+    // nor release capture belonging to another window.
+    if release && GetCapture() == hwnd {
+        let _ = ReleaseCapture();
+    }
+}
+
+unsafe fn move_pointer(hwnd: HWND, screen: POINT) {
+    if GetCapture() != hwnd {
+        cancel_press(hwnd, false);
+        return;
+    }
+    let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Mutex<StatusUi>;
+    if raw.is_null() { return; }
+    let target = {
+        let Ok(mut ui) = (*raw).lock() else { return; };
+        ui.press.as_mut().and_then(|press| press.advance(screen))
+    };
+    let Some(target) = target else { return; };
+    let Some(work) = work_area(Some(screen)) else { return; };
+    let mut rect = RECT::default();
+    if GetWindowRect(hwnd, &mut rect).is_err() { return; }
+    // Clip only on work areas smaller than the bar (also used by show()).
+    let width = (rect.right - rect.left).min((work.right - work.left).max(1));
+    let height = (rect.bottom - rect.top).min((work.bottom - work.top).max(1));
+    let point = clamp_position(target, width, height, work);
+    if SetWindowPos(hwnd, None, point.x, point.y, width, height,
+        SWP_NOACTIVATE | SWP_NOZORDER).is_ok()
+    {
+        let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Mutex<StatusUi>;
+        if !raw.is_null() {
+            if let Ok(mut ui) = (*raw).lock() { ui.position = Some(point); }
+        }
+    }
+}
+
 unsafe extern "system" fn status_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -204,26 +314,73 @@ unsafe extern "system" fn status_wnd_proc(
             paint(hwnd);
             LRESULT(0)
         }
-        WM_LBUTTONUP => {
-            let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+        WM_LBUTTONDOWN => {
+            cancel_press(hwnd, true);
+            let client = mouse_point(lparam);
+            let mut screen = client;
+            let mut rect = RECT::default();
+            if !ClientToScreen(hwnd, &mut screen).as_bool()
+                || GetWindowRect(hwnd, &mut rect).is_err() { return LRESULT(0); }
             let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Mutex<StatusUi>;
-            if !raw.is_null() {
-                // Clone the handler out of the lock: it updates this window again.
-                let (scale, emoji, handler) = match (*raw).lock() {
-                    Ok(ui) => (ui.scale, ui.emoji, ui.on_click.clone()),
-                    Err(_) => return LRESULT(0),
-                };
-                if let Some(cell) = cell_at(x, scale, emoji) {
-                    if cell == Cell::RootChart {
-                        open_root_chart(hwnd);
-                    } else if let (Some(item), Some(handler)) = (cell.status_item(), handler) {
-                        handler(item);
-                    }
+            if raw.is_null() { return LRESULT(0); }
+            {
+                let Ok(mut ui) = (*raw).lock() else { return LRESULT(0); };
+                ui.press = Some(Press {
+                    screen,
+                    origin: POINT { x: rect.left, y: rect.top },
+                    threshold: (GetSystemMetrics(SM_CXDRAG).max(1), GetSystemMetrics(SM_CYDRAG).max(1)),
+                    cell: hit_cell(client, ui.scale, ui.emoji),
+                    dragging: false,
+                });
+            }
+            SetCapture(hwnd);
+            if GetCapture() != hwnd { cancel_press(hwnd, false); }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE | WM_LBUTTONUP => {
+            let client = mouse_point(lparam);
+            let mut screen = client;
+            if !ClientToScreen(hwnd, &mut screen).as_bool() {
+                cancel_press(hwnd, true);
+                return LRESULT(0);
+            }
+            // Also check the release point: a fast drag may have no move message.
+            move_pointer(hwnd, screen);
+            if msg == WM_MOUSEMOVE { return LRESULT(0); }
+            let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Mutex<StatusUi>;
+            let callback = if raw.is_null() { None } else {
+                let Ok(mut ui) = (*raw).lock() else { return LRESULT(0); };
+                let press = ui.press.take();
+                press.filter(|p| !p.dragging)
+                    .and_then(|p| p.cell)
+                    .filter(|cell| Some(*cell) == hit_cell(client, ui.scale, ui.emoji))
+                    .map(|cell| (cell, ui.on_click.clone()))
+            };
+            // Clear gesture and release capture before callbacks, which refresh us.
+            cancel_press(hwnd, true);
+            if let Some((cell, handler)) = callback {
+                if cell == Cell::RootChart {
+                    open_root_chart(hwnd);
+                } else if let (Some(item), Some(handler)) = (cell.status_item(), handler) {
+                    handler(item);
                 }
             }
             LRESULT(0)
         }
+        WM_CANCELMODE | WM_CAPTURECHANGED => {
+            cancel_press(hwnd, msg == WM_CANCELMODE);
+            LRESULT(0)
+        }
+        WM_SHOWWINDOW if wparam.0 == 0 => {
+            cancel_press(hwnd, true);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_RBUTTONDOWN => {
+            cancel_press(hwnd, true);
+            LRESULT(0)
+        }
         WM_RBUTTONUP => {
+            cancel_press(hwnd, true);
             let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Mutex<StatusUi>;
             if !raw.is_null() {
                 let handler = match (*raw).lock() {
@@ -237,8 +394,10 @@ unsafe extern "system" fn status_wnd_proc(
             LRESULT(0)
         }
         WM_NCDESTROY => {
+            cancel_press(hwnd, true);
             let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Mutex<StatusUi>;
             if !raw.is_null() {
+                if let Ok(mut ui) = (*raw).lock() { ui.position = None; }
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Arc::from_raw(raw));
             }
@@ -393,6 +552,8 @@ impl StatusWindow {
                 emoji: true,
                 scale: 1.0,
                 on_click: None,
+                press: None,
+                position: None,
             })),
         }
     }
@@ -515,52 +676,56 @@ impl StatusWindow {
         }
     }
 
-    /// Show the bar with the given modes at the bottom-right of the work area;
-    /// `emoji` adds the emoji button.
+    /// Show/refresh without resetting a user move. `emoji` adds the emoji button.
     pub fn show(&mut self, chinese: bool, full_shape: bool, full_width_punct: bool, emoji: bool) {
         let scale = screen_scale();
-        {
+        let layout_changed = {
             let mut ui = self.ui.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = ui.emoji != emoji || ui.scale != scale;
             ui.chinese = chinese;
             ui.full_shape = full_shape;
             ui.full_width_punct = full_width_punct;
             ui.emoji = emoji;
             ui.scale = scale;
-        }
+            changed
+        };
         let Some(hwnd) = self.ensure() else {
             return;
         };
+        if layout_changed { unsafe { cancel_press(hwnd, true); } }
         self.update_tooltips();
         let width = scaled(GRIP_WIDTH + CELL_WIDTH * cell_count(emoji), scale);
         let height = scaled(HEIGHT, scale);
-        let mut work = RECT::default();
+        let position = self.ui.lock().unwrap_or_else(|e| e.into_inner()).position;
+        let Some(work) = work_area(position) else { return; };
+        let width = width.min((work.right - work.left).max(1));
+        let height = height.min((work.bottom - work.top).max(1));
+        let margin = scaled(MARGIN, scale);
+        let point = clamp_position(position.unwrap_or(POINT {
+            x: work.right - width - margin,
+            y: work.bottom - height - margin,
+        }), width, height, work);
         unsafe {
-            if SystemParametersInfoW(
-                SPI_GETWORKAREA,
-                0,
-                Some(&mut work as *mut RECT as *mut c_void),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            )
-            .is_err()
-            {
-                return;
-            }
-            let margin = scaled(MARGIN, scale);
-            let _ = SetWindowPos(
+            if SetWindowPos(
                 hwnd,
                 Some(HWND_TOPMOST),
-                work.right - width - margin,
-                work.bottom - height - margin,
+                point.x,
+                point.y,
                 width,
                 height,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            ).is_ok() && position.is_some() {
+                self.ui.lock().unwrap_or_else(|e| e.into_inner()).position = Some(point);
+            }
             let _ = InvalidateRect(Some(hwnd), None, true);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
     }
 
     pub fn hide(&mut self) {
+        if self.hwnd != 0 {
+            unsafe { cancel_press(HWND(self.hwnd as *mut c_void), true); }
+        }
         if self.tooltip != 0 {
             unsafe {
                 SendMessageW(HWND(self.tooltip as *mut c_void), TTM_POP, None, None);
@@ -574,6 +739,7 @@ impl StatusWindow {
     }
 
     pub fn destroy(&mut self) {
+        self.hide();
         // Destroy the subclassing tooltip before its owner and user data.
         if self.tooltip != 0 {
             let tooltip = HWND(self.tooltip as *mut c_void);
@@ -607,6 +773,145 @@ impl Drop for StatusWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pos(x: i32, y: i32) -> LPARAM {
+        LPARAM(((x as u16 as u32) | ((y as u16 as u32) << 16)) as isize)
+    }
+
+    #[test]
+    fn threshold_is_sticky_and_signed_coordinates_clamp_to_work_area() {
+        let mut press = Press {
+            screen: POINT { x: -100, y: -200 },
+            origin: POINT { x: -120, y: -210 },
+            threshold: (4, 6),
+            cell: Some(Cell::Mode),
+            dragging: false,
+        };
+        assert!(press.advance(POINT { x: -96, y: -194 }).is_none());
+        assert_eq!(press.advance(POINT { x: -95, y: -200 }).unwrap().x, -115);
+        assert!(press.advance(press.screen).is_some(), "returning cannot click");
+        let work = RECT { left: -1920, top: -200, right: 0, bottom: 840 };
+        for (input, expected) in [
+            ((-2000, -300), (-1920, -200)),
+            ((20, 900), (-182, 806)),
+            ((-1000, 100), (-1000, 100)),
+        ] {
+            let result = clamp_position(POINT { x: input.0, y: input.1 }, 182, 34, work);
+            assert_eq!((result.x, result.y), expected);
+        }
+        let tiny = clamp_position(POINT { x: 100, y: 100 }, 182, 34,
+            RECT { left: 0, top: 0, right: 50, bottom: 20 });
+        assert_eq!((tiny.x, tiny.y), (0, 0));
+        let signed = mouse_point(pos(-50, -100));
+        assert_eq!((signed.x, signed.y), (-50, -100));
+        assert_eq!(hit_cell(POINT { x: 20, y: -1 }, 1.0, true), None);
+        assert_eq!(hit_cell(POINT { x: 20, y: HEIGHT }, 1.0, true), None);
+    }
+
+    #[test]
+    fn native_drag_preserves_position_focus_and_cancels_without_clicks() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GWL_EXSTYLE};
+
+        let mut window = StatusWindow::new();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let result = calls.clone();
+        let state = Arc::downgrade(&window.ui);
+        window.set_handler(Arc::new(move |item| {
+            assert!(state.upgrade().unwrap().try_lock().is_ok());
+            assert_eq!(unsafe { GetCapture() }, HWND::default());
+            result.lock().unwrap().push(item);
+        }));
+        let focus = unsafe { GetFocus() };
+        let foreground = unsafe { GetForegroundWindow() };
+        window.show(true, false, true, true);
+        let hwnd = HWND(window.hwnd as *mut c_void);
+        let mut rect = RECT::default();
+        unsafe {
+            assert_ne!(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE.0 as isize, 0);
+            assert_eq!(SendMessageW(hwnd, WM_MOUSEACTIVATE, None, None).0, MA_NOACTIVATE as isize);
+            // A real down/up click still dispatches exactly once; stray up cannot.
+            SendMessageW(hwnd, WM_LBUTTONUP, None, Some(pos(20, 10)));
+            assert!(calls.lock().unwrap().is_empty());
+            SendMessageW(hwnd, WM_LBUTTONDOWN, None, Some(pos(20, 10)));
+            assert_eq!(GetCapture(), hwnd);
+            SendMessageW(hwnd, WM_LBUTTONUP, None, Some(pos(20, 10)));
+            assert_eq!(*calls.lock().unwrap(), [StatusItem::Mode]);
+            calls.lock().unwrap().clear();
+
+            // Move left/up from the default bottom-right, beyond both thresholds.
+            GetWindowRect(hwnd, &mut rect).unwrap();
+            let dx = -(GetSystemMetrics(SM_CXDRAG).max(1) + 30);
+            let dy = -(GetSystemMetrics(SM_CYDRAG).max(1) + 30);
+            SendMessageW(hwnd, WM_LBUTTONDOWN, None, Some(pos(20, 10)));
+            SendMessageW(hwnd, WM_MOUSEMOVE, Some(WPARAM(1)), Some(pos(20 + dx, 10 + dy)));
+            let saved = window.ui.lock().unwrap().position.unwrap();
+            assert_eq!((saved.x, saved.y), (rect.left + dx, rect.top + dy));
+            // Window moved beneath the mouse; release uses the new client origin.
+            SendMessageW(hwnd, WM_LBUTTONUP, None, Some(pos(20, 10)));
+            assert!(calls.lock().unwrap().is_empty());
+            assert_eq!(GetCapture(), HWND::default());
+            for emoji in [true, false, true] {
+                window.hide();
+                window.show(false, true, false, emoji);
+                GetWindowRect(hwnd, &mut rect).unwrap();
+                assert_eq!((rect.left, rect.top), (saved.x, saved.y));
+            }
+
+            // No move message: release alone must still disqualify a drag.
+            SendMessageW(hwnd, WM_LBUTTONDOWN, None, Some(pos(20, 10)));
+            SendMessageW(hwnd, WM_LBUTTONUP, None, Some(pos(20 + dx, 10 + dy)));
+            assert!(calls.lock().unwrap().is_empty());
+
+            // Lost capture belongs to the other window and must not be released.
+            let mut other = StatusWindow::new();
+            let other_hwnd = other.ensure().unwrap();
+            SendMessageW(hwnd, WM_LBUTTONDOWN, None, Some(pos(20, 10)));
+            SetCapture(other_hwnd);
+            assert!(window.ui.lock().unwrap().press.is_none());
+            assert_eq!(GetCapture(), other_hwnd);
+            SendMessageW(hwnd, WM_LBUTTONUP, None, Some(pos(20, 10)));
+            assert_eq!(GetCapture(), other_hwnd);
+            cancel_press(other_hwnd, true);
+
+            for cancel in [WM_CANCELMODE, WM_RBUTTONDOWN] {
+                SendMessageW(hwnd, WM_LBUTTONDOWN, None, Some(pos(20, 10)));
+                SendMessageW(hwnd, cancel, None, None);
+                assert_eq!(GetCapture(), HWND::default());
+                assert!(window.ui.lock().unwrap().press.is_none());
+                SendMessageW(hwnd, WM_LBUTTONUP, None, Some(pos(20, 10)));
+            }
+            SendMessageW(hwnd, WM_LBUTTONDOWN, None, Some(pos(20, 10)));
+            window.hide();
+            assert!(window.ui.lock().unwrap().press.is_none());
+            assert_eq!(GetCapture(), HWND::default());
+            window.show(true, false, true, true);
+            SendMessageW(hwnd, WM_LBUTTONUP, None, Some(pos(20, 10)));
+            assert!(calls.lock().unwrap().is_empty());
+            SendMessageW(hwnd, WM_RBUTTONUP, None, None);
+            assert_eq!(*calls.lock().unwrap(), [StatusItem::Settings]);
+
+            // Drag outside every edge of the current monitor work area.
+            for (x, y) in [(-30000, -30000), (30000, 30000)] {
+                SendMessageW(hwnd, WM_LBUTTONDOWN, None, Some(pos(2, 2)));
+                let mut screen = mouse_point(pos(x, y));
+                assert!(ClientToScreen(hwnd, &mut screen).as_bool());
+                let work = work_area(Some(screen)).unwrap();
+                SendMessageW(hwnd, WM_MOUSEMOVE, Some(WPARAM(1)), Some(pos(x, y)));
+                GetWindowRect(hwnd, &mut rect).unwrap();
+                assert!(rect.left >= work.left && rect.right <= work.right);
+                assert!(rect.top >= work.top && rect.bottom <= work.bottom);
+                SendMessageW(hwnd, WM_CANCELMODE, None, None);
+            }
+            assert_eq!(GetFocus(), focus);
+            assert_eq!(GetForegroundWindow(), foreground);
+            SendMessageW(hwnd, WM_LBUTTONDOWN, None, Some(pos(20, 10)));
+            window.destroy();
+            assert_eq!(GetCapture(), HWND::default());
+            assert!(window.ui.lock().unwrap().press.is_none());
+            assert!(window.ui.lock().unwrap().position.is_none());
+        }
+    }
 
     #[test]
     fn clicks_map_to_cells() {
@@ -778,6 +1083,7 @@ mod tests {
                     assert_eq!(tool.uFlags & TTF_SUBCLASS, TTF_SUBCLASS);
                     // Do not click RootChart: that would open the external viewer.
                     if let Some(item) = cell.status_item() {
+                        SendMessageW(hwnd, WM_LBUTTONDOWN, None, Some(LPARAM(rect.left as isize)));
                         SendMessageW(hwnd, WM_LBUTTONUP, None, Some(LPARAM(rect.left as isize)));
                         expected_clicks.push(item);
                     }
