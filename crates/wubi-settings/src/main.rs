@@ -45,6 +45,12 @@ const ID_ORDER: i32 = 117;
 const ID_FIFTH: i32 = 118;
 const ID_GROUP: i32 = 119;
 const ID_DEDUP: i32 = 120;
+const ID_ASSOCIATION: i32 = 121;
+const ID_ASSOCIATION_CHAIN: i32 = 122;
+const ID_ASSOCIATION_LEARN: i32 = 123;
+const ID_ASSOCIATION_SINGLE: i32 = 124;
+const ID_ASSOCIATION_SIZE: i32 = 125;
+const ID_ASSOCIATION_CLEAR: i32 = 126;
 
 const CLASS_NAME: PCWSTR = w!("WubiReplicaSettings");
 const TITLE: &str = "牧龙五笔 设置";
@@ -295,6 +301,15 @@ fn show_config(hwnd: HWND, config: &Config) {
         (config.max_candidates - MIN_CANDIDATES) as usize,
     );
     set_checked(hwnd, ID_EMOJI, config.emoji_button);
+    set_checked(hwnd, ID_ASSOCIATION, config.association);
+    set_checked(hwnd, ID_ASSOCIATION_CHAIN, config.association_chain);
+    set_checked(hwnd, ID_ASSOCIATION_LEARN, config.association_learn);
+    set_checked(hwnd, ID_ASSOCIATION_SINGLE, config.association_single);
+    select(
+        hwnd,
+        ID_ASSOCIATION_SIZE,
+        (config.association_size - MIN_CANDIDATES) as usize,
+    );
 }
 
 fn build(hwnd: HWND) -> i32 {
@@ -365,6 +380,37 @@ fn build(hwnd: HWND) -> i32 {
     ui.combo(ID_CANDIDATES, "候选词数", &counts);
     ui.check(ID_EMOJI, "显示表情及符号面板按钮");
 
+    ui.header("词语联想");
+    for (i, (id, label)) in [
+        (ID_ASSOCIATION, "启用联想"),
+        (ID_ASSOCIATION_CHAIN, "连续联想"),
+        (ID_ASSOCIATION_LEARN, "学习联想"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ui.control(
+            w!("BUTTON"),
+            label,
+            WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
+            id,
+            (MARGIN + i as i32 * 150, ui.y, 145, 24),
+            false,
+        );
+    }
+    ui.y += 30;
+    ui.check(ID_ASSOCIATION_SINGLE, "单字上屏后也显示联想");
+    ui.combo(ID_ASSOCIATION_SIZE, "联想候选数", &counts);
+    ui.control(
+        w!("BUTTON"),
+        "清除联想学习记录…",
+        WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP,
+        ID_ASSOCIATION_CLEAR,
+        (MARGIN, ui.y, 170, 30),
+        false,
+    );
+    ui.y += 40;
+
     ui.header("用户码表管理");
     ui.label("用户码表：%APPDATA%\\WubiIME\\user_dict.yaml（系统码表只读）");
     let table_button = WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP;
@@ -401,7 +447,7 @@ fn build(hwnd: HWND) -> i32 {
         false,
     );
     ui.y += 44;
-    ui.label("备份/恢复仅处理用户码表，不会读写学习文件；恢复前会校验并保留原文件。");
+    ui.label("备份包含用户码表和联想学习数据；恢复前会校验并保留原文件。旧版纯码表备份仍可恢复。");
 
     ui.header("还原输入法默认设置");
     ui.label("这将还原为输入法的默认设置");
@@ -469,7 +515,7 @@ fn table_action(hwnd: HWND, id: i32) {
                     return Ok(String::new());
                 };
                 store.backup_to(&path)?;
-                Ok(format!("码表已备份到：\n{}", path.display()))
+                Ok(format!("用户码表和联想数据已备份到：\n{}", path.display()))
             }
             ID_TABLE_RESTORE => {
                 let Some(path) = choose_yaml(hwnd, false) else {
@@ -479,15 +525,15 @@ fn table_action(hwnd: HWND, id: i32) {
                 let target = store.prepare_restore()?;
                 let summary = user_tables::TableManager::summary(inspected.table());
                 let answer = unsafe {
-                    MessageBoxW(Some(hwnd),&HSTRING::from(format!("已通过格式与校验和校验。\n{summary}\n\n恢复将先保留当前用户码表，是否继续？")),&HSTRING::from("恢复用户码表"),MB_OKCANCEL|MB_ICONQUESTION)
+                    MessageBoxW(Some(hwnd),&HSTRING::from(format!("已通过格式与校验和校验。\n{summary}\n\n新版备份将同时恢复联想学习数据；旧版纯码表备份会保留现有联想数据。恢复前会保留当前文件，是否继续？")),&HSTRING::from("恢复用户数据"),MB_OKCANCEL|MB_ICONQUESTION)
                 };
                 if answer != IDOK {
                     return Ok(String::new());
                 }
                 let kept = store.restore(&target, &inspected)?;
                 Ok(match kept {
-                    Some(p) => format!("恢复成功。原码表保留在：\n{}", p.display()),
-                    None => "恢复成功（此前没有用户码表）。".into(),
+                    Some(p) => format!("恢复成功。恢复前的用户数据已保留；原码表位于：\n{}", p.display()),
+                    None => "恢复成功（此前没有用户码表；联想数据如被替换也已另行保留）。".into(),
                 })
             }
             ID_TABLE_RESET => {
@@ -528,7 +574,37 @@ fn table_action(hwnd: HWND, id: i32) {
     }
 }
 
+fn clear_association_learning(hwnd: HWND) {
+    let answer = unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            &HSTRING::from("将永久清除全部联想学习记录，是否继续？"),
+            &HSTRING::from("清除联想学习记录"),
+            MB_OKCANCEL | MB_ICONQUESTION,
+        )
+    };
+    if answer != IDOK {
+        return;
+    }
+    let result = user_tables::user_table_path().and_then(|path| {
+        wubi_lex::user_table_store::UserTableStore::new(path)
+            .association_store()
+            .clear()
+    });
+    let (text, flags) = match result {
+        Ok(()) => ("联想学习记录已清除。".to_owned(), MB_OK),
+        Err(e) => (e.to_string(), MB_OK | MB_ICONWARNING),
+    };
+    unsafe {
+        MessageBoxW(Some(hwnd), &HSTRING::from(text), &HSTRING::from(TITLE), flags);
+    }
+}
+
 fn on_command(hwnd: HWND, id: i32, code: u32) {
+    if code == BN_CLICKED && id == ID_ASSOCIATION_CLEAR {
+        clear_association_learning(hwnd);
+        return;
+    }
     if code == BN_CLICKED && id == ID_TABLE_MANAGE {
         editor::open(hwnd);
         return;
@@ -579,6 +655,14 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
                     (MIN_CANDIDATES + selection(hwnd, id) as u32).min(MAX_CANDIDATES_LIMIT);
             }
             ID_EMOJI if clicked => config.emoji_button = checked(hwnd, id),
+            ID_ASSOCIATION if clicked => config.association = checked(hwnd, id),
+            ID_ASSOCIATION_CHAIN if clicked => config.association_chain = checked(hwnd, id),
+            ID_ASSOCIATION_LEARN if clicked => config.association_learn = checked(hwnd, id),
+            ID_ASSOCIATION_SINGLE if clicked => config.association_single = checked(hwnd, id),
+            ID_ASSOCIATION_SIZE if picked => {
+                config.association_size =
+                    (MIN_CANDIDATES + selection(hwnd, id) as u32).min(MAX_CANDIDATES_LIMIT);
+            }
             ID_RESTORE if clicked => {
                 let answer = unsafe {
                     MessageBoxW(

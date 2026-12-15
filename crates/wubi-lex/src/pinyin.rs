@@ -252,6 +252,13 @@ impl PinyinLexicon {
         (!initials.is_empty()).then_some(initials)
     }
 
+    /// Borrow every word and its original file rank for text-prefix indexing.
+    /// Multiple readings remain separate; callers may deduplicate by word.
+    /// Iteration follows internal key order, not frequency order.
+    pub fn ranked_words(&self) -> impl Iterator<Item = (&str, u32)> {
+        self.entries.iter().map(|entry| (self.word(entry), entry.rank))
+    }
+
     /// Number of words.
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -608,6 +615,24 @@ mod tests {
         assert_eq!(lex.pinyin_of("工作"), Some("gongzuo"));
         assert_eq!(lex.pinyin_of("工"), None);
         assert_eq!(sample().pinyin_of("共做"), Some("gongzuo"));
+    }
+
+    #[test]
+    fn ranked_words_keeps_original_rank_and_all_readings() {
+        let lex = PinyinLexicon::from_words(&[
+            ("zhong guo", "中国"),
+            ("chong qing", "重庆"),
+            ("zhong", "重"),
+            ("chong", "重"),
+        ]);
+        let mut ranked: Vec<_> = lex.ranked_words().collect();
+        assert_eq!(ranked.len(), lex.len());
+        ranked.sort_unstable_by_key(|&(_, rank)| rank);
+        assert_eq!(ranked, [("中国", 0), ("重庆", 1), ("重", 2), ("重", 3)]);
+        assert_eq!(lex.initials_for("cq", "重庆"), Some("cq"));
+        assert_eq!(lex.pinyin_of("重"), Some("zhong"));
+        assert_eq!(sample().ranked_words().count(), 5);
+        assert_eq!(PinyinLexicon::from_words(&[]).ranked_words().count(), 0);
     }
 
     #[test]

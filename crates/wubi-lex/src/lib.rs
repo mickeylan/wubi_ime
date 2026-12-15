@@ -22,6 +22,7 @@
 //! Records inside a bucket are *not* sorted by code in the shipped files, so
 //! lookup scans the bucket selected by the first letter.
 
+mod association;
 mod format;
 mod lookup;
 mod pinyin;
@@ -30,6 +31,7 @@ pub mod user_table;
 pub mod user_table_store;
 mod yaml;
 
+pub use association::AssociationIndex;
 pub use format::{
     build_lexicon, Entry, LexError, Lexicon, BUCKET_COUNT, FORMAT_VERSION, HEADER_SIZE, MAGIC,
 };

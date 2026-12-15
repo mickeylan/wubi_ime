@@ -10,7 +10,8 @@ use windows::Win32::UI::TextServices::{
 };
 use wubi_ime_core::punct::Punctuator;
 use wubi_ime_core::{Mix, Session, Settings};
-use wubi_lex::Lexicon;
+use wubi_lex::user_table_store::AssociationStore;
+use wubi_lex::{AssociationIndex, Lexicon};
 
 pub type SharedState = Arc<Mutex<State>>;
 
@@ -29,6 +30,21 @@ pub struct State {
     pub lexicon: Option<Arc<Lexicon>>,
     /// Mixed-input snapshot paired with the current reverse index.
     pub mix: Option<Arc<Mix>>,
+    /// Cached with the current lexicon; never rebuilt for each suggestion.
+    pub association_index: Option<Arc<AssociationIndex>>,
+    pub association_store: Option<AssociationStore>,
+    pub association_items: Vec<String>,
+    pub association_selected: usize,
+    pub association_page: usize,
+    pub association_prefix: Option<String>,
+    pub association_caret: Option<ITfRange>,
+    pub association_context: String,
+    pub association_committing: bool,
+    pub association_enabled: bool,
+    pub association_single: bool,
+    pub association_chain: bool,
+    pub association_learn: bool,
+    pub association_size: usize,
     pub anchor: Option<RECT>,
     pub candidate_window: CandidateWindow,
     /// Chinese input mode; false passes every key to the application.
@@ -80,6 +96,20 @@ impl State {
             session: Session::new(Settings::default()),
             lexicon: None,
             mix: None,
+            association_index: None,
+            association_store: None,
+            association_items: Vec::new(),
+            association_selected: 0,
+            association_page: 0,
+            association_prefix: None,
+            association_caret: None,
+            association_context: String::new(),
+            association_committing: false,
+            association_enabled: false,
+            association_single: false,
+            association_chain: false,
+            association_learn: false,
+            association_size: 9,
             anchor: None,
             candidate_window: CandidateWindow::new(),
             chinese: true,

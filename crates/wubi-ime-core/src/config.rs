@@ -10,6 +10,11 @@ const ALWAYS: &str = "AlwaysCommitFourCode";
 const FIFTH: &str = "FinalizeAtFifthKey";
 const GROUP: &str = "GroupCandidates";
 const DEDUP: &str = "DedupCandidates";
+const ASSOCIATION: &str = "AssociationEnable";
+const ASSOCIATION_CHAIN: &str = "AssociationChainEnable";
+const ASSOCIATION_LEARN: &str = "AssociationLearnEnable";
+const ASSOCIATION_SINGLE: &str = "AssociationSingleEnable";
+const ASSOCIATION_SIZE: &str = "AssociationSize";
 
 /// Registry key under `HKEY_CURRENT_USER`.
 pub const KEY: &str = r"Software\WubiIME\Settings";
@@ -62,6 +67,11 @@ pub struct Config {
     pub punct_key: bool,
     pub max_candidates: u32,
     pub emoji_button: bool,
+    pub association: bool,
+    pub association_chain: bool,
+    pub association_learn: bool,
+    pub association_single: bool,
+    pub association_size: u32,
 }
 
 impl Default for Config {
@@ -84,6 +94,11 @@ impl Default for Config {
             punct_key: true,
             max_candidates: 5,
             emoji_button: true,
+            association: true,
+            association_chain: true,
+            association_learn: false,
+            association_single: true,
+            association_size: 5,
         }
     }
 }
@@ -131,6 +146,13 @@ impl Config {
                 .filter(|n| (MIN_CANDIDATES..=MAX_CANDIDATES_LIMIT).contains(n))
                 .unwrap_or(d.max_candidates),
             emoji_button: flag(EMOJI_BUTTON, d.emoji_button),
+            association: flag(ASSOCIATION, d.association),
+            association_chain: flag(ASSOCIATION_CHAIN, d.association_chain),
+            association_learn: flag(ASSOCIATION_LEARN, d.association_learn),
+            association_single: flag(ASSOCIATION_SINGLE, d.association_single),
+            association_size: get(ASSOCIATION_SIZE)
+                .filter(|n| (MIN_CANDIDATES..=MAX_CANDIDATES_LIMIT).contains(n))
+                .unwrap_or(d.association_size),
         }
     }
 
@@ -154,6 +176,11 @@ impl Config {
             (PUNCT_KEY, self.punct_key as u32),
             (MAX_CANDIDATES, self.max_candidates),
             (EMOJI_BUTTON, self.emoji_button as u32),
+            (ASSOCIATION, self.association as u32),
+            (ASSOCIATION_CHAIN, self.association_chain as u32),
+            (ASSOCIATION_LEARN, self.association_learn as u32),
+            (ASSOCIATION_SINGLE, self.association_single as u32),
+            (ASSOCIATION_SIZE, self.association_size),
         ]
     }
 
@@ -191,6 +218,11 @@ mod tests {
             default_english: true,
             max_candidates: 9,
             emoji_button: false,
+            association: false,
+            association_chain: false,
+            association_learn: true,
+            association_single: false,
+            association_size: 8,
             order: CandidateOrder::PinyinFirst,
             always_commit: true,
             fifth: false,
@@ -206,7 +238,7 @@ mod tests {
 
         assert_eq!(Config::from_values(|_| None), Config::default());
         let bad = Config::from_values(|name| match name {
-            MAX_CANDIDATES => Some(12),
+            MAX_CANDIDATES | ASSOCIATION_SIZE => Some(12),
             ENTER_KEY => Some(7),
             _ => None,
         });

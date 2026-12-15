@@ -30,7 +30,8 @@ use windows::Win32::UI::TextServices::{
 };
 use wubi_ime_core::punct::{full_shape, has_full_width, Punctuator};
 use wubi_ime_core::{Outcome, Session};
-use wubi_lex::{Candidate, Lexicon};
+use wubi_lex::user_table_store::UserTableStore;
+use wubi_lex::{AssociationIndex, Candidate, Lexicon};
 
 const VK_BACK: u16 = 0x08;
 const VK_RETURN: u16 = 0x0D;
@@ -223,6 +224,7 @@ fn set_keyboard_open(tm: &ITfThreadMgr, tid: u32, value: Option<i32>) -> Result<
 fn cancel_active_composition(state: &SharedState) {
     let (ctx, tid, active) = {
         let mut st = lock(state);
+        reset_association(&mut st);
         let active = st.composition.is_some() || st.session.is_composing();
         if active {
             let _ = st.session.composition_terminated();
@@ -277,7 +279,9 @@ impl ITfKeyEventSink_Impl for EventSink_Impl {
         let vk = (wparam.0 & 0xFF) as u16;
         note_key_down(&self.state, vk, lparam);
         if input_disabled(&self.state, _pic.as_ref()) {
-            lock(&self.state).shift_pending = false;
+            let mut st = lock(&self.state);
+            st.shift_pending = false;
+            reset_association(&mut st);
             trace!("OnTestKeyDown vk={vk:#x} -> 0 (input disabled)");
             return Ok(BOOL(0));
         }
@@ -296,6 +300,7 @@ impl ITfKeyEventSink_Impl for EventSink_Impl {
         }
         attach_mix(&mut st);
         let eaten = would_consume(&st, vk);
+        if !eaten && vk != VK_SHIFT.0 { reset_association(&mut st); }
         trace!(
             "OnTestKeyDown vk={vk:#x} pic={} -> {eaten}",
             !_pic.is_null()
@@ -320,7 +325,9 @@ impl ITfKeyEventSink_Impl for EventSink_Impl {
         // Some hosts (e.g. Chromium) call OnKeyDown without OnTestKeyDown.
         note_key_down(&self.state, vk, lparam);
         if input_disabled(&self.state, pic.as_ref()) {
-            lock(&self.state).shift_pending = false;
+            let mut st = lock(&self.state);
+            st.shift_pending = false;
+            reset_association(&mut st);
             return Ok(BOOL(0));
         }
         if is_punct_toggle(vk) && lock(&self.state).punct_key {
@@ -427,6 +434,7 @@ impl ITfThreadFocusSink_Impl for EventSink_Impl {
     fn OnKillThreadFocus(&self) -> Result<()> {
         let mut st = lock(&self.state);
         st.thread_focus = false;
+        reset_association(&mut st);
         st.candidate_window.hide();
         st.shift_pending = false;
         st.last_key = None;
@@ -452,7 +460,15 @@ impl ITfTextEditSink_Impl for EventSink_Impl {
         if !moved {
             return Ok(());
         }
-        let Some(range) = lock(&self.state).range.clone() else {
+        // Our own SetSelection also raises OnEndEdit.
+        let (active, caret) = {
+            let st = lock(&self.state);
+            (st.range.clone(), st.association_caret.clone())
+        };
+        let Some(range) = active else {
+            if caret.is_none_or(|end| caret_outside(context, ecreadonly, &end)) {
+                reset_association(&mut lock(&self.state));
+            }
             return Ok(());
         };
         if !caret_outside(context, ecreadonly, &range) {
@@ -548,6 +564,7 @@ impl ITfEditSession_Impl for EditSession_Impl {
     fn DoEditSession(&self, ec: u32) -> Result<()> {
         let result = self.apply(ec);
         if let Err(error) = &result {
+            reset_association(&mut lock(&self.state));
             trace!("DoEditSession {:?} failed: {:?}", self.op, error.code());
         }
         // Shown only now, so the window is placed at the updated text.
@@ -568,7 +585,7 @@ impl EditSession {
                     {
                         return Ok(());
                     }
-                    let op = candidate_selection(&mut st.session, *offset);
+                    let op = state_candidate_selection(&mut st, *offset);
                     // A second queued click must not select from the next query.
                     st.candidate_window.hide();
                     op
@@ -617,6 +634,17 @@ impl EditSession {
                 move_caret_to_end(&self.context, ec, &range);
                 unsafe {
                     comp.EndComposition(ec)?;
+                }
+                let caret = unsafe { range.Clone() }.ok().filter(|r| unsafe {
+                    r.Collapse(ec, TF_ANCHOR_END).is_ok()
+                });
+                {
+                    let mut st = lock(&self.state);
+                    if st.thread_focus && st.chinese && st.context.as_ref().map(Interface::as_raw) == Some(self.context.as_raw()) {
+                        st.association_caret = caret;
+                        association_commit_success(&mut st, text);
+                        if next.is_some() || st.session.is_composing() { clear_association(&mut st); }
+                    } else { reset_association(&mut st); }
                 }
                 if let Some(next_text) = next {
                     let (comp, range) =
@@ -814,6 +842,7 @@ fn punct_char(vk: u16, shift: bool) -> Option<char> {
 /// code letters as English text.
 fn toggle_mode(st: &mut State) -> DocOp {
     st.shift_pending = false;
+    reset_association(st);
     st.chinese = !st.chinese;
     trace!("mode -> {}", if st.chinese { "chinese" } else { "english" });
     let op = if st.chinese {
@@ -1055,13 +1084,22 @@ fn input_disabled(state: &SharedState, pic: Option<&ITfContext>) -> bool {
 }
 
 fn candidate_action_allowed(st: &State, generation: u64) -> bool {
-    st.thread_focus && st.chinese && st.session.is_composing()
+    st.thread_focus && st.chinese
+        && (st.session.is_composing() || !st.association_items.is_empty())
         && st.candidate_window.is_current(generation)
 }
 
 fn candidate_selection(session: &mut Session, offset: usize) -> DocOp {
     let out = session.select_candidate(offset);
     outcome_to_op(out, session).1
+}
+
+fn state_candidate_selection(st: &mut State, offset: usize) -> DocOp {
+    if !st.association_items.is_empty() {
+        association_selection(st, offset)
+    } else {
+        candidate_selection(&mut st.session, offset)
+    }
 }
 
 /// Window callbacks never write the document directly. Selection is resolved
@@ -1077,7 +1115,11 @@ fn on_candidate_action(state: &Weak<Mutex<State>>, generation: u64, action: Cand
                 (context, st.tid, DocOp::CandidateSelect { generation, offset })
             }
             CandidateAction::Page(direction) => {
-                st.session.page(direction);
+                if !st.association_items.is_empty() {
+                    association_page(&mut st, direction);
+                } else {
+                    st.session.page(direction);
+                }
                 refresh_window(&mut st);
                 return;
             }
@@ -1175,6 +1217,12 @@ fn apply_config(st: &mut State, activating: bool) {
     st.punct_key = config.punct_key;
     st.digit_punct = config.digit_punct;
     st.emoji_button = config.emoji_button;
+    st.association_enabled = config.association;
+    st.association_single = config.association_single;
+    st.association_chain = config.association_chain;
+    st.association_learn = config.association_learn;
+    st.association_size = config.association_size.max(1) as usize;
+    if !st.association_enabled { clear_association(st); }
     if activating {
         st.chinese = !config.default_english;
     }
@@ -1188,7 +1236,20 @@ fn attach_tables(st: &mut State) {
         return;
     }
     match refresh_user_table() {
-        Ok(lex) => st.lexicon = Some(lex),
+        Ok(lex) => {
+            let changed = st.lexicon.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &lex));
+            st.lexicon = Some(lex.clone());
+            if changed {
+                st.association_index = Some(Arc::new(AssociationIndex::new(&lex, None)));
+            }
+            if st.association_store.is_none() {
+                if let Some(appdata) = std::env::var_os("APPDATA") {
+                    st.association_store = Some(UserTableStore::new(
+                        std::path::PathBuf::from(appdata).join("WubiIME").join("user_dict.yaml")
+                    ).association_store());
+                }
+            }
+        }
         Err(error) => {
             trace!("user table refresh -> {error}");
             if st.lexicon.is_none() {
@@ -1203,6 +1264,9 @@ fn attach_mix(st: &mut State) {
         let changed = st.mix.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &mix));
         if changed {
             st.session.set_mix(Some(mix.clone()));
+            if let Some(lex) = &st.lexicon {
+                st.association_index = Some(Arc::new(AssociationIndex::new(lex, Some(&mix.pinyin))));
+            }
             st.mix = Some(mix);
         }
     }
@@ -1226,6 +1290,9 @@ fn paging_key(session: &Session, vk: u16) -> u16 {
 fn would_consume(st: &State, vk: u16) -> bool {
     if !st.chinese {
         return false;
+    }
+    if !st.association_items.is_empty() {
+        if association_key(st, vk) { return true; }
     }
     let vk = paging_key(&st.session, vk);
     let composing = st.session.is_composing();
@@ -1261,6 +1328,20 @@ fn would_consume(st: &State, vk: u16) -> bool {
 fn process_key(st: &mut State, lex: &Lexicon, vk: u16) -> (bool, DocOp) {
     if !st.chinese {
         return (false, DocOp::None);
+    }
+    if !st.association_items.is_empty() && association_key(st, vk) {
+        match vk {
+            VK_ESCAPE | VK_SPACE => { reset_association(st); return (true, DocOp::None); }
+            VK_UP => { association_move(st, -1); return (true, DocOp::None); }
+            VK_DOWN => { association_move(st, 1); return (true, DocOp::None); }
+            VK_PRIOR | VK_SUBTRACT | VK_OEM_MINUS => { association_page(st, -1); return (true, DocOp::None); }
+            VK_NEXT | VK_ADD | VK_OEM_PLUS => { association_page(st, 1); return (true, DocOp::None); }
+            v if (0x31..=0x39).contains(&v) => return (true, association_selection(st, (v - VK_0 - 1) as usize)),
+            VK_A..=VK_Z => clear_association(st),
+            _ => unreachable!(),
+        }
+    } else if !(VK_A..=VK_Z).contains(&vk) && !st.session.is_composing() && vk != VK_SHIFT.0 {
+        reset_association(st);
     }
     let vk = paging_key(&st.session, vk);
     if st.session.is_inline_ascii() {
@@ -1402,6 +1483,94 @@ fn outcome_to_op(out: Outcome, session: &Session) -> (bool, DocOp) {
     (true, DocOp::None)
 }
 
+fn association_key(st: &State, vk: u16) -> bool {
+    matches!(vk, VK_SPACE | VK_ESCAPE | VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT | VK_A..=VK_Z)
+        || (st.association_items.len() > st.association_size && (matches!(vk, VK_ADD | VK_SUBTRACT | VK_OEM_PLUS) || (vk == VK_OEM_MINUS && !shift_down())))
+        || ((VK_0 + 1)..=VK_9).contains(&vk) && !shift_down()
+            && (vk - VK_0) as usize <= st.association_size
+            && st.association_page * st.association_size + (vk - VK_0) as usize <= st.association_items.len()
+}
+
+fn reset_association(st: &mut State) {
+    if !st.association_items.is_empty() { st.candidate_window.hide(); }
+    clear_association(st);
+    st.association_committing = false;
+    st.association_prefix = None;
+    st.association_context.clear();
+    st.association_caret = None;
+}
+
+fn clear_association(st: &mut State) {
+    st.association_items.clear();
+    st.association_selected = 0;
+    st.association_page = 0;
+}
+
+fn association_move(st: &mut State, delta: isize) {
+    if st.association_items.is_empty() { return; }
+    let len = st.association_items.len() as isize;
+    st.association_selected = (st.association_selected as isize + delta).rem_euclid(len) as usize;
+    st.association_page = st.association_selected / st.association_size;
+}
+
+fn association_page(st: &mut State, delta: i32) {
+    if st.association_items.is_empty() { return; }
+    let pages = st.association_items.len().div_ceil(st.association_size) as i32;
+    st.association_page = (st.association_page as i32 + delta).rem_euclid(pages) as usize;
+    st.association_selected = st.association_page * st.association_size;
+}
+
+fn association_selection(st: &mut State, offset: usize) -> DocOp {
+    let index = st.association_page * st.association_size + offset;
+    let Some(text) = st.association_items.get(index).cloned() else { return DocOp::None; };
+    st.association_committing = true;
+    clear_association(st);
+    DocOp::Commit { text, next: None }
+}
+
+fn is_chinese_word(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| matches!(c,
+        '\u{3007}' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}'
+        | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{2fa1f}' | '\u{30000}'..='\u{3347f}'))
+}
+
+/// Called only after EndComposition succeeds, so failed/read-only edits neither
+/// learn nor expose document text through association suggestions.
+fn association_commit_success(st: &mut State, word: &str) {
+    let from_association = std::mem::take(&mut st.association_committing);
+    if !st.association_enabled || !is_chinese_word(word) {
+        reset_association(st);
+        return;
+    }
+    if st.association_learn {
+        if let (Some(previous), Some(store)) = (st.association_prefix.as_deref(), st.association_store.as_ref()) {
+            if let Err(error) = store.record(previous, word) { trace!("association record -> {error}"); }
+        }
+    }
+    st.association_prefix = Some(word.to_string());
+    if !from_association || st.association_context.len() > 128 { st.association_context.clear(); }
+    st.association_context.push_str(word);
+    if (from_association && !st.association_chain) || (!st.association_single && st.association_context.chars().count() == 1) {
+        clear_association(st);
+        return;
+    }
+    let limit = st.association_size * 10;
+    let mut items = st.association_store.as_ref().filter(|_| st.association_learn)
+        .and_then(|store| store.suggest(word, limit).ok()).unwrap_or_default();
+    if let Some(index) = &st.association_index {
+        for prefix in [st.association_context.as_str(), word] {
+            for suffix in index.suggest(prefix, st.association_single, limit) {
+                if items.len() >= limit { break; }
+                if !items.iter().any(|item| item == suffix) { items.push(suffix.to_string()); }
+            }
+            if prefix == word { break; }
+        }
+    }
+    st.association_items = items;
+    st.association_selected = 0;
+    st.association_page = 0;
+}
+
 /// `1. 工作`, followed by the code hint when there is one (编码互查): the
 /// pinyin of a Wubi word `1. 工作(gongzuo)`, the Wubi code of a pinyin word
 /// `1. 工作(aawt)`.
@@ -1435,6 +1604,14 @@ fn candidate_view_limit(session: &Session, limit: usize) -> Option<(String, Vec<
 }
 
 fn refresh_window(st: &mut State) {
+    if st.thread_focus && !st.association_items.is_empty() {
+        let start = st.association_page * st.association_size;
+        let items: Vec<_> = st.association_items.iter().skip(start).take(st.association_size)
+            .enumerate().map(|(i, word)| format!("{}. {}", i + 1, word)).collect();
+        let selected = st.association_selected.saturating_sub(start).min(items.len().saturating_sub(1));
+        st.candidate_window.show_grouped("联想", &items, selected, st.anchor, vec![false; items.len()]);
+        return;
+    }
     let view = if !st.thread_focus {
         None
     } else if st.candidate_window.is_expanded() {
@@ -1823,6 +2000,59 @@ mod com_object_tests {
         assert_eq!(punct_char(0x36, true), Some('^'));
         assert_eq!(punct_char(0x31, false), None);
         assert_eq!(punct_char(0x41, false), None);
+    }
+
+    #[test]
+    fn association_chain_preserves_long_prefix_and_configured_page_size() {
+        let mut st = State::new();
+        st.association_size = 3;
+        st.association_enabled = true;
+        st.association_chain = true;
+        st.association_index = Some(Arc::new(AssociationIndex::from_words([
+            ("中华民族", 1), ("中华文化", 2), ("中华儿女", 3), ("中华人民", 4), ("中华人民共和国", 5)
+        ])));
+        association_commit_success(&mut st, "中华");
+        association_page(&mut st, 1);
+        assert!(matches!(association_selection(&mut st, 0), DocOp::Commit { text, .. } if text == "人民"));
+        association_commit_success(&mut st, "人民");
+        assert_eq!(st.association_items, ["共和国"]);
+        reset_association(&mut st);
+        assert!(st.association_prefix.is_none());
+    }
+
+    #[test]
+    fn association_uses_suffixes_and_letters_start_new_code() {
+        let lex = Lexicon::from_bytes(wubi_lex::build_lexicon(&[
+            ("aa", 1, "中国"), ("ab", 2, "中国人民"), ("ac", 3, "中国人"),
+        ])).unwrap();
+        let mut st = State::new();
+        st.association_enabled = true;
+        st.association_single = true;
+        st.association_size = 9;
+        st.association_index = Some(Arc::new(AssociationIndex::new(&lex, None)));
+        association_commit_success(&mut st, "中国");
+        assert!(st.association_items.iter().all(|item| !item.starts_with("中国")));
+        assert!(st.association_items.contains(&"人民".to_string()));
+        assert!(would_consume(&st, VK_A));
+        assert!(matches!(process_key(&mut st, &lex, VK_A), (true, DocOp::Update { .. })));
+        assert!(st.association_items.is_empty());
+        assert_eq!(st.session.buffer(), "a");
+    }
+
+    #[test]
+    fn association_navigation_selects_page_local_number_and_chain_respects_setting() {
+        let lex = Lexicon::from_bytes(wubi_lex::build_lexicon(&[("aa", 1, "甲乙")])).unwrap();
+        let mut st = State::new();
+        st.association_items = (0..12).map(|i| format!("词{i}")).collect();
+        association_page(&mut st, 1);
+        assert!(matches!(association_selection(&mut st, 1),
+            DocOp::Commit { text, next: None } if text == "词10"));
+        assert!(st.association_committing);
+        st.association_enabled = true;
+        st.association_chain = false;
+        st.association_index = Some(Arc::new(AssociationIndex::new(&lex, None)));
+        association_commit_success(&mut st, "甲");
+        assert!(st.association_items.is_empty());
     }
 
     #[test]
