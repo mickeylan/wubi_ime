@@ -3,7 +3,13 @@
 //! an option matches one of its own, and defaults are Microsoft's where they
 //! are known; the rest are the replica's.
 
-use crate::{EnterAction, Settings};
+use crate::{CandidateOrder, EnterAction, FourCodePolicy, Settings};
+
+const ORDER: &str = "CandidateOrder";
+const ALWAYS: &str = "AlwaysCommitFourCode";
+const FIFTH: &str = "FinalizeAtFifthKey";
+const GROUP: &str = "GroupCandidates";
+const DEDUP: &str = "DedupCandidates";
 
 /// Registry key under `HKEY_CURRENT_USER`.
 pub const KEY: &str = r"Software\WubiIME\Settings";
@@ -41,6 +47,11 @@ pub const MAX_CANDIDATES_LIMIT: u32 = 9;
 pub struct Config {
     pub pinyin_mix: bool,
     pub auto_finalize: bool,
+    pub order: CandidateOrder,
+    pub always_commit: bool,
+    pub fifth: bool,
+    pub group: bool,
+    pub dedup: bool,
     pub auto_finalize_for_mix: bool,
     pub pinyin_cand_code: bool,
     pub wubi_cand_pinyin: bool,
@@ -58,6 +69,11 @@ impl Default for Config {
         Config {
             pinyin_mix: true,
             auto_finalize: true,
+            order: CandidateOrder::WubiFirst,
+            always_commit: false,
+            fifth: true,
+            group: true,
+            dedup: true,
             auto_finalize_for_mix: true,
             pinyin_cand_code: true,
             wubi_cand_pinyin: true,
@@ -89,6 +105,15 @@ impl Config {
         Config {
             pinyin_mix: flag(PINYIN_MIX, d.pinyin_mix),
             auto_finalize: flag(AUTO_FINALIZE, d.auto_finalize),
+            order: match get(ORDER) {
+                Some(1) => CandidateOrder::PinyinFirst,
+                Some(2) => CandidateOrder::Frequency,
+                _ => d.order,
+            },
+            always_commit: flag(ALWAYS, d.always_commit),
+            fifth: flag(FIFTH, get(AUTO_FINALIZE).map_or(d.fifth, |v| v != 0)),
+            group: flag(GROUP, d.group),
+            dedup: flag(DEDUP, d.dedup),
             auto_finalize_for_mix: flag(AUTO_FINALIZE_FOR_MIX, d.auto_finalize_for_mix),
             pinyin_cand_code: flag(PINYIN_CAND_CODE, d.pinyin_cand_code),
             wubi_cand_pinyin: flag(WUBI_CAND_PINYIN, d.wubi_cand_pinyin),
@@ -114,6 +139,11 @@ impl Config {
         vec![
             (PINYIN_MIX, self.pinyin_mix as u32),
             (AUTO_FINALIZE, self.auto_finalize as u32),
+            (ORDER, self.order as u32),
+            (ALWAYS, self.always_commit as u32),
+            (FIFTH, self.fifth as u32),
+            (GROUP, self.group as u32),
+            (DEDUP, self.dedup as u32),
             (AUTO_FINALIZE_FOR_MIX, self.auto_finalize_for_mix as u32),
             (PINYIN_CAND_CODE, self.pinyin_cand_code as u32),
             (WUBI_CAND_PINYIN, self.wubi_cand_pinyin as u32),
@@ -132,6 +162,11 @@ impl Config {
         Settings {
             max_candidates: self.max_candidates as usize,
             auto_finalize: self.auto_finalize,
+            candidate_order: self.order,
+            four_code_policy: if self.always_commit { FourCodePolicy::Always } else { FourCodePolicy::Unique },
+            auto_finalize_at_5th_key: self.fifth,
+            group_candidates: self.group,
+            dedup_candidates: self.dedup,
             enter_action: self.enter_action,
             pinyin_mix: self.pinyin_mix,
             auto_finalize_for_mix: self.auto_finalize_for_mix,
@@ -156,6 +191,11 @@ mod tests {
             default_english: true,
             max_candidates: 9,
             emoji_button: false,
+            order: CandidateOrder::PinyinFirst,
+            always_commit: true,
+            fifth: false,
+            group: false,
+            dedup: false,
             ..Config::default()
         };
         let stored: HashMap<_, _> = changed.values().into_iter().collect();

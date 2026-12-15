@@ -110,6 +110,12 @@ impl Lexicon {
     /// `(weight, code_len, code, word)`. A word is listed only once (its
     /// best-ranked record wins). Invalid input yields no candidates.
     pub fn lookup(&self, input: &str) -> Vec<Candidate> {
+        self.lookup_with_dedup(input, true)
+    }
+
+    /// Query the full pool, optionally retaining the same word at different codes.
+    /// Duplicate records at the same code are always collapsed.
+    pub fn lookup_with_dedup(&self, input: &str, dedup: bool) -> Vec<Candidate> {
         let Ok(code) = normalize_code(input) else {
             return Vec::new();
         };
@@ -140,7 +146,7 @@ impl Lexicon {
         let mut out = Vec::with_capacity(exact.len() + prefix.len());
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         for candidate in exact.into_iter().chain(prefix) {
-            if seen.insert(candidate.word.clone()) {
+            if !dedup || seen.insert(candidate.word.clone()) {
                 out.push(candidate);
             }
         }
@@ -168,6 +174,19 @@ fn sort_and_dedup(items: &mut Vec<Candidate>) {
 mod tests {
     use super::*;
     use crate::format::build_lexicon;
+
+    #[test]
+    fn optional_word_dedup_keeps_code_order_and_exact_pool_unique() {
+        let lex = Lexicon::from_bytes(build_lexicon(&[
+            ("a", 1, "工"), ("aa", 2, "工"), ("aaaa", 3, "式"),
+            ("aaaa", 4, "式"), ("aaaa", 5, "试"),
+        ])).unwrap();
+        assert_eq!(lex.lookup("a").len(), 3);
+        let all = lex.lookup_with_dedup("a", false);
+        assert_eq!(all.iter().map(|c| c.code.as_str()).collect::<Vec<_>>(),
+                   ["a", "aa", "aaaa", "aaaa"]);
+        assert_eq!(lex.lookup_exact("aaaa").len(), 2);
+    }
 
     fn sample() -> Lexicon {
         let records = [

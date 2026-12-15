@@ -121,6 +121,7 @@ fn layout(code_width: i32, widths: &[i32], row: i32, max_width: i32, max_height:
 struct CandUi {
     code: String,
     items: Vec<String>,
+    group_starts: Vec<bool>,
     selected: usize,
     expanded: bool,
     visible: bool,
@@ -135,7 +136,7 @@ struct CandUi {
 impl Default for CandUi {
     fn default() -> Self {
         Self {
-            code: String::new(), items: Vec::new(), selected: 0, expanded: false,
+            code: String::new(), items: Vec::new(), group_starts: Vec::new(), selected: 0, expanded: false,
             visible: false, generation: 0, hover: None, pressed: None,
             wheel: 0, layout: Layout::default(), handler: None,
         }
@@ -281,6 +282,9 @@ unsafe fn paint(hwnd: HWND) {
                 if index == ui.selected || ui.hover == Some(CandidateAction::Select(index)) {
                     fill(hdc, rc, 0x00FF_EBD9);
                 }
+                if ui.group_starts.get(index) == Some(&true) {
+                    fill(hdc, &rect(rc.left, rc.top + 5, rc.left + 1, rc.bottom - 5), 0x00DD_DDDD);
+                }
                 // Labels originate in the engine. Splitting only affects paint;
                 // selection always uses the layout's numeric offset, never text.
                 let (number, word) = ui.items[index].split_once(". ").unwrap_or(("", &ui.items[index]));
@@ -350,7 +354,12 @@ impl CandidateWindow {
         Some(hwnd)
     }
 
+    #[cfg(test)]
     pub fn show(&mut self, code: &str, items: &[String], selected: usize, anchor: Option<RECT>) {
+        self.show_grouped(code, items, selected, anchor, Vec::new());
+    }
+
+    pub fn show_grouped(&mut self, code: &str, items: &[String], selected: usize, anchor: Option<RECT>, group_starts: Vec<bool>) {
         let Some(hwnd) = self.ensure() else { return; };
         let anchor = anchor.unwrap_or(rect(200, 180, 200, 198));
         let work = work_area(&anchor);
@@ -360,6 +369,7 @@ impl CandidateWindow {
             if ui.code != code { ui.wheel = 0; }
             ui.code = code.to_string();
             ui.items = items.to_vec();
+            ui.group_starts = group_starts;
             ui.selected = selected;
             ui.visible = true;
             ui.invalidate_actions();

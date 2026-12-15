@@ -43,6 +43,34 @@ pub enum EnterAction {
     Clear,
 }
 
+/// Stable source groups used for ranking and presentation, never inferred from labels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CandidateSource {
+    WubiExact,
+    WubiPrefix,
+    LearnedPinyin,
+    FullPinyin,
+    MixedPinyin,
+    Initials,
+    PinyinPrefix,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CandidateOrder {
+    #[default]
+    WubiFirst,
+    PinyinFirst,
+    Frequency,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FourCodePolicy {
+    #[default]
+    Unique,
+    Always,
+    Never,
+}
+
 /// Replica settings. Defaults are the replica's choices; they are not claimed
 /// to match Microsoft's shipped defaults.
 #[derive(Clone, Debug)]
@@ -70,6 +98,11 @@ pub struct Settings {
     pub candidate_encoding: bool,
     /// Show the pinyin after Wubi candidates (replica option, default on).
     pub pinyin_hint: bool,
+    pub candidate_order: CandidateOrder,
+    /// Refines, but never enables, the original mode-specific auto-finalize switch.
+    pub four_code_policy: FourCodePolicy,
+    pub group_candidates: bool,
+    pub dedup_candidates: bool,
 }
 
 impl Default for Settings {
@@ -84,6 +117,10 @@ impl Default for Settings {
             auto_finalize_for_mix: true,
             candidate_encoding: true,
             pinyin_hint: true,
+            candidate_order: CandidateOrder::WubiFirst,
+            four_code_policy: FourCodePolicy::Unique,
+            group_candidates: true,
+            dedup_candidates: true,
         }
     }
 }
@@ -202,7 +239,7 @@ impl Session {
     /// mode has its own option, as in Microsoft Wubi (`Wubi Auto-finalize
     /// Enable` and `WubiAutoFinalizeForMixEnable`).
     fn auto_finalize_now(&self) -> bool {
-        if !self.staged.is_empty() {
+        if !self.staged.is_empty() || self.settings.four_code_policy == FourCodePolicy::Never {
             false
         } else if self.active_mix().is_some() {
             self.settings.auto_finalize_for_mix
@@ -267,6 +304,13 @@ impl Session {
         &self.candidates[start..start.saturating_add(limit).min(self.candidates.len())]
     }
 
+    /// Separate Wubi from pinyin without adding selectable entries.
+    pub fn candidate_group_start(&self, offset: usize) -> bool {
+        if !self.settings.group_candidates || offset == 0 { return false; }
+        let Some(i) = self.page_start().checked_add(offset) else { return false; };
+        self.candidates.get(i).is_some_and(|c| c.pinyin != self.candidates[i - 1].pinyin)
+    }
+
     /// Whether the active candidate list spans more than one page.
     pub fn has_multiple_pages(&self) -> bool {
         self.composing && self.candidates.len() > self.page_size()
@@ -289,12 +333,20 @@ impl Session {
         // wildcard (see `wubi_lex::normalize_code`); without it `type_letter`
         // only appends 'z' for pinyin. Pinyin longer than a code finds no
         // Wubi words.
-        let wubi = lex.lookup(&self.buffer);
+        let wubi = lex.lookup_with_dedup(&self.buffer, self.settings.dedup_candidates);
         let list = match self.active_mix() {
             Some(mix) => self.mixed(wubi, mix),
-            None => wubi.into_iter().map(|c| (c, String::new())).collect(),
+            None => wubi.into_iter().map(|c| {
+                let source = if c.exact { CandidateSource::WubiExact } else { CandidateSource::WubiPrefix };
+                (c, String::new(), source)
+            }).collect(),
         };
-        (self.candidates, self.candidate_initials) = list.into_iter().unzip();
+        self.candidates.clear();
+        self.candidate_initials.clear();
+        for (candidate, initials, _) in list {
+            self.candidates.push(candidate);
+            self.candidate_initials.push(initials);
+        }
         // A new query starts on page one; no candidate is lost to a UI limit.
         self.selected = 0;
     }
@@ -314,10 +366,9 @@ impl Session {
         mix.pinyin.pinyin_of(&candidate.word).map(str::to_string)
     }
 
-    /// Exact Wubi, exact user initials, whole pinyin, longer Wubi, longer
-    /// user initials, longer pinyin. Deduplication keeps the first source and
-    /// its reading. Learning never changes the relative order of Wubi words.
-    fn mixed(&self, wubi: Vec<Candidate>, mix: &Mix) -> Vec<(Candidate, String)> {
+    /// Rank the full pool before paging. Source and actual reading travel together.
+    /// Stable sorts preserve Wubi code-table order under every ranking policy.
+    fn mixed(&self, wubi: Vec<Candidate>, mix: &Mix) -> Vec<(Candidate, String, CandidateSource)> {
         let (wubi_exact, wubi_prefix): (Vec<_>, Vec<_>) = wubi
             .into_iter()
             .map(|c| (c, String::new()))
@@ -345,7 +396,7 @@ impl Session {
                 )
             })
             .collect();
-        let (mut pinyin_exact, mut pinyin_prefix): (Vec<_>, Vec<_>) =
+        let (pinyin_exact, pinyin_prefix): (Vec<_>, Vec<_>) =
             pinyin.into_iter().partition(|(c, _)| c.exact);
         let (user_exact, user_prefix): (Vec<_>, Vec<_>) = self
             .learning
@@ -368,19 +419,56 @@ impl Session {
                 )
             })
             .partition(|(c, _)| c.exact);
-        // Stable: ties keep the lexicon's frequency order.
-        pinyin_exact.sort_by_key(|(c, _)| Reverse(self.learning.count(&c.word)));
-        pinyin_prefix.sort_by_key(|(c, _)| Reverse(self.learning.count(&c.word)));
+        // One stable sort below preserves the lexicon order for ties.
+        let wubi = wubi_exact.into_iter().map(|(c, i)| (c, i, CandidateSource::WubiExact))
+            .chain(wubi_prefix.into_iter().map(|(c, i)| (c, i, CandidateSource::WubiPrefix)));
+        let pinyin = pinyin_exact.into_iter().map(|(c, i)| {
+            let source = if self.learning.count(&c.word) > 0 {
+                CandidateSource::LearnedPinyin
+            } else if mix.pinyin.pinyin_of(&c.word) == Some(self.buffer.as_str()) {
+                CandidateSource::FullPinyin
+            } else if !i.is_empty() && i == self.buffer {
+                CandidateSource::Initials
+            } else {
+                CandidateSource::MixedPinyin
+            };
+            (c, i, source)
+        });
+        let mut list: Vec<_> = wubi
+            .chain(user_exact.into_iter().map(|(c, i)| (c, i, CandidateSource::LearnedPinyin)))
+            .chain(pinyin)
+            .chain(user_prefix.into_iter().chain(pinyin_prefix)
+                .map(|(c, i)| (c, i, CandidateSource::PinyinPrefix)))
+            .collect();
+        list.sort_by_key(|(c, _, source)| {
+            let rank = *source as u8;
+            let count = if c.pinyin { self.learning.count(&c.word) } else { 0 };
+            match self.settings.candidate_order {
+                CandidateOrder::WubiFirst => (0, rank, Reverse(count)),
+                CandidateOrder::PinyinFirst => (0, if c.pinyin { rank - 2 } else { rank + 5 }, Reverse(count)),
+                CandidateOrder::Frequency => (u32::MAX - count, rank, Reverse(0)),
+            }
+        });
         let mut seen = HashSet::new();
-        wubi_exact
-            .into_iter()
-            .chain(user_exact)
-            .chain(pinyin_exact)
-            .chain(wubi_prefix)
-            .chain(user_prefix)
-            .chain(pinyin_prefix)
-            .filter(|(c, _)| seen.insert(c.word.clone()))
-            .collect()
+        if self.settings.dedup_candidates {
+            list.retain(|(c, _, _)| seen.insert(c.word.clone()));
+        }
+        // Reserve one first-page slot for pinyin only when Wubi *prefixes*
+        // would fill it. Exact Wubi candidates never lose their priority.
+        let size = self.page_size();
+        if self.settings.candidate_order == CandidateOrder::WubiFirst
+            && size > 1
+            && list.iter().take(size).any(|(_, _, s)| *s == CandidateSource::WubiPrefix)
+            && list.iter().take(size).all(|(c, _, _)| !c.pinyin)
+        {
+            if let Some(index) = list.iter().position(|(c, _, _)| c.pinyin) {
+                if index >= size {
+                    let candidate = list.remove(index);
+                    list.insert(size - 1, candidate);
+                }
+            }
+        }
+        list
     }
 
     /// Feed a letter key. Non-letter keys return `consumed = false`.
@@ -452,9 +540,12 @@ impl Session {
             }
             // Buffer full: optional 5th-key auto-finalize, then start over
             // with the new letter as the first code letter.
-            if self.settings.auto_finalize || self.settings.auto_finalize_at_5th_key {
+            if self.settings.auto_finalize_at_5th_key {
+                if self.candidates[self.selected].pinyin {
+                    return Outcome::consumed_only();
+                }
                 if !self.staged.is_empty() {
-                    self.stage(0);
+                    self.stage(self.selected);
                     self.buffer.push(lower);
                     self.refresh(lex);
                     return Outcome {
@@ -463,7 +554,7 @@ impl Session {
                         ..Outcome::default()
                     };
                 }
-                if let Some(top) = self.candidates.first().cloned() {
+                if let Some(top) = self.candidates.get(self.selected).cloned() {
                     self.learn(&top.word);
                     self.reset();
                     self.buffer.push(lower);
@@ -483,16 +574,16 @@ impl Session {
         self.composing = true;
         self.refresh(lex);
         if self.buffer.len() == MAX_CODE_LEN && self.auto_finalize_now() {
-            if let Some(top) = self
-                .candidates
-                .iter()
-                .find(|c| c.exact && !c.pinyin)
-                .cloned()
-            {
+            // Query independently of ranking/display dedup: pinyin-first may
+            // hide an identical Wubi word, and later pages still count.
+            let exact = lex.lookup_exact(&self.buffer);
+            if let Some(top) = exact.first().filter(|_| {
+                self.settings.four_code_policy == FourCodePolicy::Always || exact.len() == 1
+            }) {
                 self.reset();
                 return Outcome {
                     consumed: true,
-                    commit: Some(top.word),
+                    commit: Some(top.word.clone()),
                     cancelled: false,
                     changed: true,
                 };
@@ -907,12 +998,12 @@ mod tests {
         assert_eq!(s.candidates()[1].code, "");
         s.escape();
         s.type_letter('a', &lex);
-        // Wubi words stay first and keep their order; the longer pinyin
-        // 某词 (aawtxx) does not push them off the page.
-        let plain = lex.lookup("a");
-        let wubi: Vec<&str> = plain.iter().take(5).map(|c| c.word.as_str()).collect();
-        assert_eq!(words(&s), wubi);
-        assert!(s.candidates().iter().all(|c| !c.pinyin));
+        // Reserve the last slot for pinyin, keeping the displaced prefix reachable.
+        assert_eq!(words(&s), ["工", "工作", "工伤", "芸芸众生", "某词"]);
+        assert!(!s.candidate_group_start(1));
+        assert!(s.candidate_group_start(4));
+        s.page(1);
+        assert_eq!(words(&s), ["式"]);
     }
 
     #[test]
@@ -981,8 +1072,8 @@ mod tests {
 
     #[test]
     fn mixed_fourth_letter_auto_finalize_follows_setting() {
-        let lex = test_lexicon();
-        // Default (Microsoft WubiAutoFinalizeForMixEnable = 1): aawt commits.
+        // A single exact Wubi word still commits despite competing pinyin.
+        let lex = Lexicon::from_bytes(build_lexicon(&[("aawt", 10, "工作")])).unwrap();
         let mut s = mixed_session(Settings::default(), &lex);
         let commits: Vec<_> = "aawt"
             .chars()
@@ -1260,7 +1351,7 @@ mod tests {
         for key in "aa".chars() {
             s.type_letter(key, &lex);
         }
-        assert_eq!(words(&s)[..2], ["式", "阿啊"]);
+        assert_eq!(words(&s), ["式", "工作", "工伤", "芸芸众生", "阿啊"]);
         assert!(!s.candidates()[0].pinyin);
         assert_eq!(s.digit(1).commit.as_deref(), Some("式"));
         let mut settings = s.settings().clone();
@@ -1535,9 +1626,24 @@ mod tests {
     }
 
     #[test]
+    fn four_code_collisions_wait_across_pages_even_in_mixed_mode() {
+        let lex = test_lexicon();
+        for mixed in [false, true] {
+            let settings = Settings { max_candidates: 1, ..Settings::default() };
+            let mut s = if mixed { mixed_session(settings, &lex) } else { Session::new(settings) };
+            for key in "aawt".chars() { assert!(s.type_letter(key, &lex).commit.is_none()); }
+            assert_eq!(words(&s), ["工作"]);
+            s.page(1);
+            assert_eq!(s.space().commit.as_deref(), Some("工伤"));
+            for key in "aawt".chars() { s.type_letter(key, &lex); }
+            assert_eq!(s.select_candidate(2).commit.as_deref(), Some("芸芸众生"));
+        }
+    }
+
+    #[test]
     fn four_letters_auto_finalize_commits_top_exact() {
         let lex = test_lexicon();
-        let mut s = Session::new(Settings::default());
+        let mut s = Session::new(Settings { four_code_policy: FourCodePolicy::Always, ..Settings::default() });
         assert!(!s.type_letter('a', &lex).commit.is_some());
         assert!(!s.type_letter('a', &lex).commit.is_some());
         assert!(!s.type_letter('w', &lex).commit.is_some());

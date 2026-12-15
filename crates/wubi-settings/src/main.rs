@@ -40,7 +40,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use wubi_ime_core::config::{Config, KEY, MAX_CANDIDATES_LIMIT, MIN_CANDIDATES};
-use wubi_ime_core::EnterAction;
+use wubi_ime_core::{CandidateOrder, EnterAction};
+const ID_ORDER: i32 = 117;
+const ID_FIFTH: i32 = 118;
+const ID_GROUP: i32 = 119;
+const ID_DEDUP: i32 = 120;
 
 const CLASS_NAME: PCWSTR = w!("WubiReplicaSettings");
 const TITLE: &str = "牧龙五笔 设置";
@@ -202,14 +206,15 @@ impl Layout {
     }
 
     fn combo(&mut self, id: i32, label: &str, items: &[&str]) {
-        self.label(label);
+        self.control(w!("STATIC"), label, WINDOW_STYLE(0), 0,
+            (MARGIN, self.y + 3, 240, 22), false);
         let style = WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_TABSTOP | WS_VSCROLL;
         let combo = self.control(
             w!("COMBOBOX"),
             "",
             style,
             id,
-            (MARGIN, self.y, COMBO_WIDTH, 240),
+            (MARGIN + 250, self.y, COMBO_WIDTH, 240),
             false,
         );
         for item in items {
@@ -261,18 +266,19 @@ fn select(hwnd: HWND, id: i32, index: usize) {
 
 /// Microsoft shows one auto-finalize option whose value belongs to the
 /// selected input mode.
-fn auto_finalize(config: &Config) -> bool {
-    if config.pinyin_mix {
-        config.auto_finalize_for_mix
-    } else {
-        config.auto_finalize
-    }
+fn auto_finalize(config: &Config) -> usize {
+    let enabled = if config.pinyin_mix { config.auto_finalize_for_mix } else { config.auto_finalize };
+    if !enabled { 2 } else { config.always_commit as usize }
 }
 
 fn show_config(hwnd: HWND, config: &Config) {
     select(hwnd, ID_DEFAULT_MODE, config.default_english as usize);
     select(hwnd, ID_INPUT_MODE, config.pinyin_mix as usize);
-    set_checked(hwnd, ID_AUTO_FINALIZE, auto_finalize(config));
+    select(hwnd, ID_AUTO_FINALIZE, auto_finalize(config));
+    select(hwnd, ID_ORDER, config.order as usize);
+    set_checked(hwnd, ID_FIFTH, config.fifth);
+    set_checked(hwnd, ID_GROUP, config.group);
+    set_checked(hwnd, ID_DEDUP, config.dedup);
     let enter = ENTER_ACTIONS
         .iter()
         .position(|a| *a == config.enter_action)
@@ -331,10 +337,13 @@ fn build(hwnd: HWND) -> i32 {
     ui.header("常规");
     ui.combo(ID_DEFAULT_MODE, "选择输入法默认模式", &["中文", "英语"]);
     ui.combo(ID_INPUT_MODE, "选择输入模式", &["五笔输入", "五笔拼音混输"]);
-    ui.check(
-        ID_AUTO_FINALIZE,
-        "如果候选项是唯一与 4 字母编码匹配的候选项，则自动完成该候选项",
-    );
+    ui.combo(ID_ORDER, "候选排序", &["五笔优先", "拼音优先", "按使用频率"]);
+    ui.combo(ID_AUTO_FINALIZE, "四码自动上屏", &["五笔唯一码自动上屏", "始终上屏首个五笔候选", "从不自动上屏"]);
+    for (i, (id, label)) in [(ID_FIFTH, "第五码顶屏"), (ID_GROUP, "五笔拼音分组"), (ID_DEDUP, "候选去重")].into_iter().enumerate() {
+        ui.control(w!("BUTTON"), label, WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
+            id, (MARGIN + i as i32 * 170, ui.y, 165, 24), false);
+    }
+    ui.y += 30;
     ui.combo(
         ID_ENTER,
         "Enter 键",
@@ -536,10 +545,20 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
             ID_DEFAULT_MODE if picked => config.default_english = selection(hwnd, id) == 1,
             ID_INPUT_MODE if picked => {
                 config.pinyin_mix = selection(hwnd, id) == 1;
-                set_checked(hwnd, ID_AUTO_FINALIZE, auto_finalize(&config));
+                select(hwnd, ID_AUTO_FINALIZE, auto_finalize(&config));
             }
-            ID_AUTO_FINALIZE if clicked => {
-                let on = checked(hwnd, id);
+            ID_ORDER if picked => config.order = match selection(hwnd, id) {
+                1 => CandidateOrder::PinyinFirst,
+                2 => CandidateOrder::Frequency,
+                _ => CandidateOrder::WubiFirst,
+            },
+            ID_FIFTH if clicked => config.fifth = checked(hwnd, id),
+            ID_GROUP if clicked => config.group = checked(hwnd, id),
+            ID_DEDUP if clicked => config.dedup = checked(hwnd, id),
+            ID_AUTO_FINALIZE if picked => {
+                let policy = selection(hwnd, id);
+                let on = policy != 2;
+                if on { config.always_commit = policy == 1; }
                 if config.pinyin_mix {
                     config.auto_finalize_for_mix = on;
                 } else {

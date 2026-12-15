@@ -1444,7 +1444,8 @@ fn refresh_window(st: &mut State) {
     };
     if let Some((code, items, selected)) = view {
         let anchor = st.anchor;
-        st.candidate_window.show(&code, &items, selected, anchor);
+        let groups = (0..items.len()).map(|i| st.session.candidate_group_start(i)).collect();
+        st.candidate_window.show_grouped(&code, &items, selected, anchor, groups);
     } else {
         st.candidate_window.hide();
         if !st.session.is_composing() {

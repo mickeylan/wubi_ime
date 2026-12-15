@@ -136,9 +136,14 @@ fn real_mixed_input() {
         .expect("你 offered for wq");
     assert_eq!(s.hint(ni).as_deref(), Some("ni"));
 
-    // Wubi stays first and unchanged.
-    let (_, commits) = typed(Settings::default(), &lex, &mix, "aawt");
-    assert_eq!(commits, ["工作"]);
+    // A real four-code collision must wait, even with automatic commit enabled.
+    let (mut s, commits) = typed(Settings::default(), &lex, &mix, "aawt");
+    assert!(commits.is_empty());
+    let items = s.candidates();
+    assert!(items[..4].iter().all(|c| c.exact && !c.pinyin));
+    assert_eq!(items[..4].iter().map(|c| c.word.as_str()).collect::<Vec<_>>(),
+               ["工作", "工伤", "芸芸众生", "工余"]);
+    assert_eq!(s.digit(4).commit.as_deref(), Some("工余"));
 
     // Microsoft default: the 4th letter of gong commits the Wubi word for
     // code gong, so gongzuo cannot be finished as pinyin.
