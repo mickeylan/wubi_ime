@@ -44,6 +44,7 @@ use windows::Win32::UI::Accessibility::{
     TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
     UIA_EditControlTypeId, UIA_TextPatternId,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_NOREPEAT};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
@@ -54,7 +55,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MB_ICONWARNING, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, RegisterClassExW,
     RegisterWindowMessageW, SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
     TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP,
-    WM_COMMAND, WM_CONTEXTMENU, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, IDI_APPLICATION,
+    WM_COMMAND, WM_CONTEXTMENU, WM_HOTKEY, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, IDI_APPLICATION,
 };
 use windows::core::{Interface, PCWSTR, PWSTR};
 use wubi_ai_proto::{ErrorCode, MAX_TEXT, Request, Response, Target};
@@ -74,6 +75,9 @@ const MENU_OCR: usize = 1;
 const MENU_TRANSLATE: usize = 2;
 const MENU_TABLE: usize = 3;
 const MENU_SETTINGS: usize = 4;
+const MENU_SCREEN: usize = 5;
+const SCREEN_HOTKEY: i32 = 0x5301;
+const SCREEN_KEY: u32 = b'A' as u32;
 /// A translation slower than this is dropped; the server allows 60 s per job.
 const CALL_TIMEOUT: Duration = Duration::from_secs(70);
 /// CF_UNICODETEXT: the clipboard format `SetClipboardData` expects.
@@ -423,6 +427,9 @@ impl Watcher {
 
 thread_local! {
     static WATCHER: std::cell::RefCell<Option<Watcher>> = const { std::cell::RefCell::new(None) };
+    static HOTKEY_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // All tray and hotkey launches share this message thread, including legacy modes.
+    static SCREEN_CHILD: std::cell::RefCell<Option<std::process::Child>> = const { std::cell::RefCell::new(None) };
 }
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
@@ -438,16 +445,11 @@ pub fn start() {
 }
 
 fn run() {
-    unsafe {
-        if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
-            return;
-        }
-    }
-    let uia: IUIAutomation =
-        match unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) } {
-            Ok(uia) => uia,
-            Err(_) => return,
-        };
+    let com_ready = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    let uia: Option<IUIAutomation> = if com_ready {
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()
+    } else { None };
+    // The screenshot hotkey/tray must still work if browser UI Automation is unavailable.
     if !ensure_class() {
         return;
     }
@@ -486,18 +488,21 @@ fn run() {
         unsafe { RegisterWindowMessageW(windows::core::w!("TaskbarCreated")) },
         Ordering::Relaxed,
     );
+    HOTKEY_ACTIVE.set(unsafe { RegisterHotKey(Some(hwnd), SCREEN_HOTKEY, MOD_ALT | MOD_NOREPEAT, SCREEN_KEY) }.is_ok());
     add_tray_icon(hwnd);
-    WATCHER.with_borrow_mut(|slot| {
-        *slot = Some(Watcher {
-            uia,
-            hwnd,
-            panel,
-            selection: None,
-            answer: None,
-            job: None,
-            commands: enabled_commands(),
+    if let Some(uia) = uia {
+        WATCHER.with_borrow_mut(|slot| {
+            *slot = Some(Watcher {
+                uia,
+                hwnd,
+                panel,
+                selection: None,
+                answer: None,
+                job: None,
+                commands: enabled_commands(),
+            });
         });
-    });
+    }
     unsafe {
         SetTimer(Some(hwnd), PROBE_TIMER, PROBE_MS, None);
     }
@@ -508,16 +513,17 @@ fn run() {
             DispatchMessageW(&msg);
         }
     }
+    if HOTKEY_ACTIVE.replace(false) {
+        unsafe { let _ = UnregisterHotKey(Some(hwnd), SCREEN_HOTKEY); }
+    }
+    delete_tray_icon(hwnd);
     WATCHER.with_borrow_mut(|slot| {
         if let Some(mut watcher) = slot.take() {
-            unsafe {
-                let _ = KillTimer(Some(watcher.hwnd), PROBE_TIMER);
-                let _ = DestroyWindow(watcher.hwnd);
-            }
             watcher.panel.destroy();
         }
     });
-    delete_tray_icon(hwnd);
+    unsafe { let _ = KillTimer(Some(hwnd), PROBE_TIMER); let _ = DestroyWindow(hwnd); }
+    if com_ready { unsafe { windows::Win32::System::Com::CoUninitialize(); } }
 }
 
 fn action_code(action: Action) -> usize {
@@ -605,6 +611,10 @@ unsafe extern "system" fn watch_proc(
             show_tray_menu(hwnd);
             LRESULT(0)
         }
+        WM_HOTKEY if wparam.0 == SCREEN_HOTKEY as usize => {
+            launch_tray_action(MENU_SCREEN);
+            LRESULT(0)
+        }
         WM_COMMAND => {
             launch_tray_action(wparam.0 & 0xffff);
             LRESULT(0)
@@ -615,6 +625,11 @@ unsafe extern "system" fn watch_proc(
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+fn screenshot_tip(registered: bool) -> &'static str {
+    if registered { "牧龙五笔 · Alt+A 截图；右键更多操作" }
+    else { "牧龙五笔 · Alt+A 不可用（可能被占用），请右键选择统一截图" }
 }
 
 fn tray_data(hwnd: HWND) -> (NOTIFYICONDATAW, bool) {
@@ -640,7 +655,7 @@ fn tray_data(hwnd: HWND) -> (NOTIFYICONDATAW, bool) {
         });
     data.hIcon = owned.or_else(|| unsafe { LoadIconW(None, IDI_APPLICATION).ok() })
         .unwrap_or_default();
-    let tip: Vec<u16> = "牧龙五笔 · 右键截图或打开设置".encode_utf16().chain(Some(0)).collect();
+    let tip: Vec<u16> = screenshot_tip(HOTKEY_ACTIVE.get()).encode_utf16().chain(Some(0)).collect();
     let len = tip.len().min(data.szTip.len());
     data.szTip[..len].copy_from_slice(&tip[..len]);
     (data, owned.is_some())
@@ -666,6 +681,7 @@ fn delete_tray_icon(hwnd: HWND) {
 
 fn tray_action(command: usize) -> Option<(&'static str, Option<&'static str>)> {
     match command {
+        MENU_SCREEN => Some(("wubi-ai.exe", Some("unified"))),
         MENU_OCR => Some(("wubi-ai.exe", Some("ocr"))),
         MENU_TRANSLATE => Some(("wubi-ai.exe", Some("translate"))),
         MENU_TABLE => Some(("wubi-ai.exe", Some("table"))),
@@ -674,20 +690,35 @@ fn tray_action(command: usize) -> Option<(&'static str, Option<&'static str>)> {
     }
 }
 
+/// A pure single-flight gate, also testable without spawning a real process.
+fn launch_if_idle<T>(slot: &mut Option<T>, finished: impl FnOnce(&mut T) -> bool, spawn: impl FnOnce() -> Option<T>) {
+    if let Some(current) = slot.as_mut() {
+        if !finished(current) { return; }
+    }
+    *slot = spawn();
+}
+
 fn launch_tray_action(command: usize) {
     let Some((program, mode)) = tray_action(command) else { return };
     let Some(dir) = std::env::current_exe().ok().and_then(|path| path.parent().map(ToOwned::to_owned)) else { return };
-    let mut child = std::process::Command::new(dir.join(program));
-    child.current_dir(dir);
+    let mut command = std::process::Command::new(dir.join(program));
+    command.current_dir(dir);
     if let Some(mode) = mode {
-        child.args(["--screen", mode]);
+        command.args(["--screen", mode]);
+        SCREEN_CHILD.with_borrow_mut(|slot| {
+            // A live child or unknown status must not produce another selector.
+            launch_if_idle(slot, |child| matches!(child.try_wait(), Ok(Some(_))), || command.spawn().ok());
+        });
+    } else {
+        let _ = command.spawn();
     }
-    let _ = child.spawn();
 }
 
 fn show_tray_menu(hwnd: HWND) {
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else { return };
+    let unified = if HOTKEY_ACTIVE.get() { "统一截图（Alt+A）" } else { "统一截图（Alt+A 不可用）" };
     let entries = [
+        (MENU_SCREEN, unified),
         (MENU_OCR, "截图识字"),
         (MENU_TRANSLATE, "截图翻译"),
         (MENU_TABLE, "截图表格"),
@@ -1008,6 +1039,34 @@ mod tests {
         assert_eq!(tray_action(MENU_TABLE), Some(("wubi-ai.exe", Some("table"))));
         assert_eq!(tray_action(MENU_SETTINGS), Some(("wubi-settings.exe", None)));
         assert_eq!(tray_action(0), None);
+    }
+
+    #[test]
+    fn repeated_hotkey_or_tray_requests_launch_only_one_synthetic_session() {
+        let mut slot = None;
+        let mut launches = 0;
+        for _ in 0..10 {
+            launch_if_idle(&mut slot, |_: &mut bool| false, || { launches += 1; Some(false) });
+        }
+        assert_eq!(launches, 1);
+        assert_eq!(slot, Some(false));
+        // Once the child has exited a fresh session can be launched.
+        launch_if_idle(&mut slot, |_| true, || { launches += 1; Some(false) });
+        assert_eq!(launches, 2);
+        // A failed spawn leaves no busy latch and can be retried.
+        launch_if_idle(&mut slot, |_| true, || None);
+        assert!(slot.is_none());
+        launch_if_idle(&mut slot, |_| false, || { launches += 1; Some(false) });
+        assert_eq!(launches, 3);
+    }
+
+    #[test]
+    fn screenshot_entry_and_conflict_fallback_are_explicit() {
+        assert_eq!(tray_action(MENU_SCREEN), Some(("wubi-ai.exe", Some("unified"))));
+        assert_eq!(SCREEN_KEY, 0x41);
+        assert!(screenshot_tip(true).contains("Alt+A"));
+        assert!(screenshot_tip(false).contains("不可用"));
+        assert!(screenshot_tip(false).contains("右键选择统一截图"));
     }
 
     #[test]

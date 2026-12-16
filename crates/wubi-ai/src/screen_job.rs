@@ -23,21 +23,38 @@ fn can_offload(api: &llama::Api, bytes: u64) -> bool {
 }
 
 fn translate(text: String, cancel: &AtomicBool) -> Result<String, String> {
-    if !settings::enabled() {
-        return Err("请先启用 AI 划词助手".into());
-    }
     if text.len() > wubi_ai_proto::MAX_TEXT {
         return Err("文字过长，请缩小截图范围".into());
     }
     let id = std::process::id().rotate_left(16) | 0xfffe;
+    call_text(Request::Translate { id, target: Target::Auto, text }, id, cancel)
+}
+
+fn response_text(response: Response, id: u32, question: bool) -> Result<String, String> {
+    match response {
+        Response::Text { id: got, text } if got == id && !text.trim().is_empty() => Ok(text),
+        Response::Error { code: ErrorCode::BadRequest, id: 0 } if question =>
+            Err("当前 AI 服务可能为旧版本，请退出并重新启动 wubi-ai 后重试文字问答".into()),
+        Response::Error { id: got, code: ErrorCode::Loading | ErrorCode::Busy } if got == id =>
+            Err("模型加载中或繁忙，请稍后重试".into()),
+        Response::Error { id: got, code: ErrorCode::NoModel } if got == id =>
+            Err(if question { "请在设置中配置通用指令模型" } else { "请在设置中配置翻译模型" }.into()),
+        _ => Err("处理失败，请检查 AI 服务及对应模型配置（文字不支持模型控制标记）".into()),
+    }
+}
+
+fn call_text(request: Request, id: u32, cancel: &AtomicBool) -> Result<String, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("已取消".into());
+    }
+    if !settings::enabled() {
+        return Err("请先启用 AI 划词助手".into());
+    }
+    let question = matches!(request, Request::OcrQuestion { .. });
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(win::call(
-            Request::Translate {
-                id,
-                target: Target::Auto,
-                text,
-            },
+            request,
             Duration::from_secs(90),
         ));
     });
@@ -45,20 +62,29 @@ fn translate(text: String, cancel: &AtomicBool) -> Result<String, String> {
     loop {
         if cancel.load(Ordering::Acquire) || Instant::now() >= until {
             let _ = win::call(Request::Cancel { id }, Duration::from_secs(2));
-            return Err("翻译已取消或超时".into());
+            return Err("AI 处理已取消或超时".into());
         }
         match rx.recv_timeout(Duration::from_millis(80)) {
-            Ok(Ok(Response::Text { id: got, text })) if got == id && !text.trim().is_empty() => {
-                return Ok(text);
-            }
-            Ok(Ok(Response::Error {
-                code: ErrorCode::Loading | ErrorCode::Busy,
-                ..
-            })) => return Err("翻译模型加载中或繁忙，请稍后重试".into()),
+            Ok(Ok(response)) => return response_text(response, id, question),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            _ => return Err("翻译失败，请检查 AI 服务和翻译模型".into()),
+            _ => return Err("处理失败，请检查 AI 服务及对应模型配置".into()),
         }
     }
+}
+
+/// OCR returns (and frees its model) before the general service receives text.
+/// Pixels never cross the pipe; no catalog or user configuration is written.
+pub fn process_question(
+    dir: &Path, width: u32, height: u32, rgb: &[u8], question: &str, cancel: &AtomicBool,
+) -> Result<(String, String), String> {
+    wubi_ai_proto::validate_ocr_question("OCR", question)
+        .map_err(|_| "请输入有效问题（最多 2048 UTF-8 字节）")?;
+    let (text, _) = process("ocr", dir, width, height, rgb, cancel)?;
+    wubi_ai_proto::validate_ocr_question(&text, question)
+        .map_err(|_| "识别文字过长或无效，请缩小截图范围")?;
+    let id = std::process::id().rotate_left(16) | 0xfffd;
+    let answer = call_text(Request::OcrQuestion { id, text, question: question.into() }, id, cancel)?;
+    Ok((answer.replace("\r\n", "\n").replace('\n', "\r\n"), "基于 OCR 文字的回答，未分析原图；请核对识别误差".into()))
 }
 
 pub fn process(
@@ -69,6 +95,9 @@ pub fn process(
     rgb: &[u8],
     cancel: &AtomicBool,
 ) -> Result<(String, String), String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("已取消".into());
+    }
     let path = |key| {
         settings::read_string(key)
             .map(PathBuf::from)
@@ -119,4 +148,34 @@ pub fn process(
         _ => return Err("未知截图任务".into()),
     };
     Ok((text.replace("\r\n", "\n").replace('\n', "\r\n"), hint))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replies_require_matching_ids_and_old_services_get_a_restart_hint() {
+        assert_eq!(response_text(Response::Text { id: 7, text: "合成回答".into() }, 7, true).unwrap(), "合成回答");
+        assert!(response_text(Response::Text { id: 6, text: "过期回答".into() }, 7, true).is_err());
+        let error = response_text(Response::Error { id: 0, code: ErrorCode::BadRequest }, 7, true).unwrap_err();
+        assert!(error.contains("重新启动 wubi-ai"));
+        assert!(response_text(Response::Error { id: 7, code: ErrorCode::NoModel }, 7, true).unwrap_err().contains("通用指令模型"));
+    }
+
+    #[test]
+    fn cancelled_jobs_never_read_settings_load_models_or_call_the_pipe() {
+        let cancel = AtomicBool::new(true);
+        for task in ["ocr", "translate", "table"] {
+            assert_eq!(process(task, Path::new(""), 2, 2, &[0; 12], &cancel), Err("已取消".into()));
+        }
+        assert_eq!(process_question(Path::new(""), 2, 2, &[0; 12], "合成问题", &cancel), Err("已取消".into()));
+    }
+
+    #[test]
+    fn invalid_questions_fail_before_ocr_or_any_io() {
+        for question in [String::new(), " \r\n".into(), "q".repeat(wubi_ai_proto::MAX_QUESTION + 1), "q\0".into()] {
+            assert_eq!(process_question(Path::new(""), 2, 2, &[0; 12], &question, &AtomicBool::new(false)), Err("请输入有效问题（最多 2048 UTF-8 字节）".into()));
+        }
+    }
 }

@@ -18,12 +18,15 @@ pub const VERSION: u8 = 1;
 pub const MAX_FRAME: usize = 256 * 1024;
 /// Largest source text the client may send (bytes of UTF-8).
 pub const MAX_TEXT: usize = 32 * 1024;
+/// OCR question input is bounded separately from the recognized source text.
+pub const MAX_QUESTION: usize = 2048;
 
 const KIND_PING: u8 = 1;
 const KIND_TRANSLATE: u8 = 2;
 const KIND_RELEASE: u8 = 3;
 const KIND_EXECUTE: u8 = 4;
 const KIND_CANCEL: u8 = 5;
+const KIND_OCR_QUESTION: u8 = 6;
 const KIND_PONG: u8 = 0x81;
 const KIND_TEXT: u8 = 0x82;
 const KIND_ERROR: u8 = 0x83;
@@ -55,6 +58,12 @@ pub enum Request {
         id: u32,
         command: String,
         text: String,
+    },
+    /// Text-only question answering; never contains image pixels or a file path.
+    OcrQuestion {
+        id: u32,
+        text: String,
+        question: String,
     },
     /// Cancel the in-flight request with this ID. Acknowledged with `Released`.
     Cancel {
@@ -133,6 +142,7 @@ pub fn write_request(w: &mut impl Write, req: &Request) -> Result<(), ProtoError
         Request::Translate { .. } => KIND_TRANSLATE,
         Request::Execute { .. } => KIND_EXECUTE,
         Request::Cancel { .. } => KIND_CANCEL,
+        Request::OcrQuestion { .. } => KIND_OCR_QUESTION,
         Request::Release => KIND_RELEASE,
     });
     match req {
@@ -154,6 +164,12 @@ pub fn write_request(w: &mut impl Write, req: &Request) -> Result<(), ProtoError
             p.extend_from_slice(&id.to_le_bytes());
             put_str(&mut p, command);
             put_str(&mut p, text);
+        }
+        Request::OcrQuestion { id, text, question } => {
+            validate_ocr_question(text, question)?;
+            p.extend_from_slice(&id.to_le_bytes());
+            put_str(&mut p, text);
+            put_str(&mut p, question);
         }
         Request::Cancel { id } => p.extend_from_slice(&id.to_le_bytes()),
         Request::Ping | Request::Release => {}
@@ -186,6 +202,13 @@ pub fn read_request(r: &mut impl Read) -> Result<Request, ProtoError> {
             validate_command(&command)?;
             validate_text(&text)?;
             Request::Execute { id, command, text }
+        }
+        KIND_OCR_QUESTION => {
+            let id = c.u32()?;
+            let text = c.str()?;
+            let question = c.str()?;
+            validate_ocr_question(&text, &question)?;
+            Request::OcrQuestion { id, text, question }
         }
         KIND_CANCEL => Request::Cancel { id: c.u32()? },
         _ => return Err(ProtoError::Malformed("unknown request kind")),
@@ -254,6 +277,17 @@ fn validate_text(text: &str) -> Result<(), ProtoError> {
     } else {
         Ok(())
     }
+}
+
+pub fn validate_ocr_question(text: &str, question: &str) -> Result<(), ProtoError> {
+    validate_text(text)?;
+    if question.len() > MAX_QUESTION {
+        return Err(ProtoError::TooLarge(question.len()));
+    }
+    if [text, question].iter().any(|v| v.trim().is_empty() || v.contains('\0')) {
+        return Err(ProtoError::Malformed("invalid OCR question"));
+    }
+    Ok(())
 }
 
 fn validate_command(command: &str) -> Result<(), ProtoError> {
@@ -423,6 +457,33 @@ mod tests {
             ErrorCode::Loading,
         ] {
             round_trip_response(Response::Error { id: 3, code });
+        }
+    }
+
+    #[test]
+    fn ocr_question_round_trip_and_bounds() {
+        round_trip_request(Request::OcrQuestion {
+            id: 42, text: "合成 OCR 内容".into(), question: "要点是什么？".into(),
+        });
+        round_trip_request(Request::OcrQuestion {
+            id: 43, text: "x".repeat(MAX_TEXT), question: "q".repeat(MAX_QUESTION),
+        });
+        for (text, question) in [
+            ("".into(), "问题".into()),
+            ("文字".into(), " \n".into()),
+            ("文字\0".into(), "问题".into()),
+            ("文字".into(), "问题\0".into()),
+            ("x".repeat(MAX_TEXT + 1), "q".into()),
+            ("x".into(), "q".repeat(MAX_QUESTION + 1)),
+        ] {
+            let req = Request::OcrQuestion { id: 1, text: text.clone(), question: question.clone() };
+            assert!(write_request(&mut Vec::new(), &req).is_err());
+            // A manually encoded frame must pass the same checks on receipt.
+            let mut p = header(KIND_OCR_QUESTION);
+            p.extend_from_slice(&1u32.to_le_bytes());
+            put_str(&mut p, &text);
+            put_str(&mut p, &question);
+            assert!(read_request(&mut frame(&p).as_slice()).is_err());
         }
     }
 

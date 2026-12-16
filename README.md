@@ -155,9 +155,36 @@ wubi sim [--max-candidates N] [--no-auto-finalize] [--enter raw|top] <steps...>
 ```powershell
 cargo test --offline
 cargo test -p wubi-settings --example generate_icon --offline
-cargo build --release -p wubi-tsf -p wubi-cli -p wubi-settings --offline
+cargo build --release -p wubi-tsf -p wubi-cli -p wubi-settings -p wubi-ai --offline
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\smoke.ps1 -DllPath target\release\wubi_tsf.dll
 ```
+
+### 统一截图与全局快捷键
+
+- 常驻 `wubi-ai.exe` 服务通过 Windows `RegisterHotKey` 注册 **Alt+A**，使用防连发标志及会话防重入，避免重复框选；不使用全局键盘钩子。
+  注册失败时托盘提示 Alt+A 不可用，右键仍可选择“统一截图”，不抢占其他程序的快捷键。
+- 框选后在选区旁显示浅色高对比工具栏，按显示器 DPI 缩放、在工作区内换行／上翻，支持多屏负坐标。
+  同一次内存截图可选择识字、翻译、表格、AI问答、复制图片、另存图片或取消；处理结果仍需明确点击“复制”才写入剪贴板。
+- **AI问答仅基于 OCR 文字，不分析原图**。可先编辑工具栏的问题框，再点击问答；需要已配置 OCR 模型／投影与通用指令模型，并启用 AI 助手。
+  OCR 资源释放后才将文字与问题发送给本地服务，不发送像素或图片路径。完整视觉问答留待后续。
+- 图片默认只在内存中，不自动保存、不上传、不写日志。只有明确点击“复制图片”或在“另存图片…”对话框确认后才输出；当前另存格式为 BMP，覆盖已有文件需确认。
+  复制／另存不依赖 AI 模型；取消另存仍保留当前快照。Esc 关闭会话，推理期间会请求取消并等待工作线程收尾。
+- 可独立运行 `wubi-ai.exe --screen unified`；保留原有 `--screen ocr`、`--screen translate`、`--screen table` 直接模式与托盘入口。
+  更新二进制后需重新启动常驻服务才能使用新增的 OCR 文字问答请求；旧服务收到该请求会安全拒绝，界面提示重新启动。
+
+仅使用合成数据且不操作真实桌面焦点／剪贴板／系统配置的离线回归，可在上述 `cargo test --offline` 后附加以下过滤参数（不修改测试预期）：
+
+```powershell
+cargo test --offline -- `
+  --skip old_lexicon_counts_and_samples --skip new_lexicon_counts_and_samples `
+  --skip yaml_roundtrip_preserves_every_code_and_order --skip chs_pinyin_counts_and_samples `
+  --skip real_pinyin_sessions_without_local_yaml --skip real_mixed_input `
+  --skip multiline_edit_selection_shows_translation_button `
+  --skip keyboard_switches_categories_and_never_leaves_focus_on_a_hidden_control
+```
+
+默认忽略的真实 OCR 模型推理测试不应在此回归中启用。新增截图回归只使用合成 RGB、内存编码、纯布局、模拟会话和协议数据；不会实际注册快捷键或调用截图、复制、保存对话框。
+真实桌面的快捷键冲突、混合 DPI 显示、文件对话框及模型效果仍需人工验收；测试／构建通过不代表已安装、部署或发布。
 
 ### 安装 / 卸载（需要管理员权限）
 

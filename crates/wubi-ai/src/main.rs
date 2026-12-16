@@ -97,7 +97,7 @@ fn main() -> ExitCode {
         Ok(args) => args,
         Err(e) => {
             eprintln!(
-                "{e}\nusage: wubi-ai [--translate <text> | --ask <text> | --ping | --screen ocr|translate|table] [--to <语言>] [--model <gguf>] [--dll-dir <dir>] [--cpu] [--verbose]"
+                "{e}\nusage: wubi-ai [--translate <text> | --ask <text> | --ping | --screen unified|ocr|translate|table] [--to <语言>] [--model <gguf>] [--dll-dir <dir>] [--cpu] [--verbose]"
             );
             return ExitCode::from(2);
         }
