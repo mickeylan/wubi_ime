@@ -1,0 +1,173 @@
+//! `wubi-ai.exe`: the IME's local AI process. It hosts llama.cpp so that the
+//! text service DLL stays small and a model crash never reaches the host app.
+//!
+//! Without arguments it serves the per-user pipe (started from the HKCU Run
+//! key). Test modes:
+//! - `--translate <text>`: load the model in-process and translate twice;
+//! - `--ask <text>` / `--ping`: send a request to the running server.
+//!
+//! Common options: `--to <语言>`, `--model <gguf>`, `--dll-dir <dir>`, `--cpu`, `--verbose`.
+
+#![windows_subsystem = "windows"]
+
+// The popup is the same source the TSF DLL shows: one no-activate, buffered
+// panel for both selection paths. Each process registers its own window class.
+#[path = "../../wubi-tsf/src/ai_panel.rs"]
+mod ai_panel;
+mod browser;
+mod gpu;
+mod llama;
+mod server;
+mod settings;
+mod translate;
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+use wubi_ai_proto::{win, Request, Response, Target};
+
+enum Mode {
+    Serve,
+    Translate(String),
+    Ask(String),
+    Ping,
+}
+
+struct Args {
+    mode: Mode,
+    target: Target,
+    model: Option<PathBuf>,
+    dll_dir: PathBuf,
+    gpu_layers: i32,
+    verbose: bool,
+}
+
+fn exe_dir() -> PathBuf {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default()
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut args = Args {
+        mode: Mode::Serve,
+        target: Target::Auto,
+        model: None,
+        dll_dir: exe_dir(),
+        gpu_layers: -1,
+        verbose: false,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
+        match arg.as_str() {
+            "--translate" => args.mode = Mode::Translate(value("--translate")?),
+            "--ask" => args.mode = Mode::Ask(value("--ask")?),
+            "--ping" => args.mode = Mode::Ping,
+            "--to" => args.target = Target::Lang(value("--to")?),
+            "--model" => args.model = Some(value("--model")?.into()),
+            "--dll-dir" => args.dll_dir = value("--dll-dir")?.into(),
+            "--cpu" => args.gpu_layers = 0,
+            "--verbose" => args.verbose = true,
+            _ => return Err(format!("unknown argument {arg}")),
+        }
+    }
+    Ok(args)
+}
+
+fn main() -> ExitCode {
+    // A GUI-subsystem exe has no console; borrow the caller's for the test
+    // modes. Redirected handles (pipes, files) are inherited regardless.
+    let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    let args = match parse_args() {
+        Ok(args) => args,
+        Err(e) => {
+            eprintln!("{e}\nusage: wubi-ai [--translate <text> | --ask <text> | --ping] [--to <语言>] [--model <gguf>] [--dll-dir <dir>] [--cpu] [--verbose]");
+            return ExitCode::from(2);
+        }
+    };
+    llama::set_verbose(args.verbose);
+    match &args.mode {
+        Mode::Serve => match server::serve(args.dll_dir.clone()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::from(1)
+            }
+        },
+        Mode::Translate(text) => translate_locally(&args, text),
+        Mode::Ask(text) => ask(Request::Translate { id: 1, target: args.target.clone(), text: text.clone() }),
+        Mode::Ping => ask(Request::Ping),
+    }
+}
+
+fn ask(request: Request) -> ExitCode {
+    let started = Instant::now();
+    let result = win::call(request, Duration::from_secs(90));
+    eprintln!("{} ms", started.elapsed().as_millis());
+    match result {
+        Ok(Response::Text { text, .. }) => {
+            println!("{text}");
+            ExitCode::SUCCESS
+        }
+        Ok(Response::Pong { model_ready }) => {
+            println!("pong model_ready={model_ready}");
+            ExitCode::SUCCESS
+        }
+        Ok(Response::Released { .. }) => {
+            println!("released");
+            ExitCode::SUCCESS
+        }
+        Ok(Response::Error { code, .. }) => {
+            eprintln!("server error: {code:?}");
+            ExitCode::from(6)
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::from(7)
+        }
+    }
+}
+
+fn translate_locally(args: &Args, text: &str) -> ExitCode {
+    let started = Instant::now();
+    let api = match llama::load(&args.dll_dir) {
+        Ok(api) => api,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(3);
+        }
+    };
+    for (name, desc, cpu) in llama::devices(api) {
+        eprintln!("device: {name} ({desc}){}", if cpu { " [cpu]" } else { "" });
+    }
+    let model = args.model.clone().unwrap_or_else(settings::model_path);
+    // `--cpu` wins; otherwise the saved CPU-only option decides.
+    let gpu_layers = if args.gpu_layers >= 0 { args.gpu_layers } else { server::gpu_layers(settings::cpu_only()) };
+    let mut translator = match translate::Translator::load(api, &model, gpu_layers) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(4);
+        }
+    };
+    eprintln!("model ready in {} ms", started.elapsed().as_millis());
+
+    // Run twice: the first call includes one-off GPU warm-up.
+    for round in 0..2 {
+        let begin = Instant::now();
+        match translator.translate(&args.target, text, begin + Duration::from_secs(120)) {
+            Ok(out) => {
+                eprintln!("round {round}: {} ms", begin.elapsed().as_millis());
+                if round == 1 {
+                    println!("{out}");
+                }
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(5);
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}

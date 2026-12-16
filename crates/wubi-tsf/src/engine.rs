@@ -150,11 +150,16 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
         st.status_window
             .set_handler(Arc::new(move |item| on_status_click(&weak, item)));
         refresh_status(&mut st);
+        drop(st);
+        // The selection button lives in the TSF thread and probes metadata only.
+        crate::ai::activate(Arc::clone(&self.state));
         Ok(())
     }
 
     fn Deactivate(&self) -> Result<()> {
         trace!("Deactivate");
+        // Drop the popup, its timer and any pending translation first.
+        crate::ai::deactivate();
         cancel_active_composition(&self.state);
         // Call back into TSF without holding the state lock: a sink may be
         // invoked synchronously and lock it.
@@ -288,6 +293,11 @@ impl ITfKeyEventSink_Impl for EventSink_Impl {
         if is_punct_toggle(vk) && lock(&self.state).punct_key {
             return Ok(BOOL(1));
         }
+        if let Some(context) = _pic.as_ref() {
+            if crate::ai::wants_key(&self.state, context, vk) {
+                return Ok(BOOL(1));
+            }
+        }
         if modifiers_down() {
             trace!("OnTestKeyDown vk={vk:#x} -> 0 (modifier down)");
             return Ok(BOOL(0));
@@ -333,6 +343,11 @@ impl ITfKeyEventSink_Impl for EventSink_Impl {
         if is_punct_toggle(vk) && lock(&self.state).punct_key {
             toggle_punct(&mut lock(&self.state));
             return Ok(BOOL(1));
+        }
+        if let Some(context) = pic.as_ref() {
+            if crate::ai::on_key(&self.state, context, vk) {
+                return Ok(BOOL(1));
+            }
         }
         if modifiers_down() {
             return Ok(BOOL(0));
@@ -440,6 +455,9 @@ impl ITfThreadFocusSink_Impl for EventSink_Impl {
         st.last_key = None;
         learning_store::save(st.session.learning_mut());
         refresh_status(&mut st);
+        drop(st);
+        // Pending answers belong to the document that just lost focus.
+        crate::ai::cancel();
         Ok(())
     }
 }
@@ -708,7 +726,7 @@ fn start_composition(
 }
 
 /// Puts the caret after `range` so typing continues behind the composition.
-fn move_caret_to_end(context: &ITfContext, ec: u32, range: &ITfRange) {
+pub(crate) fn move_caret_to_end(context: &ITfContext, ec: u32, range: &ITfRange) {
     unsafe {
         let Ok(caret) = range.Clone() else {
             return;
@@ -1053,7 +1071,7 @@ fn caret_outside(context: &ITfContext, ec: u32, composition: &ITfRange) -> bool 
 /// True when the document does not take IME input: there is no focus
 /// document, or it sets the KEYBOARD_DISABLED or EMPTYCONTEXT compartment
 /// (e.g. password and read-only fields). Such keys go to the application.
-fn input_disabled(state: &SharedState, pic: Option<&ITfContext>) -> bool {
+pub(crate) fn input_disabled(state: &SharedState, pic: Option<&ITfContext>) -> bool {
     let context = match pic {
         Some(context) => context.clone(),
         None => {
@@ -1182,7 +1200,7 @@ fn on_status_click(state: &Weak<Mutex<State>>, item: StatusItem) {
 
 /// Starts `wubi-settings.exe` from the DLL's directory. Hosts that may not
 /// start processes (AppContainer apps) simply get no window.
-fn open_settings() {
+pub(crate) fn open_settings() {
     let Some(exe) = dll_dir().map(|dir| dir.join("wubi-settings.exe")) else {
         return;
     };
@@ -1222,6 +1240,8 @@ fn apply_config(st: &mut State, activating: bool) {
     st.association_chain = config.association_chain;
     st.association_learn = config.association_learn;
     st.association_size = config.association_size.max(1) as usize;
+    st.ai_enabled = config.ai_enabled;
+    st.ai_translate_key = if config.ai_hotkey_enabled { config.ai_translate_key } else { 0 };
     if !st.association_enabled { clear_association(st); }
     if activating {
         st.chinese = !config.default_english;

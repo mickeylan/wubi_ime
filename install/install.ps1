@@ -5,7 +5,15 @@ param(
     [string]$DllPath = "",
     [string]$TablePath = "",
     [string]$SettingsPath = "",
-    [string]$InstallDir = (Join-Path $env:ProgramFiles 'WubiIME')
+    [string]$InstallDir = (Join-Path $env:ProgramFiles 'WubiIME'),
+    # AI base package: wubi-ai.exe plus the llama.cpp CPU DLLs. Skipped when not built.
+    [string]$AiPath = "",
+    [string]$LlamaDir = "",
+    [switch]$NoAi,
+    # GPU add-on: ggml-cuda.dll plus the NVIDIA CUDA 12 runtime (cudart, cuBLAS).
+    [switch]$WithCuda,
+    [string]$CudaDir = "",
+    [switch]$RemoveCuda
 )
 
 $ErrorActionPreference = 'Stop'
@@ -116,6 +124,83 @@ Install-Binary $SettingsPath (Join-Path $InstallDir 'wubi-settings.exe')
 Copy-Item -LiteralPath $TablePath -Destination $installedTable -Force
 Copy-Item -LiteralPath $RootChartPath -Destination (Join-Path $InstallDir 'wubi-roots.jpg') -Force
 Copy-Item -LiteralPath $IconPath -Destination $installedIcon -Force
+
+# ---- AI components (local only; models are never installed, the user picks one in settings) ----
+$AiRunName = 'WubiIME.AI'
+$RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$CudaRuntime = @('cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll')
+$GpuFiles = @('ggml-cuda.dll') + $CudaRuntime
+if (-not $AiPath) { $AiPath = Join-Path $repoRoot 'target\release\wubi-ai.exe' }
+if (-not $LlamaDir) { $LlamaDir = Join-Path $repoRoot 'target\llama-dist\bin\Release' }
+$installedAi = Join-Path $InstallDir 'wubi-ai.exe'
+
+function Find-CudaDir {
+    # Newest installed CUDA 12 toolkit that really has the runtime.
+    $candidates = Get-ChildItem Env: | Where-Object { $_.Name -match '^CUDA_PATH_V12_(\d+)$' } |
+        Sort-Object { [int]($_.Name -replace '^CUDA_PATH_V12_', '') } -Descending |
+        ForEach-Object { Join-Path $_.Value 'bin' }
+    foreach ($dir in $candidates) {
+        if (Test-Path -LiteralPath (Join-Path $dir 'cudart64_12.dll')) { return $dir }
+    }
+    return ''
+}
+
+if ($NoAi) {
+    Write-Host '  AI    : skipped (-NoAi)'
+} elseif (-not (Test-Path -LiteralPath $AiPath) -or -not (Test-Path -LiteralPath (Join-Path $LlamaDir 'llama.dll'))) {
+    Write-Warning "AI components not built; skipping them (wubi-ai: $AiPath, llama.cpp DLLs: $LlamaDir)."
+} else {
+    if ($WithCuda) {
+        if (-not $CudaDir) { $CudaDir = Find-CudaDir }
+        if (-not $CudaDir) { throw 'GPU add-on: no CUDA 12 toolkit found; pass -CudaDir <folder with cudart64_12.dll>.' }
+        foreach ($name in $CudaRuntime) {
+            if (-not (Test-Path -LiteralPath (Join-Path $CudaDir $name))) { throw "GPU add-on: $name not found in $CudaDir" }
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $LlamaDir 'ggml-cuda.dll'))) { throw "GPU add-on: ggml-cuda.dll not found in $LlamaDir" }
+    }
+    # The llama.cpp DLLs need the Visual C++ 2015-2022 runtime (x64).
+    foreach ($name in @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'vcomp140.dll')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $env:SystemRoot "System32\$name"))) {
+            Write-Warning "$name is missing: install the Microsoft Visual C++ 2015-2022 Redistributable (x64)."
+        }
+    }
+    # Stop the running AI process so its DLLs can be replaced; it is restarted below.
+    Get-Process -Name 'wubi-ai' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 500
+    Write-Host "  AI    : $AiPath"
+    Install-Binary $AiPath $installedAi
+    Get-ChildItem -LiteralPath $LlamaDir -Filter '*.dll' | Where-Object { $GpuFiles -notcontains $_.Name } |
+        ForEach-Object { Install-Binary $_.FullName (Join-Path $InstallDir $_.Name) }
+    $licenseDir = Join-Path $InstallDir 'licenses'
+    New-Item -ItemType Directory -Path $licenseDir -Force | Out-Null
+    Copy-Item -LiteralPath (Join-Path $repoRoot 'licenses\llama.cpp-LICENSE.txt') -Destination $licenseDir -Force
+    if ($WithCuda) {
+        Write-Host "  GPU   : ggml-cuda.dll + CUDA runtime from $CudaDir"
+        Install-Binary (Join-Path $LlamaDir 'ggml-cuda.dll') (Join-Path $InstallDir 'ggml-cuda.dll')
+        foreach ($name in $CudaRuntime) { Install-Binary (Join-Path $CudaDir $name) (Join-Path $InstallDir $name) }
+        $eula = Join-Path (Split-Path -Parent $CudaDir) 'EULA.txt'
+        if (Test-Path -LiteralPath $eula) {
+            Copy-Item -LiteralPath $eula -Destination (Join-Path $licenseDir 'NVIDIA-CUDA-EULA.txt') -Force
+        }
+    } elseif ($RemoveCuda) {
+        foreach ($name in $GpuFiles) {
+            $path = Join-Path $InstallDir $name
+            if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+        }
+        Remove-Item -LiteralPath (Join-Path $licenseDir 'NVIDIA-CUDA-EULA.txt') -Force -ErrorAction SilentlyContinue
+        Write-Host '  GPU   : add-on removed'
+    } elseif (Test-Path -LiteralPath (Join-Path $InstallDir 'ggml-cuda.dll')) {
+        Write-Host '  GPU   : add-on already installed; kept (use -RemoveCuda to remove it)'
+    } else {
+        Write-Host '  GPU   : not installed (CPU only; add -WithCuda for the GPU add-on)'
+    }
+    # Per-user autostart. The installer runs elevated, but the AI process must run as the
+    # normal user: its pipe owner is checked by the IME. explorer.exe starts it unelevated.
+    Ensure-Key $RunKey
+    Set-ItemProperty -LiteralPath $RunKey -Name $AiRunName -Value "`"$installedAi`""
+    Start-Process -FilePath (Join-Path $env:SystemRoot 'explorer.exe') -ArgumentList "`"$installedAi`""
+    Write-Host "  Autostart: HKCU Run\$AiRunName (started now)"
+}
 
 # COM in-proc server registration.
 $clsidKey = "HKLM:\SOFTWARE\Classes\CLSID\$Clsid"

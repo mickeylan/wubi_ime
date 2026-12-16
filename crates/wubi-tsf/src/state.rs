@@ -64,6 +64,9 @@ pub struct State {
     pub digit_punct: bool,
     /// The status bar shows the emoji button.
     pub emoji_button: bool,
+    /// Local AI features and the selection-translation hotkey (config encoding).
+    pub ai_enabled: bool,
+    pub ai_translate_key: u32,
     pub punctuator: Punctuator,
     /// Shift went down with no other key since; its release toggles the mode.
     pub shift_pending: bool,
@@ -119,6 +122,8 @@ impl State {
             punct_key: true,
             digit_punct: true,
             emoji_button: true,
+            ai_enabled: true,
+            ai_translate_key: wubi_ime_core::config::Config::default().ai_translate_key,
             punctuator: Punctuator::new(),
             shift_pending: false,
             shift_since: None,

@@ -101,16 +101,16 @@ fn cells(emoji: bool) -> &'static [Cell] {
 
 fn tooltip_text(cell: Cell, chinese: bool, full_shape: bool, full_width_punct: bool) -> PCWSTR {
     match cell {
-        Cell::Mode if chinese => w!("中英文切换：当前中文，点击切换到英文；右键打开设置"),
-        Cell::Mode => w!("中英文切换：当前英文，点击切换到中文；右键打开设置"),
-        Cell::Shape if full_shape => w!("全半角切换：当前全角，点击切换到半角；右键打开设置"),
-        Cell::Shape => w!("全半角切换：当前半角，点击切换到全角；右键打开设置"),
+        Cell::Mode if chinese => w!("中英文切换：当前中文，点击切换到英文；右键打开菜单"),
+        Cell::Mode => w!("中英文切换：当前英文，点击切换到中文；右键打开菜单"),
+        Cell::Shape if full_shape => w!("全半角切换：当前全角，点击切换到半角；右键打开菜单"),
+        Cell::Shape => w!("全半角切换：当前半角，点击切换到全角；右键打开菜单"),
         Cell::Punct if full_width_punct => {
-            w!("标点切换：当前中文标点，点击切换到英文标点；右键打开设置")
+            w!("标点切换：当前中文标点，点击切换到英文标点；右键打开菜单")
         }
-        Cell::Punct => w!("标点切换：当前英文标点，点击切换到中文标点；右键打开设置"),
-        Cell::Emoji => w!("打开表情面板；右键打开设置"),
-        Cell::RootChart => w!("打开五笔字型字根表；右键打开设置"),
+        Cell::Punct => w!("标点切换：当前英文标点，点击切换到中文标点；右键打开菜单"),
+        Cell::Emoji => w!("打开表情面板；右键打开菜单"),
+        Cell::RootChart => w!("打开五笔字型字根表；右键打开菜单"),
     }
 }
 
@@ -967,7 +967,7 @@ mod tests {
                             let text = tooltip_text(*cell, chinese, shape, punct)
                                 .to_string()
                                 .unwrap();
-                            assert!(text.contains("右键打开设置"));
+                            assert!(text.contains("右键打开菜单"));
                             let expected = match cell {
                                 Cell::Mode if chinese => "当前中文，点击切换到英文",
                                 Cell::Mode => "当前英文，点击切换到中文",

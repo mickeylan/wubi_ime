@@ -1,0 +1,783 @@
+//! Selection translation for ordinary browser pages.
+//!
+//! TSF only sees a browser's editable controls, not the page selection, so this
+//! watcher uses UI Automation from the AI process instead. It runs on its own
+//! COM apartment with a message loop, looks only at the foreground browser's
+//! read-only `Document`, and reads no page text until the user clicks the
+//! button. Before that click only the selection's range identity and screen
+//! rectangle are inspected. After it, the same document, foreground window and
+//! selection endpoints must still match before a bounded `GetText` feeds the
+//! local model. Nothing is logged or persisted, no keys are simulated, and the
+//! clipboard is written only when the user clicks copy.
+
+use crate::ai_panel::{Action, Mode, Panel};
+use crate::settings;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
+use windows::core::{Interface, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, GlobalFree, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows::Win32::System::Diagnostics::Debug::MessageBeep;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Ole::{
+    SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
+    SafeArrayUnaccessData,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
+    IUIAutomationTextRange, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
+    TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
+    UIA_EditControlTypeId, UIA_TextPatternId,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
+    GetMessageW, GetWindowThreadProcessId, KillTimer, PostMessageW, RegisterClassExW, SetTimer,
+    TranslateMessage, HWND_MESSAGE, MB_ICONWARNING, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+    WM_TIMER, WNDCLASSEXW,
+};
+use wubi_ai_proto::{ErrorCode, Request, Response, Target, MAX_TEXT};
+
+#[cfg(not(test))]
+const CLASS_NAME: PCWSTR = windows::core::w!("WubiReplicaBrowserWatch");
+#[cfg(test)]
+const CLASS_NAME: PCWSTR = windows::core::w!("WubiReplicaBrowserWatchTest");
+const PROBE_TIMER: usize = 1;
+/// How often the foreground browser's selection metadata is inspected.
+const PROBE_MS: u32 = 400;
+const WM_BROWSER_ACTION: u32 = WM_APP + 1;
+const WM_BROWSER_DONE: u32 = WM_APP + 2;
+/// A translation slower than this is dropped; the server allows 60 s per job.
+const CALL_TIMEOUT: Duration = Duration::from_secs(70);
+/// CF_UNICODETEXT: the clipboard format `SetClipboardData` expects.
+const CF_UNICODETEXT: u32 = 13;
+/// Never ask UIA for more than one character beyond the protocol limit, so an
+/// oversized selection is refused without materialising all of it.
+const MAX_UIA_TEXT: i32 = MAX_TEXT as i32 + 1;
+
+/// Browser executables whose page selection we may translate. The name is
+/// matched case-insensitively against the foreground window's image.
+const BROWSER_EXES: &[&str] = &[
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "iexplore.exe",
+    "brave.exe",
+    "opera.exe",
+    "vivaldi.exe",
+    "chromium.exe",
+];
+
+/// What UI Automation reports about the document, before any page text is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DocumentFacts {
+    control_type: i32,
+    is_password: Option<bool>,
+}
+
+/// Fail closed unless the element is a non-password page document.
+fn document_allowed(facts: DocumentFacts) -> bool {
+    facts.control_type == UIA_DocumentControlTypeId.0 && facts.is_password == Some(false)
+}
+
+/// The focused element, used to prove the selection is page text rather than
+/// an editable control. An input, textarea or contenteditable host is exposed
+/// as an Edit, never as the page Document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FocusFacts {
+    same_process: bool,
+    control_type: i32,
+    is_password: Option<bool>,
+}
+
+fn focus_allowed(facts: FocusFacts) -> bool {
+    facts.same_process
+        && facts.control_type != UIA_EditControlTypeId.0
+        && facts.is_password != Some(true)
+}
+
+/// The pre-click selection: the page document, one text range and its screen
+/// rectangle. No page text is stored here.
+#[derive(Clone)]
+struct BrowserSelection {
+    window: HWND,
+    document: IUIAutomationElement,
+    range: IUIAutomationTextRange,
+    anchor: RECT,
+}
+
+/// Confirmation after the click: still foreground, same document, same range,
+/// and focus still outside any editable control.
+fn selection_matches(
+    same_window: bool,
+    same_document: bool,
+    start: i32,
+    end: i32,
+    focus_ok: bool,
+) -> bool {
+    same_window && same_document && start == 0 && end == 0 && focus_ok
+}
+
+/// Whether a selection's text may be sent to the model.
+fn text_allowed(text: &str) -> bool {
+    !text.trim().is_empty() && text.len() <= MAX_TEXT
+}
+
+/// Whether an executable image basename is one of the browsers we watch.
+fn is_browser_exe(path: &str) -> bool {
+    let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    BROWSER_EXES.iter().any(|known| name.eq_ignore_ascii_case(known))
+}
+
+struct Job {
+    receiver: mpsc::Receiver<std::result::Result<String, ErrorCode>>,
+}
+
+struct Answer {
+    text: String,
+    anchor: RECT,
+}
+
+struct Watcher {
+    uia: IUIAutomation,
+    hwnd: HWND,
+    panel: Panel,
+    selection: Option<BrowserSelection>,
+    answer: Option<Answer>,
+    job: Option<Job>,
+}
+
+impl Watcher {
+    fn probe(&mut self) {
+        if !settings::enabled() {
+            self.dismiss();
+            return;
+        }
+        if matches!(
+            self.panel.mode(),
+            Some(Mode::Busy | Mode::Result | Mode::CopyResult)
+        ) {
+            let keep = self
+                .selection
+                .as_ref()
+                .is_some_and(|selection| still_selected(&self.uia, selection));
+            if !keep {
+                self.dismiss();
+            }
+            return;
+        }
+        let Some(found) = self.detect() else {
+            self.dismiss();
+            return;
+        };
+        let unchanged = self.selection.as_ref().is_some_and(|old| {
+            old.window == found.window
+                && old.anchor == found.anchor
+                && same_document(&self.uia, &old.document, &found.document)
+        });
+        self.selection = Some(found.clone());
+        if !unchanged {
+            self.panel.show_button(found.anchor);
+        }
+    }
+
+    /// Inspects the foreground browser's selection metadata and rectangle.
+    fn detect(&mut self) -> Option<BrowserSelection> {
+        let (window, pid) = foreground_browser()?;
+        let root = unsafe { self.uia.ElementFromHandle(window) }.ok()?;
+        let document = find_document(&self.uia, &root, pid)?;
+        let facts = document_facts(&document)?;
+        if !document_allowed(facts) || !focus_allowed(focused_facts(&self.uia, pid)?) {
+            return None;
+        }
+        let pattern: IUIAutomationTextPattern =
+            unsafe { document.GetCurrentPattern(UIA_TextPatternId) }.ok()?.cast().ok()?;
+        let ranges = unsafe { pattern.GetSelection() }.ok()?;
+        let count = unsafe { ranges.Length() }.ok()?;
+        for index in 0..count.min(4) {
+            let range = unsafe { ranges.GetElement(index) }.ok()?;
+            let non_empty = unsafe {
+                range.CompareEndpoints(TextPatternRangeEndpoint_Start, &range, TextPatternRangeEndpoint_End)
+            }
+            .ok()?;
+            if non_empty >= 0 {
+                continue;
+            }
+            let anchor = unsafe { range_rect(&range) }?;
+            return Some(BrowserSelection { window, document, range, anchor });
+        }
+        None
+    }
+
+    fn translate_current(&mut self) {
+        if !settings::enabled() {
+            self.dismiss();
+            return;
+        }
+        let Some(selection) = self.selection.clone() else { return; };
+        if !still_selected(&self.uia, &selection) {
+            self.dismiss();
+            return;
+        }
+        let Some(text) = unsafe { selection.range.GetText(MAX_UIA_TEXT) }
+            .ok()
+            .map(|text| text.to_string())
+        else {
+            beep();
+            return;
+        };
+        if !text_allowed(&text) {
+            beep();
+            return;
+        }
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let (tx, receiver) = mpsc::channel();
+        self.answer = None;
+        self.job = Some(Job { receiver });
+        self.panel.show_busy(selection.anchor);
+        let hwnd_raw = self.hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let request = Request::Translate { id, target: Target::Auto, text };
+            let result = match wubi_ai_proto::win::call(request, CALL_TIMEOUT) {
+                Ok(Response::Text { text, .. }) => Ok(text),
+                Ok(Response::Error { code, .. }) => Err(code),
+                Ok(Response::Pong { .. }) | Ok(Response::Released { .. }) | Err(_) => {
+                    Err(ErrorCode::Failed)
+                }
+            };
+            if tx.send(result).is_err() {
+                return;
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut c_void)),
+                    WM_BROWSER_DONE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
+    fn drain_done(&mut self) {
+        let Some(job) = self.job.as_ref() else { return; };
+        let Ok(result) = job.receiver.try_recv() else { return; };
+        self.job = None;
+        let Some(selection) = self.selection.clone() else {
+            self.dismiss();
+            return;
+        };
+        if !still_selected(&self.uia, &selection) {
+            self.dismiss();
+            return;
+        }
+        match result {
+            Ok(text) if text_allowed(&text) => {
+                self.answer = Some(Answer { text: text.clone(), anchor: selection.anchor });
+                self.panel.show_copy_result(&text, "", selection.anchor);
+            }
+            _ => {
+                beep();
+                self.dismiss();
+            }
+        }
+    }
+
+    fn copy_answer(&mut self) {
+        let Some((text, anchor)) = self
+            .answer
+            .as_ref()
+            .map(|answer| (answer.text.clone(), answer.anchor))
+        else {
+            return;
+        };
+        let note = if copy_text(&text, self.hwnd) { "已复制" } else { "复制失败" };
+        self.panel.show_copy_result(&text, note, anchor);
+    }
+
+    fn dismiss(&mut self) {
+        self.panel.hide();
+        self.selection = None;
+        self.answer = None;
+        self.job = None;
+    }
+}
+
+thread_local! {
+    static WATCHER: std::cell::RefCell<Option<Watcher>> = const { std::cell::RefCell::new(None) };
+}
+
+static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+static CLASS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Starts the watcher on its own COM apartment. Failure simply leaves the TSF
+/// selection path unchanged.
+pub fn start() {
+    let _ = std::thread::Builder::new()
+        .name("wubi-ai-browser".into())
+        .spawn(run);
+}
+
+fn run() {
+    unsafe {
+        if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
+            return;
+        }
+    }
+    let uia: IUIAutomation =
+        match unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) } {
+            Ok(uia) => uia,
+            Err(_) => return,
+        };
+    if !ensure_class() {
+        return;
+    }
+    let module = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
+    let hwnd = match unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            CLASS_NAME,
+            windows::core::w!(""),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            Some(HINSTANCE(module.0)),
+            None,
+        )
+    } {
+        Ok(hwnd) => hwnd,
+        Err(_) => return,
+    };
+    let mut panel = Panel::new();
+    let raw = hwnd.0 as isize;
+    panel.set_handler(std::sync::Arc::new(move |action| unsafe {
+        let _ = PostMessageW(
+            Some(HWND(raw as *mut c_void)),
+            WM_BROWSER_ACTION,
+            WPARAM(action_code(action)),
+            LPARAM(0),
+        );
+    }));
+    WATCHER.with_borrow_mut(|slot| {
+        *slot = Some(Watcher { uia, hwnd, panel, selection: None, answer: None, job: None });
+    });
+    unsafe {
+        SetTimer(Some(hwnd), PROBE_TIMER, PROBE_MS, None);
+    }
+    let mut msg = MSG::default();
+    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    WATCHER.with_borrow_mut(|slot| {
+        if let Some(mut watcher) = slot.take() {
+            unsafe {
+                let _ = KillTimer(Some(watcher.hwnd), PROBE_TIMER);
+                let _ = DestroyWindow(watcher.hwnd);
+            }
+            watcher.panel.destroy();
+        }
+    });
+}
+
+fn action_code(action: Action) -> usize {
+    match action {
+        Action::Translate => 1,
+        Action::Copy => 2,
+        Action::Replace => 3,
+        Action::Close => 4,
+    }
+}
+
+fn action_from(code: usize) -> Option<Action> {
+    Some(match code {
+        1 => Action::Translate,
+        2 => Action::Copy,
+        3 => Action::Replace,
+        4 => Action::Close,
+        _ => return None,
+    })
+}
+
+fn on_action(action: Action) {
+    WATCHER.with_borrow_mut(|slot| {
+        let Some(watcher) = slot.as_mut() else { return; };
+        match action {
+            Action::Translate => watcher.translate_current(),
+            Action::Copy => watcher.copy_answer(),
+            Action::Close => watcher.dismiss(),
+            // A browser page is read-only: there is nothing to replace.
+            Action::Replace => {}
+        }
+    });
+}
+
+fn on_tick() {
+    WATCHER.with_borrow_mut(|slot| {
+        if let Some(watcher) = slot.as_mut() {
+            watcher.probe();
+        }
+    });
+}
+
+fn on_done() {
+    WATCHER.with_borrow_mut(|slot| {
+        if let Some(watcher) = slot.as_mut() {
+            watcher.drain_done();
+        }
+    });
+}
+
+unsafe extern "system" fn watch_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_TIMER if wparam.0 == PROBE_TIMER => {
+            on_tick();
+            LRESULT(0)
+        }
+        WM_BROWSER_ACTION => {
+            if let Some(action) = action_from(wparam.0) {
+                on_action(action);
+            }
+            LRESULT(0)
+        }
+        WM_BROWSER_DONE => {
+            on_done();
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn ensure_class() -> bool {
+    *CLASS.get_or_init(|| unsafe {
+        let module = GetModuleHandleW(None).unwrap_or_default();
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(watch_proc),
+            hInstance: HINSTANCE(module.0),
+            lpszClassName: CLASS_NAME,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc) != 0
+    })
+}
+
+/// The foreground window and process, only when that process is a browser.
+fn foreground_browser() -> Option<(HWND, u32)> {
+    let window = unsafe { GetForegroundWindow() };
+    if window.is_invalid() {
+        return None;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(window, Some(&mut pid));
+    }
+    if pid == 0 || pid == unsafe { GetCurrentProcessId() } {
+        return None;
+    }
+    is_browser_pid(pid).then_some((window, pid))
+}
+
+fn is_browser_pid(pid: u32) -> bool {
+    process_image(pid).is_some_and(|path| is_browser_exe(&path))
+}
+
+fn process_image(pid: u32) -> Option<String> {
+    let handle: HANDLE =
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let result = unsafe {
+        QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+    };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    result.ok()?;
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
+}
+
+/// The page document under the browser window, owned by the same process.
+fn find_document(
+    uia: &IUIAutomation,
+    root: &IUIAutomationElement,
+    pid: u32,
+) -> Option<IUIAutomationElement> {
+    let same_process = |element: &IUIAutomationElement| {
+        unsafe { element.CurrentProcessId() }.ok() == Some(pid as i32)
+    };
+    if unsafe { root.CurrentControlType() }.ok() == Some(UIA_DocumentControlTypeId) {
+        return same_process(root).then(|| root.clone());
+    }
+    let condition = unsafe {
+        uia.CreatePropertyCondition(
+            UIA_ControlTypePropertyId,
+            &VARIANT::from(UIA_DocumentControlTypeId.0),
+        )
+    }
+    .ok()?;
+    let document = unsafe { root.FindFirst(TreeScope_Descendants, &condition) }.ok()?;
+    same_process(&document).then_some(document)
+}
+
+/// Reads the document's negative safety facts. No text is touched.
+fn document_facts(element: &IUIAutomationElement) -> Option<DocumentFacts> {
+    Some(DocumentFacts {
+        control_type: unsafe { element.CurrentControlType() }.ok()?.0,
+        is_password: unsafe { element.CurrentIsPassword() }.ok().map(|v| v.as_bool()),
+    })
+}
+
+/// Reads the focused element's control type and password state, still without
+/// touching any text.
+fn focused_facts(uia: &IUIAutomation, pid: u32) -> Option<FocusFacts> {
+    let focused = unsafe { uia.GetFocusedElement() }.ok()?;
+    Some(FocusFacts {
+        same_process: unsafe { focused.CurrentProcessId() }.ok() == Some(pid as i32),
+        control_type: unsafe { focused.CurrentControlType() }.ok()?.0,
+        is_password: unsafe { focused.CurrentIsPassword() }.ok().map(|v| v.as_bool()),
+    })
+}
+
+fn same_document(
+    uia: &IUIAutomation,
+    first: &IUIAutomationElement,
+    second: &IUIAutomationElement,
+) -> bool {
+    unsafe { uia.CompareElements(first, second) }.is_ok_and(|same| same.as_bool())
+}
+
+/// True while the clicked selection is still the same page selection.
+fn still_selected(uia: &IUIAutomation, selection: &BrowserSelection) -> bool {
+    if unsafe { GetForegroundWindow() } != selection.window {
+        return false;
+    }
+    let Some((window, pid)) = foreground_browser() else { return false; };
+    if window != selection.window {
+        return false;
+    }
+    let Ok(root) = (unsafe { uia.ElementFromHandle(window) }) else { return false; };
+    let Some(document) = find_document(uia, &root, pid) else { return false; };
+    let Some(facts) = document_facts(&document) else { return false; };
+    if !document_allowed(facts) {
+        return false;
+    }
+    let Some(focus) = focused_facts(uia, pid) else { return false; };
+    let focus_ok = focus_allowed(focus);
+    let same = same_document(uia, &document, &selection.document);
+    if !same {
+        return false;
+    }
+    let Some(pattern) = (unsafe { document.GetCurrentPattern(UIA_TextPatternId) })
+        .ok()
+        .and_then(|pattern| pattern.cast::<IUIAutomationTextPattern>().ok())
+    else {
+        return false;
+    };
+    let Ok(ranges) = (unsafe { pattern.GetSelection() }) else { return false; };
+    let Ok(count) = (unsafe { ranges.Length() }) else { return false; };
+    if count < 1 {
+        return false;
+    }
+    let Ok(range) = (unsafe { ranges.GetElement(0) }) else { return false; };
+    let (Ok(start), Ok(end)) = (
+        unsafe { range.CompareEndpoints(TextPatternRangeEndpoint_Start, &selection.range, TextPatternRangeEndpoint_Start) },
+        unsafe { range.CompareEndpoints(TextPatternRangeEndpoint_End, &selection.range, TextPatternRangeEndpoint_End) },
+    ) else {
+        return false;
+    };
+    selection_matches(true, same, start, end, focus_ok)
+}
+
+/// The bounding rectangle of the first visible piece of `range`. The caller
+/// has an STA and frees the returned array immediately.
+unsafe fn range_rect(range: &IUIAutomationTextRange) -> Option<RECT> {
+    let array = unsafe { range.GetBoundingRectangles() }.ok()?;
+    if array.is_null() {
+        return None;
+    }
+    let mut data: *mut c_void = std::ptr::null_mut();
+    if unsafe { SafeArrayAccessData(array, &mut data) }.is_err() {
+        let _ = unsafe { SafeArrayDestroy(array) };
+        return None;
+    }
+    let rect = (|| {
+        let lower = unsafe { SafeArrayGetLBound(array, 1) }.ok()?;
+        let upper = unsafe { SafeArrayGetUBound(array, 1) }.ok()?;
+        let count = upper.checked_sub(lower)?.checked_add(1)?;
+        if count < 4 || data.is_null() {
+            return None;
+        }
+        let values = unsafe { std::slice::from_raw_parts(data as *const f64, count as usize) };
+        first_rect(values)
+    })();
+    let _ = unsafe { SafeArrayUnaccessData(array) };
+    let _ = unsafe { SafeArrayDestroy(array) };
+    rect
+}
+
+/// UIA returns quadruples of (x, y, width, height) in screen pixels.
+fn first_rect(values: &[f64]) -> Option<RECT> {
+    let (x, y, width, height) = (values.first()?, values.get(1)?, values.get(2)?, values.get(3)?);
+    if ![x, y, width, height].iter().all(|value| value.is_finite()) || *width <= 0.0 || *height <= 0.0 {
+        return None;
+    }
+    Some(RECT {
+        left: x.round() as i32,
+        top: y.round() as i32,
+        right: (x + width).round() as i32,
+        bottom: (y + height).round() as i32,
+    })
+}
+
+fn beep() {
+    unsafe {
+        let _ = MessageBeep(MB_ICONWARNING);
+    }
+}
+
+/// Copies an explicitly requested translation to the clipboard.
+fn copy_text(text: &str, owner: HWND) -> bool {
+    unsafe {
+        if OpenClipboard(Some(owner)).is_err() {
+            return false;
+        }
+        let copied = (|| {
+            EmptyClipboard().ok()?;
+            let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+            let mem = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2).ok()?;
+            let ptr = GlobalLock(mem);
+            if ptr.is_null() {
+                let _ = GlobalFree(Some(mem));
+                return None;
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr as *mut u16, wide.len());
+            let _ = GlobalUnlock(mem);
+            if SetClipboardData(CF_UNICODETEXT, Some(HANDLE(mem.0))).is_err() {
+                let _ = GlobalFree(Some(mem));
+                return None;
+            }
+            Some(())
+        })()
+        .is_some();
+        let _ = CloseClipboard();
+        copied
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_known_browser_images_are_watched() {
+        assert!(is_browser_exe(r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
+        assert!(is_browser_exe(r"C:\Program Files (x86)\Microsoft\Edge\Application\MSEDGE.EXE"));
+        assert!(is_browser_exe("/usr/share/firefox.exe"));
+        assert!(!is_browser_exe(r"C:\Windows\System32\notepad.exe"));
+        assert!(!is_browser_exe(""));
+        assert!(!is_browser_exe(r"C:\tools\chrome.exe.bak"));
+    }
+
+    fn facts(control_type: i32, password: Option<bool>) -> DocumentFacts {
+        DocumentFacts {
+            control_type,
+            is_password: password,
+        }
+    }
+
+    #[test]
+    fn page_documents_fail_closed_on_password_or_control_type() {
+        let document = UIA_DocumentControlTypeId.0;
+        assert!(document_allowed(facts(document, Some(false))));
+        assert!(!document_allowed(facts(document, Some(true))));
+        assert!(!document_allowed(facts(document, None)));
+        assert!(!document_allowed(facts(UIA_DocumentControlTypeId.0 + 1, Some(false))));
+    }
+
+    fn focus(control_type: i32, password: Option<bool>) -> FocusFacts {
+        FocusFacts {
+            same_process: true,
+            control_type,
+            is_password: password,
+        }
+    }
+
+    #[test]
+    fn focus_must_stay_outside_editable_and_password_controls() {
+        assert!(focus_allowed(focus(UIA_DocumentControlTypeId.0, Some(false))));
+        assert!(focus_allowed(focus(UIA_DocumentControlTypeId.0, None)));
+        assert!(!focus_allowed(focus(UIA_EditControlTypeId.0, Some(false))));
+        assert!(!focus_allowed(focus(UIA_EditControlTypeId.0, Some(true))));
+        assert!(!focus_allowed(focus(UIA_DocumentControlTypeId.0, Some(true))));
+        let mut other_process = focus(UIA_DocumentControlTypeId.0, Some(false));
+        other_process.same_process = false;
+        assert!(!focus_allowed(other_process));
+    }
+
+    #[test]
+    fn a_selection_must_match_window_document_range_and_focus() {
+        assert!(selection_matches(true, true, 0, 0, true));
+        for (window, document, start, end, focus_ok) in [
+            (false, true, 0, 0, true),
+            (true, false, 0, 0, true),
+            (true, true, -1, 0, true),
+            (true, true, 0, 1, true),
+            (true, true, 0, 0, false),
+        ] {
+            assert!(!selection_matches(window, document, start, end, focus_ok));
+        }
+    }
+
+    #[test]
+    fn only_bounded_non_blank_text_reaches_the_model() {
+        assert!(text_allowed("Hello world"));
+        assert!(!text_allowed("  \r\n\t"));
+        assert!(!text_allowed(""));
+        assert!(text_allowed(&"字".repeat(MAX_TEXT / 3)));
+        assert!(!text_allowed(&"字".repeat(MAX_TEXT / 3 + 1)));
+        assert!(!text_allowed(&"a".repeat(MAX_TEXT + 1)));
+    }
+
+    #[test]
+    fn bounding_rectangles_use_the_first_finite_positive_rectangle() {
+        assert_eq!(
+            first_rect(&[10.0, 20.0, 30.0, 40.0]),
+            Some(RECT { left: 10, top: 20, right: 40, bottom: 60 })
+        );
+        // Additional rectangles from a wrapped selection are ignored.
+        assert_eq!(
+            first_rect(&[1.0, 2.0, 3.0, 4.0, 100.0, 200.0, 300.0, 400.0]),
+            Some(RECT { left: 1, top: 2, right: 4, bottom: 6 })
+        );
+        assert_eq!(first_rect(&[]), None);
+        assert_eq!(first_rect(&[1.0, 2.0, 0.0, 4.0]), None);
+        assert_eq!(first_rect(&[f64::NAN, 2.0, 3.0, 4.0]), None);
+        assert_eq!(first_rect(&[1.0, 2.0, 3.0]), None);
+    }
+}

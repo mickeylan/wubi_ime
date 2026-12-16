@@ -15,6 +15,8 @@
 //! `data/` under the current directory. The Microsoft `imscwubi` `.lex` file
 //! is not read by the text service.
 
+mod ai;
+mod ai_panel;
 mod candidate_window;
 mod engine;
 mod guids;

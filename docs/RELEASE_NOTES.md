@@ -2,6 +2,64 @@
 
 状态：未发布，真实桌面交互待验收。下方历史记录仅对应各自阶段。
 
+## AI 模型预加载与手动释放（未发布草稿）
+
+### 变更与兼容性
+
+- `wubi-ai` 启动时通过 DXGI 读取独立显卡的总显存与当前可用预算，仅查询内存计数，不提交 GPU 计算、不联网。仅当 AI 已开启、未选“仅使用 CPU”、实际存在非 CPU 的 ggml 后端、最大独立显卡总显存 ≥ 8 GiB、可用显存 ≥ 模型文件大小 + 2 GiB，且模型文件存在时，启动即预加载并常驻，不受 60 秒空闲释放影响。
+- 4 GiB 显卡、纯 CPU、无 GPU 后端、DXGI 或预算查询失败（未知）以及显存不足时，保持按需加载：首次翻译时加载，空闲 60 秒后释放。模型路径或 CPU/GPU 选择改变时，旧模型仍会释放，由下一次翻译按当时设置重新加载。
+- 每用户命名管道协议新增 `Release` 请求与 `Released` 响应，消息不含文本或文档标识。设置窗口新增可 Tab 聚焦的“释放模型内存”按钮；服务在模型所属工作线程上释放模型后进入已释放状态，后续设置轮询与重载都不再自动预加载，直到下一次翻译请求。
+- 翻译或模型加载期间点击释放返回 Busy，设置提示稍后再试；本地翻译服务未运行时提示没有可释放的模型。成功与失败都有弹窗和 AI 状态行反馈。
+- 不新增持久化设置或文件；释放状态仅存在于当前 `wubi-ai` 进程，服务重启后按显存策略重新判断。协议版本仍为 1；旧服务收到 `Release` 会返回错误，设置提示重启。
+- 代码：新增 `crates/wubi-ai/src/gpu.rs`；`server.rs` 增加常驻、预加载与释放状态；`wubi-ai-proto` 增加消息；`wubi-settings` 增加按钮与文案；TSF 客户端只补新响应的失败分支。
+
+### 已有执行证据
+
+- `cargo test --offline` 退出码 0，汇总 171 passed、0 failed（15+9+43+2+45+3+1+5+3+8+37）；新增 GPU 策略 3 项、常驻与释放判定 2 项，设置对话框测试覆盖新按钮可见性。
+- `cargo build --release -p wubi-tsf -p wubi-cli -p wubi-settings -p wubi-ai --offline` 退出码 0。
+- NSIS 基础包重建成功：`target\nsis\out\mulong-wubi-0.1.0-setup.exe` 3,166,199 B；暂存与 release 的 `wubi-tsf.dll` 523,264 B、`wubi-ai.exe` 246,272 B、`wubi-settings.exe` 813,568 B 大小一致。未运行安装器，未写注册表。
+- 静态核对：`Release` 路径不读取文档文本；DXGI 探测只读取显存计数。
+
+### 待验与边界
+
+- 本机未使用 GPU、未加载模型、未启动 `wubi-ai` 服务；8 GiB 与空闲阈值只经过纯策略测试和编译，未在真实显卡上验证。
+- 仍需在 4 GiB 与 ≥ 8 GiB 显卡、纯 CPU、无 CUDA 后端、模型缺失或过大、翻译中点击释放、释放后下一次翻译等场景做桌面验收。
+- 未安装、未改系统注册表、未提交或发布；本地构建与打包不等于宿主门禁通过。
+
+## 划词翻译：选区按钮与状态栏菜单（未发布，含一个已知阻断缺陷）
+
+### 变更与兼容性
+
+- 鼠标选区旁出现“翻译”小按钮：不抢焦点、不激活宿主窗口，仅在点击后读取选区文本；快捷键沿用配置 `ai_translate_key`（默认 Ctrl+Shift+T），受 `ai_enabled` 控制（默认开）。
+- 探针每 400 ms 只读取 selection range、`IsEmpty`、input scope 与 `GetTextExt` 屏幕矩形，不调用 `GetText`；读取只发生在用户点击按钮、选择菜单项或按热键之后。
+- 安全策略 fail-closed：input scope 不是明确“非密码”（含读不到、无值）即不显示按钮；`KEYBOARD_DISABLED`/`EMPTYCONTEXT` 文档、组字中、无线程焦点、`tid` 不一致同样拒绝；读取前在编辑会话内复核选区与密码状态。
+- 结果面板显示译文，提供“复制 / 替换 / 关闭”。替换在同一编辑会话内重验：选区双锚点与保存范围逐点相等、文本一致、上下文相同、`tid` 相同、线程仍聚焦、非密码；任一不满足只提示“选区已改变 / 无法确认选区安全 / 无法替换”，不写文档。
+- 迟到结果按 job id 丢弃；关闭、失焦、停用会清空选区、译文与待办任务；剪贴板仅在点“复制”时写入。
+- 状态栏右键改为同一套自绘不抢焦点菜单（“翻译选中文字 / 打开设置”），各图标气泡提示统一改为“右键打开菜单”。AI 关闭时菜单仍可打开设置，翻译项只提示不执行。
+- 复用 `wubi-ai.exe` 的每用户命名管道（客户端校验管道属主 SID），不联网；输入法运行时本功能不新增持久化文件、注册表项或数据格式（AI 服务自启动由安装脚本的既有改动负责，本轮未执行安装）；不做 OCR 或后续 P2。
+- 代码：新增 `crates/wubi-tsf/src/ai_panel.rs`、`crates/wubi-tsf/src/ai.rs`；`engine.rs` 接入激活/停用/失焦与右键菜单，`input_disabled`、`move_caret_to_end` 提为 `pub(crate)`；`state.rs` 增加两个 AI 字段；`status_window.rs` 调整提示与断言；`wubi-tsf/Cargo.toml` 增加 `wubi-ai-proto` 依赖及 DataExchange/Memory/Diagnostics feature。
+
+### 已有执行证据
+
+以下为本会话编码与只读复核节点的工具结果；本发布说明节点只补文档，未重跑测试、构建或再次打包。
+
+- `cargo test --offline` 退出码 0：汇总 160 passed、0 failed（7+9+43+2+45+3+1+4+3+8+35），其中 `wubi-tsf` 35 项。新增 5 项覆盖面板布局、放置、原生不激活与单次派发，以及 fail-closed 策略与替换前的五项确认。
+- `cargo build --release -p wubi-tsf -p wubi-cli -p wubi-settings -p wubi-ai --offline` 退出码 0。
+- NSIS 基础包重建成功（makensis 可用）：`target\nsis\out\mulong-wubi-0.1.0-setup.exe` 3,157,791 B；payload 内 `wubi_tsf.dll` 与 `target\release\wubi_tsf.dll` 同为 517,120 B、同一时间戳。未运行安装器，未写注册表。
+- 静态复核：`GetText` 全仓库仅 1 个调用点，只从点击/替换路径可达；`ai.rs` 的 5 条 `trace!` 只含 job id、字符数与 HRESULT，无文本；无 `println!`/`eprintln!`/`dbg!`。
+
+### 已知阻断缺陷（未修复）
+
+- 按钮显示期间探针每 400 ms 无条件重绘：`ai.rs` 的 `probe_tick` 调用 `show_button`，`ai_panel.rs` 的 `Panel::show` 每次重置 `pressed`/`hover` 并递增 `generation`，而 `WM_LBUTTONUP` 要求 `pressed == (generation, action)`。
+- 后果：只要一次探针落在按下与释放之间，该次点击就被静默丢弃。按 400 ms 周期与 80～150 ms 的常见点击时长估算，约两到三成点击失效；按住超过 400 ms 必然失效。悬停手型与重绘同样被周期性重置。
+- 修复方向：仅在按钮不可见或锚点移动时重绘，或在模式与锚点未变时保留 `pressed`/`hover`/`generation`；并补一条“按下 → 模拟探针重绘 → 释放”的原生回归，断言动作为 1。未修复前不应发布。
+
+### 待验与交付边界
+
+- 需在真实 Windows 编辑应用（记事本、Word、Chromium 等）验证：按钮是否出现（取决于宿主是否提供可读且非密码的 input scope，这是 fail-closed 的既定代价）、位置、点击不夺焦点、复制/替换/关闭，以及选区变化时的提示。
+- 快捷键依赖 `ITfKeyEventSink`，项目历史记录 `AdviseKeyEventSink` 曾返回 `E_INVALIDARG`，可能在某些宿主不生效；鼠标按钮路径不依赖它。
+- 本轮未安装、卸载、提交、推送、部署或发布，未操作注册表；本地构建与打包不等于已安装或发布。本节不声明宿主门禁通过，也不替用户作发布决定。
+
 ## 本地智能联想（已接入 TSF）
 
 - 中文上屏后显示后续文字，支持数字或鼠标选择、连续联想、多页翻页。空格或 Esc 关闭，字母直接开始新编码。

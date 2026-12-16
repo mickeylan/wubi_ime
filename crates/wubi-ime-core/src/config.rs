@@ -45,6 +45,34 @@ pub const MAX_CANDIDATES: &str = "MaxCandidates";
 /// Emoji button on the status bar (Microsoft default 1).
 pub const EMOJI_BUTTON: &str = "ShowSymbolViewActionButton";
 
+/// Local AI features through `wubi-ai.exe` (replica's own).
+pub const AI_ENABLE: &str = "AiEnable";
+pub const AI_HOTKEY_ENABLE: &str = "AiHotkeyEnable";
+/// Hotkey that translates the selection: [`HOTKEY_CTRL`] etc. plus a VK code.
+pub const AI_TRANSLATE_KEY: &str = "AiTranslateKey";
+/// Hotkey that translates the selection and commits it (P2; stored only).
+pub const AI_COMMIT_KEY: &str = "AiTranslateCommitKey";
+
+pub const HOTKEY_CTRL: u32 = 0x100;
+pub const HOTKEY_SHIFT: u32 = 0x200;
+pub const HOTKEY_ALT: u32 = 0x400;
+
+/// GGUF model file for the AI process (REG_SZ; replica's own).
+pub const AI_MODEL_PATH: &str = "AiModelPath";
+/// Keep the model on the CPU even when a GPU backend is installed.
+pub const AI_CPU_ONLY: &str = "AiCpuOnly";
+/// Model used when [`AI_MODEL_PATH`] is not set.
+pub const DEFAULT_AI_MODEL: &str = r"E:\Users\Administrator\Downloads\Hy-MT3-1.8B-Q8_0.gguf";
+
+/// A hotkey needs Ctrl (Alt combinations reach the text service as system
+/// keys, if at all) and a letter or digit.
+pub fn valid_hotkey(key: u32) -> bool {
+    let vk = key & 0xFF;
+    key & !0x7FF == 0
+        && key & HOTKEY_CTRL != 0
+        && (matches!(vk, 0x30..=0x39) || matches!(vk, 0x41..=0x5A))
+}
+
 pub const MIN_CANDIDATES: u32 = 3;
 pub const MAX_CANDIDATES_LIMIT: u32 = 9;
 
@@ -72,6 +100,11 @@ pub struct Config {
     pub association_learn: bool,
     pub association_single: bool,
     pub association_size: u32,
+    pub ai_enabled: bool,
+    pub ai_cpu_only: bool,
+    pub ai_hotkey_enabled: bool,
+    pub ai_translate_key: u32,
+    pub ai_commit_key: u32,
 }
 
 impl Default for Config {
@@ -99,6 +132,11 @@ impl Default for Config {
             association_learn: false,
             association_single: true,
             association_size: 5,
+            ai_enabled: true,
+            ai_cpu_only: false,
+            ai_hotkey_enabled: true,
+            ai_translate_key: HOTKEY_CTRL | HOTKEY_SHIFT | 'T' as u32,
+            ai_commit_key: HOTKEY_CTRL | HOTKEY_SHIFT | 'Y' as u32,
         }
     }
 }
@@ -153,6 +191,11 @@ impl Config {
             association_size: get(ASSOCIATION_SIZE)
                 .filter(|n| (MIN_CANDIDATES..=MAX_CANDIDATES_LIMIT).contains(n))
                 .unwrap_or(d.association_size),
+            ai_enabled: flag(AI_ENABLE, d.ai_enabled),
+            ai_cpu_only: flag(AI_CPU_ONLY, d.ai_cpu_only),
+            ai_hotkey_enabled: flag(AI_HOTKEY_ENABLE, d.ai_hotkey_enabled),
+            ai_translate_key: get(AI_TRANSLATE_KEY).filter(|&k| valid_hotkey(k)).unwrap_or(d.ai_translate_key),
+            ai_commit_key: get(AI_COMMIT_KEY).filter(|&k| valid_hotkey(k)).unwrap_or(d.ai_commit_key),
         }
     }
 
@@ -181,6 +224,11 @@ impl Config {
             (ASSOCIATION_LEARN, self.association_learn as u32),
             (ASSOCIATION_SINGLE, self.association_single as u32),
             (ASSOCIATION_SIZE, self.association_size),
+            (AI_ENABLE, self.ai_enabled as u32),
+            (AI_CPU_ONLY, self.ai_cpu_only as u32),
+            (AI_HOTKEY_ENABLE, self.ai_hotkey_enabled as u32),
+            (AI_TRANSLATE_KEY, self.ai_translate_key),
+            (AI_COMMIT_KEY, self.ai_commit_key),
         ]
     }
 
@@ -223,6 +271,10 @@ mod tests {
             association_learn: true,
             association_single: false,
             association_size: 8,
+            ai_enabled: false,
+            ai_cpu_only: true,
+            ai_hotkey_enabled: false,
+            ai_translate_key: HOTKEY_CTRL | HOTKEY_ALT | 'Q' as u32,
             order: CandidateOrder::PinyinFirst,
             always_commit: true,
             fifth: false,
@@ -239,6 +291,9 @@ mod tests {
         assert_eq!(Config::from_values(|_| None), Config::default());
         let bad = Config::from_values(|name| match name {
             MAX_CANDIDATES | ASSOCIATION_SIZE => Some(12),
+            // No Ctrl, and an F-key.
+            AI_TRANSLATE_KEY => Some(HOTKEY_ALT | 'T' as u32),
+            AI_COMMIT_KEY => Some(HOTKEY_CTRL | 0x70),
             ENTER_KEY => Some(7),
             _ => None,
         });

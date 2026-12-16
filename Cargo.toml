@@ -6,6 +6,8 @@ members = [
     "crates/wubi-cli",
     "crates/wubi-tsf",
     "crates/wubi-settings",
+    "crates/wubi-ai-proto",
+    "crates/wubi-ai",
 ]
 
 [workspace.package]

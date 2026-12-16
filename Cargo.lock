@@ -149,6 +149,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "wubi-ai"
+version = "0.1.0"
+dependencies = [
+ "windows",
+ "wubi-ai-proto",
+]
+
+[[package]]
+name = "wubi-ai-proto"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
 name = "wubi-cli"
 version = "0.1.0"
 dependencies = [
@@ -172,6 +187,7 @@ name = "wubi-settings"
 version = "0.1.0"
 dependencies = [
  "windows",
+ "wubi-ai-proto",
  "wubi-ime-core",
  "wubi-lex",
 ]
@@ -182,6 +198,7 @@ version = "0.1.0"
 dependencies = [
  "windows",
  "windows-core",
+ "wubi-ai-proto",
  "wubi-ime-core",
  "wubi-lex",
 ]

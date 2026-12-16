@@ -41,6 +41,15 @@ if (-not $InstallDir) {
 }
 $InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
 
+# AI process: stop it and remove its autostart entry before deleting its files.
+Get-Process -Name 'wubi-ai' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+if ((Get-Item -LiteralPath $runKey -ErrorAction SilentlyContinue).GetValue('WubiIME.AI')) {
+    Remove-ItemProperty -LiteralPath $runKey -Name 'WubiIME.AI'
+    Write-Host 'Removed AI autostart'
+}
+Start-Sleep -Milliseconds 500
+
 foreach ($key in @($tipKey, $clsidKey)) {
     if (Test-Path -LiteralPath $key) {
         Remove-Item -LiteralPath $key -Recurse -Force
@@ -50,15 +59,24 @@ foreach ($key in @($tipKey, $clsidKey)) {
 
 if (Test-Path -LiteralPath $InstallDir -PathType Container) {
     # Custom directories may contain unrelated files: remove only our payload.
-    foreach ($name in @('wubi_tsf.dll', 'wubi-settings.exe', 'wubi.yaml', 'wubi-roots.jpg', 'mulong.ico')) {
+    $aiFiles = @('wubi-ai.exe', 'llama.dll', 'cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll') +
+        @(Get-ChildItem -LiteralPath $InstallDir -Filter 'ggml*.dll' -File | ForEach-Object { $_.Name })
+    foreach ($name in @('wubi_tsf.dll', 'wubi-settings.exe', 'wubi.yaml', 'wubi-roots.jpg', 'mulong.ico') + $aiFiles) {
         $path = Join-Path $InstallDir $name
         if (Test-Path -LiteralPath $path -PathType Leaf) {
             Remove-Item -LiteralPath $path -Force
         }
     }
-    foreach ($binary in @('wubi_tsf.dll', 'wubi-settings.exe')) {
+    foreach ($binary in @('wubi_tsf.dll', 'wubi-settings.exe') + $aiFiles) {
         Get-ChildItem -LiteralPath $InstallDir -Filter "$binary.old-*" -File |
             Remove-Item -Force
+    }
+    $licenseDir = Join-Path $InstallDir 'licenses'
+    foreach ($name in @('llama.cpp-LICENSE.txt', 'NVIDIA-CUDA-EULA.txt')) {
+        Remove-Item -LiteralPath (Join-Path $licenseDir $name) -Force -ErrorAction SilentlyContinue
+    }
+    if ((Test-Path -LiteralPath $licenseDir) -and @(Get-ChildItem -LiteralPath $licenseDir -Force).Count -eq 0) {
+        Remove-Item -LiteralPath $licenseDir -Force
     }
     if (@(Get-ChildItem -LiteralPath $InstallDir -Force).Count -eq 0) {
         Remove-Item -LiteralPath $InstallDir -Force
