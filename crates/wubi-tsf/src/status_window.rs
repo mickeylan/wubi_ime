@@ -18,17 +18,16 @@ use windows::Win32::Graphics::Gdi::{
     CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint,
     FillRect, GetDC, GetDeviceCaps, GetMonitorInfoW, GetStockObject, InvalidateRect,
     MonitorFromPoint, ReleaseDC, RoundRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, NULL_BRUSH, NULL_PEN, PS_SOLID, SRCCOPY,
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE,
-    DT_VCENTER, FW_NORMAL, HDC, HGDIOBJ, LOGPIXELSY, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    TRANSPARENT,
+    DT_VCENTER, FW_NORMAL, HDC, HGDIOBJ, LOGPIXELSY, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    NULL_BRUSH, NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Controls::{
     InitCommonControlsEx, ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, TOOLTIPS_CLASSW, TTF_SUBCLASS,
     TTM_ADDTOOLW, TTM_DELTOOLW, TTM_POP, TTS_ALWAYSTIP, TTS_BALLOON, TTS_NOPREFIX, TTTOOLINFOW,
 };
-use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
@@ -37,9 +36,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, GetWindowLongPtrW,
     GetWindowRect, LoadCursorW, RegisterClassExW, SendMessageW, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, SystemParametersInfoW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE,
-    SM_CXDRAG, SM_CYDRAG, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    WINDOW_STYLE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    SM_CXDRAG, SM_CYDRAG, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_STYLE,
+    WM_CANCELMODE, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
     WM_SHOWWINDOW, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -52,6 +51,12 @@ const ROOT_CHART_FILE: &str = "wubi-roots.jpg";
 // No lParam/reserved fields are used, so the original prefix suffices.
 const TOOL_INFO_SIZE: u32 = std::mem::offset_of!(TTTOOLINFOW, lParam) as u32;
 /// Layout at 96 DPI; scaled by the screen DPI.
+use windows::Win32::UI::WindowsAndMessaging::{
+    KillTimer, PostMessageW, SetTimer, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE,
+    WM_TIMER,
+};
+const REFRESH_SCALE: u32 = WM_APP + 52;
+const SHIFT_RELEASE_TIMER: usize = 11;
 const GRIP_WIDTH: i32 = 12;
 const CELL_WIDTH: i32 = 34;
 const HEIGHT: i32 = 34;
@@ -185,6 +190,8 @@ struct StatusUi {
     /// Cell under the pointer, for the hover highlight only.
     hover: Option<Cell>,
     on_click: Option<ClickHandler>,
+    on_display: Option<Arc<dyn Fn()>>,
+    shift_check: Option<Arc<dyn Fn() -> bool>>,
     press: Option<Press>,
     // Only a successful user move sets this; no settings or cross-window lifetime.
     position: Option<POINT>,
@@ -256,20 +263,30 @@ fn work_area(point: Option<POINT>) -> Option<RECT> {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                 ..Default::default()
             };
-            return GetMonitorInfoW(monitor, &mut info).as_bool().then_some(info.rcWork);
+            return GetMonitorInfoW(monitor, &mut info)
+                .as_bool()
+                .then_some(info.rcWork);
         }
         let mut work = RECT::default();
         SystemParametersInfoW(
-            SPI_GETWORKAREA, 0, Some(&mut work as *mut RECT as *mut c_void),
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut work as *mut RECT as *mut c_void),
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        ).ok().map(|()| work)
+        )
+        .ok()
+        .map(|()| work)
     }
 }
 
 fn clamp_position(point: POINT, width: i32, height: i32, work: RECT) -> POINT {
     POINT {
-        x: point.x.clamp(work.left, (work.right - width).max(work.left)),
-        y: point.y.clamp(work.top, (work.bottom - height).max(work.top)),
+        x: point
+            .x
+            .clamp(work.left, (work.right - width).max(work.left)),
+        y: point
+            .y
+            .clamp(work.top, (work.bottom - height).max(work.top)),
     }
 }
 
@@ -293,25 +310,45 @@ unsafe fn move_pointer(hwnd: HWND, screen: POINT) {
         return;
     }
     let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Mutex<StatusUi>;
-    if raw.is_null() { return; }
+    if raw.is_null() {
+        return;
+    }
     let target = {
-        let Ok(mut ui) = (*raw).lock() else { return; };
+        let Ok(mut ui) = (*raw).lock() else {
+            return;
+        };
         ui.press.as_mut().and_then(|press| press.advance(screen))
     };
-    let Some(target) = target else { return; };
-    let Some(work) = work_area(Some(screen)) else { return; };
+    let Some(target) = target else {
+        return;
+    };
+    let Some(work) = work_area(Some(screen)) else {
+        return;
+    };
     let mut rect = RECT::default();
-    if GetWindowRect(hwnd, &mut rect).is_err() { return; }
+    if GetWindowRect(hwnd, &mut rect).is_err() {
+        return;
+    }
     // Clip only on work areas smaller than the bar (also used by show()).
     let width = (rect.right - rect.left).min((work.right - work.left).max(1));
     let height = (rect.bottom - rect.top).min((work.bottom - work.top).max(1));
     let point = clamp_position(target, width, height, work);
-    if SetWindowPos(hwnd, None, point.x, point.y, width, height,
-        SWP_NOACTIVATE | SWP_NOZORDER).is_ok()
+    if SetWindowPos(
+        hwnd,
+        None,
+        point.x,
+        point.y,
+        width,
+        height,
+        SWP_NOACTIVATE | SWP_NOZORDER,
+    )
+    .is_ok()
     {
         let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Mutex<StatusUi>;
         if !raw.is_null() {
-            if let Ok(mut ui) = (*raw).lock() { ui.position = Some(point); }
+            if let Ok(mut ui) = (*raw).lock() {
+                ui.position = Some(point);
+            }
         }
     }
 }
@@ -326,6 +363,33 @@ unsafe extern "system" fn status_wnd_proc(
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         // The buffered frame covers every pixel it invalidates.
         WM_ERASEBKGND => LRESULT(1),
+        WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            // A move can change DPI synchronously while the engine owns its lock.
+            let _ = PostMessageW(Some(hwnd), REFRESH_SCALE, WPARAM(0), LPARAM(0));
+            LRESULT(0)
+        }
+        REFRESH_SCALE => {
+            let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Mutex<StatusUi>;
+            if !raw.is_null() {
+                let refresh = (*raw).lock().ok().and_then(|ui| ui.on_display.clone());
+                if let Some(refresh) = refresh {
+                    refresh();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == SHIFT_RELEASE_TIMER => {
+            let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Mutex<StatusUi>;
+            if !raw.is_null() {
+                let check = (*raw).lock().ok().and_then(|ui| ui.shift_check.clone());
+                // Run outside the UI lock: a mode switch redraws this bar.
+                if check.is_some_and(|check| check()) {
+                    return LRESULT(0);
+                }
+            }
+            let _ = KillTimer(Some(hwnd), SHIFT_RELEASE_TIMER);
+            LRESULT(0)
+        }
         WM_PAINT => {
             paint(hwnd);
             LRESULT(0)
@@ -336,21 +400,36 @@ unsafe extern "system" fn status_wnd_proc(
             let mut screen = client;
             let mut rect = RECT::default();
             if !ClientToScreen(hwnd, &mut screen).as_bool()
-                || GetWindowRect(hwnd, &mut rect).is_err() { return LRESULT(0); }
-            let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Mutex<StatusUi>;
-            if raw.is_null() { return LRESULT(0); }
+                || GetWindowRect(hwnd, &mut rect).is_err()
             {
-                let Ok(mut ui) = (*raw).lock() else { return LRESULT(0); };
+                return LRESULT(0);
+            }
+            let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Mutex<StatusUi>;
+            if raw.is_null() {
+                return LRESULT(0);
+            }
+            {
+                let Ok(mut ui) = (*raw).lock() else {
+                    return LRESULT(0);
+                };
                 ui.press = Some(Press {
                     screen,
-                    origin: POINT { x: rect.left, y: rect.top },
-                    threshold: (GetSystemMetrics(SM_CXDRAG).max(1), GetSystemMetrics(SM_CYDRAG).max(1)),
+                    origin: POINT {
+                        x: rect.left,
+                        y: rect.top,
+                    },
+                    threshold: (
+                        GetSystemMetrics(SM_CXDRAG).max(1),
+                        GetSystemMetrics(SM_CYDRAG).max(1),
+                    ),
                     cell: hit_cell(client, ui.scale, ui.emoji),
                     dragging: false,
                 });
             }
             SetCapture(hwnd);
-            if GetCapture() != hwnd { cancel_press(hwnd, false); }
+            if GetCapture() != hwnd {
+                cancel_press(hwnd, false);
+            }
             LRESULT(0)
         }
         WM_MOUSEMOVE | WM_LBUTTONUP => {
@@ -397,10 +476,15 @@ unsafe extern "system" fn status_wnd_proc(
                 return LRESULT(0);
             }
             let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Mutex<StatusUi>;
-            let callback = if raw.is_null() { None } else {
-                let Ok(mut ui) = (*raw).lock() else { return LRESULT(0); };
+            let callback = if raw.is_null() {
+                None
+            } else {
+                let Ok(mut ui) = (*raw).lock() else {
+                    return LRESULT(0);
+                };
                 let press = ui.press.take();
-                press.filter(|p| !p.dragging)
+                press
+                    .filter(|p| !p.dragging)
                     .and_then(|p| p.cell)
                     .filter(|cell| Some(*cell) == hit_cell(client, ui.scale, ui.emoji))
                     .map(|cell| (cell, ui.on_click.clone()))
@@ -460,7 +544,9 @@ unsafe extern "system" fn status_wnd_proc(
             cancel_press(hwnd, true);
             let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Mutex<StatusUi>;
             if !raw.is_null() {
-                if let Ok(mut ui) = (*raw).lock() { ui.position = None; }
+                if let Ok(mut ui) = (*raw).lock() {
+                    ui.position = None;
+                }
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Arc::from_raw(raw));
             }
@@ -488,7 +574,15 @@ unsafe fn round_fill(hdc: HDC, rc: RECT, radius: i32, color: u32) {
     let brush = CreateSolidBrush(COLORREF(color));
     let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
     let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
-    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius.max(1), radius.max(1));
+    let _ = RoundRect(
+        hdc,
+        rc.left,
+        rc.top,
+        rc.right,
+        rc.bottom,
+        radius.max(1),
+        radius.max(1),
+    );
     SelectObject(hdc, old_pen);
     SelectObject(hdc, old_brush);
     let _ = DeleteObject(HGDIOBJ(brush.0));
@@ -498,7 +592,15 @@ unsafe fn round_outline(hdc: HDC, rc: RECT, radius: i32, color: u32) {
     let pen = CreatePen(PS_SOLID, 1, COLORREF(color));
     let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
     let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius.max(1), radius.max(1));
+    let _ = RoundRect(
+        hdc,
+        rc.left,
+        rc.top,
+        rc.right,
+        rc.bottom,
+        radius.max(1),
+        radius.max(1),
+    );
     SelectObject(hdc, old_brush);
     SelectObject(hdc, old_pen);
     let _ = DeleteObject(HGDIOBJ(pen.0));
@@ -514,7 +616,16 @@ unsafe fn paint_frame(hdc: HDC, frame: &Frame) {
     let height = scaled(HEIGHT, scale);
     let surface = p.surface.colorref();
     let brush = CreateSolidBrush(COLORREF(surface));
-    FillRect(hdc, &RECT { left: 0, top: 0, right: width, bottom: height }, brush);
+    FillRect(
+        hdc,
+        &RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        },
+        brush,
+    );
     let _ = DeleteObject(HGDIOBJ(brush.0));
 
     let grip = CreateSolidBrush(COLORREF(p.border_strong.colorref()));
@@ -538,7 +649,11 @@ unsafe fn paint_frame(hdc: HDC, frame: &Frame) {
         let active = matches!(cell, Cell::Mode) && frame.chinese;
         let pressed = frame.pressed == Some(*cell);
         if active || pressed || frame.hover == Some(*cell) {
-            let color = if active || pressed { p.accent_soft } else { p.surface_alt };
+            let color = if active || pressed {
+                p.accent_soft
+            } else {
+                p.surface_alt
+            };
             round_fill(
                 hdc,
                 RECT {
@@ -590,7 +705,11 @@ unsafe fn paint_frame(hdc: HDC, frame: &Frame) {
     let mode = if frame.chinese { "中" } else { "英" };
     let punct = if frame.full_width_punct { "°," } else { ".," };
     // Half width shows a moon, full width a filled circle.
-    let shape = if frame.full_shape { "\u{25CF}" } else { "\u{263D}" };
+    let shape = if frame.full_shape {
+        "\u{25CF}"
+    } else {
+        "\u{263D}"
+    };
     let old_font = SelectObject(hdc, HGDIOBJ(text_font.0));
     for (index, cell) in cells(frame.emoji).iter().enumerate() {
         let (text, font) = match cell {
@@ -620,7 +739,12 @@ unsafe fn paint_frame(hdc: HDC, frame: &Frame) {
     let _ = DeleteObject(HGDIOBJ(symbol_font.0));
     round_outline(
         hdc,
-        RECT { left: 0, top: 0, right: width, bottom: height },
+        RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        },
         scaled(CORNER, scale),
         p.border.colorref(),
     );
@@ -688,7 +812,14 @@ unsafe fn paint(hwnd: HWND) {
 /// Rounded window region so the bar has no square grey corners on any
 /// backdrop; the frame outline follows the same radius.
 unsafe fn round_region(hwnd: HWND, width: i32, height: i32, radius: i32) {
-    let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius.max(1) * 2, radius.max(1) * 2);
+    let region = CreateRoundRectRgn(
+        0,
+        0,
+        width + 1,
+        height + 1,
+        radius.max(1) * 2,
+        radius.max(1) * 2,
+    );
     if !region.is_invalid() {
         let _ = SetWindowRgn(hwnd, Some(region), true);
     }
@@ -731,10 +862,34 @@ impl StatusWindow {
                 visible: false,
                 hover: None,
                 on_click: None,
+                on_display: None,
+                shift_check: None,
                 press: None,
                 position: None,
             })),
         }
+    }
+
+    pub fn watch_shift_release(&self, check: Arc<dyn Fn() -> bool>) {
+        if self.hwnd == 0 {
+            return;
+        }
+        self.ui
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shift_check = Some(check);
+        unsafe {
+            SetTimer(
+                Some(HWND(self.hwnd as *mut c_void)),
+                SHIFT_RELEASE_TIMER,
+                16,
+                None,
+            );
+        }
+    }
+
+    pub fn set_display_handler(&self, handler: Arc<dyn Fn()>) {
+        self.ui.lock().unwrap_or_else(|e| e.into_inner()).on_display = Some(handler);
     }
 
     pub fn set_handler(&mut self, handler: ClickHandler) {
@@ -857,7 +1012,13 @@ impl StatusWindow {
 
     /// Show/refresh without resetting a user move. `emoji` adds the emoji button.
     pub fn show(&mut self, chinese: bool, full_shape: bool, full_width_punct: bool, emoji: bool) {
-        let scale = screen_scale();
+        let Some(hwnd) = self.ensure() else {
+            return;
+        };
+        let scale = match unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) } {
+            0 => screen_scale(),
+            dpi => dpi as f32 / 96.0,
+        };
         let layout_changed = {
             let mut ui = self.ui.lock().unwrap_or_else(|e| e.into_inner());
             let changed = ui.emoji != emoji || ui.scale != scale;
@@ -871,25 +1032,31 @@ impl StatusWindow {
             ui.visible = true;
             changed
         };
-        let Some(hwnd) = self.ensure() else {
-            return;
-        };
         if layout_changed {
-            unsafe { cancel_press(hwnd, true); }
+            unsafe {
+                cancel_press(hwnd, true);
+            }
             self.ui.lock().unwrap_or_else(|e| e.into_inner()).hover = None;
         }
         self.update_tooltips();
         let width = scaled(GRIP_WIDTH + CELL_WIDTH * cell_count(emoji), scale);
         let height = scaled(HEIGHT, scale);
         let position = self.ui.lock().unwrap_or_else(|e| e.into_inner()).position;
-        let Some(work) = work_area(position) else { return; };
+        let Some(work) = work_area(position) else {
+            return;
+        };
         let width = width.min((work.right - work.left).max(1));
         let height = height.min((work.bottom - work.top).max(1));
         let margin = scaled(MARGIN, scale);
-        let point = clamp_position(position.unwrap_or(POINT {
-            x: work.right - width - margin,
-            y: work.bottom - height - margin,
-        }), width, height, work);
+        let point = clamp_position(
+            position.unwrap_or(POINT {
+                x: work.right - width - margin,
+                y: work.bottom - height - margin,
+            }),
+            width,
+            height,
+            work,
+        );
         unsafe {
             if SetWindowPos(
                 hwnd,
@@ -899,7 +1066,10 @@ impl StatusWindow {
                 width,
                 height,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            ).is_ok() && position.is_some() {
+            )
+            .is_ok()
+                && position.is_some()
+            {
                 self.ui.lock().unwrap_or_else(|e| e.into_inner()).position = Some(point);
             }
             round_region(hwnd, width, height, scaled(CORNER, scale));
@@ -911,7 +1081,9 @@ impl StatusWindow {
     pub fn hide(&mut self) {
         self.ui.lock().unwrap_or_else(|e| e.into_inner()).hover = None;
         if self.hwnd != 0 {
-            unsafe { cancel_press(HWND(self.hwnd as *mut c_void), true); }
+            unsafe {
+                cancel_press(HWND(self.hwnd as *mut c_void), true);
+            }
         }
         if self.tooltip != 0 {
             unsafe {
@@ -986,18 +1158,43 @@ mod tests {
         };
         assert!(press.advance(POINT { x: -96, y: -194 }).is_none());
         assert_eq!(press.advance(POINT { x: -95, y: -200 }).unwrap().x, -115);
-        assert!(press.advance(press.screen).is_some(), "returning cannot click");
-        let work = RECT { left: -1920, top: -200, right: 0, bottom: 840 };
+        assert!(
+            press.advance(press.screen).is_some(),
+            "returning cannot click"
+        );
+        let work = RECT {
+            left: -1920,
+            top: -200,
+            right: 0,
+            bottom: 840,
+        };
         for (input, expected) in [
             ((-2000, -300), (-1920, -200)),
             ((20, 900), (-182, 806)),
             ((-1000, 100), (-1000, 100)),
         ] {
-            let result = clamp_position(POINT { x: input.0, y: input.1 }, 182, 34, work);
+            let result = clamp_position(
+                POINT {
+                    x: input.0,
+                    y: input.1,
+                },
+                182,
+                34,
+                work,
+            );
             assert_eq!((result.x, result.y), expected);
         }
-        let tiny = clamp_position(POINT { x: 100, y: 100 }, 182, 34,
-            RECT { left: 0, top: 0, right: 50, bottom: 20 });
+        let tiny = clamp_position(
+            POINT { x: 100, y: 100 },
+            182,
+            34,
+            RECT {
+                left: 0,
+                top: 0,
+                right: 50,
+                bottom: 20,
+            },
+        );
         assert_eq!((tiny.x, tiny.y), (0, 0));
         let signed = mouse_point(pos(-50, -100));
         assert_eq!((signed.x, signed.y), (-50, -100));
@@ -1025,8 +1222,14 @@ mod tests {
         let hwnd = HWND(window.hwnd as *mut c_void);
         let mut rect = RECT::default();
         unsafe {
-            assert_ne!(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE.0 as isize, 0);
-            assert_eq!(SendMessageW(hwnd, WM_MOUSEACTIVATE, None, None).0, MA_NOACTIVATE as isize);
+            assert_ne!(
+                GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE.0 as isize,
+                0
+            );
+            assert_eq!(
+                SendMessageW(hwnd, WM_MOUSEACTIVATE, None, None).0,
+                MA_NOACTIVATE as isize
+            );
             // A real down/up click still dispatches exactly once; stray up cannot.
             SendMessageW(hwnd, WM_LBUTTONUP, None, Some(pos(20, 10)));
             assert!(calls.lock().unwrap().is_empty());
@@ -1041,7 +1244,12 @@ mod tests {
             let dx = -(GetSystemMetrics(SM_CXDRAG).max(1) + 30);
             let dy = -(GetSystemMetrics(SM_CYDRAG).max(1) + 30);
             SendMessageW(hwnd, WM_LBUTTONDOWN, None, Some(pos(20, 10)));
-            SendMessageW(hwnd, WM_MOUSEMOVE, Some(WPARAM(1)), Some(pos(20 + dx, 10 + dy)));
+            SendMessageW(
+                hwnd,
+                WM_MOUSEMOVE,
+                Some(WPARAM(1)),
+                Some(pos(20 + dx, 10 + dy)),
+            );
             let saved = window.ui.lock().unwrap().position.unwrap();
             assert_eq!((saved.x, saved.y), (rect.left + dx, rect.top + dy));
             // Window moved beneath the mouse; release uses the new client origin.
@@ -1156,10 +1364,15 @@ mod tests {
 
     #[test]
     fn mode_cell_and_hover_use_the_jade_palette() {
-        use windows::Win32::Graphics::Gdi::{CreateCompatibleBitmap, CreateCompatibleDC, GetPixel, CLR_INVALID};
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleBitmap, CreateCompatibleDC, GetPixel, CLR_INVALID,
+        };
         unsafe fn pixel(frame: &Frame, x: i32, y: i32) -> u32 {
             let (width, height) = (
-                scaled(GRIP_WIDTH + CELL_WIDTH * cell_count(frame.emoji), frame.scale),
+                scaled(
+                    GRIP_WIDTH + CELL_WIDTH * cell_count(frame.emoji),
+                    frame.scale,
+                ),
                 scaled(HEIGHT, frame.scale),
             );
             let screen = GetDC(None);
@@ -1191,14 +1404,23 @@ mod tests {
         // Left part of the mode pill, above the glyph.
         assert_eq!(unsafe { pixel(&base, 16, 6) }, p.accent_soft.colorref());
         // English mode has no jade wash.
-        let english = Frame { chinese: false, ..base };
+        let english = Frame {
+            chinese: false,
+            ..base
+        };
         assert_eq!(unsafe { pixel(&english, 16, 6) }, p.surface.colorref());
         // Hover paints only the cell under the pointer.
-        let hover = Frame { hover: Some(Cell::Shape), ..base };
+        let hover = Frame {
+            hover: Some(Cell::Shape),
+            ..base
+        };
         assert_eq!(unsafe { pixel(&hover, 50, 6) }, p.surface_alt.colorref());
         assert_eq!(unsafe { pixel(&hover, 16, 6) }, p.accent_soft.colorref());
         // Pressed cells keep the jade wash, and dark mode uses its own tokens.
-        let pressed = Frame { pressed: Some(Cell::Punct), ..base };
+        let pressed = Frame {
+            pressed: Some(Cell::Punct),
+            ..base
+        };
         assert_eq!(unsafe { pixel(&pressed, 84, 6) }, p.accent_soft.colorref());
         let dark = Frame { dark: true, ..base };
         assert_eq!(

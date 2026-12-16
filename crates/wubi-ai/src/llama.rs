@@ -6,14 +6,16 @@
 //! returned by value, so they must match the header byte for byte; the layout
 //! tests pin them to offsets measured from the C header with MSVC x64.
 
-use std::ffi::{c_char, c_void, CStr, CString};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows::core::{HSTRING, PCSTR};
 use windows::Win32::Foundation::HMODULE;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
+};
+use windows::core::{HSTRING, PCSTR};
 
 pub type Token = i32;
 pub type Pos = i32;
@@ -157,12 +159,21 @@ api! {
     ggml_backend_dev_name: fn(Ptr) -> *const c_char;
     ggml_backend_dev_description: fn(Ptr) -> *const c_char;
     ggml_backend_dev_type: fn(Ptr) -> i32;
+    ggml_backend_dev_memory: fn(Ptr, *mut usize, *mut usize);
 }
 
-fn symbol(libs: &[HMODULE], name: &'static str) -> Result<unsafe extern "system" fn() -> isize, String> {
+fn symbol(
+    libs: &[HMODULE],
+    name: &'static str,
+) -> Result<unsafe extern "system" fn() -> isize, String> {
     libs.iter()
         .find_map(|&lib| unsafe { GetProcAddress(lib, PCSTR(name.as_ptr())) })
-        .ok_or_else(|| format!("{} not exported by the llama.cpp DLLs", name.trim_end_matches('\0')))
+        .ok_or_else(|| {
+            format!(
+                "{} not exported by the llama.cpp DLLs",
+                name.trim_end_matches('\0')
+            )
+        })
 }
 
 static VERBOSE: AtomicBool = AtomicBool::new(false);
@@ -180,31 +191,34 @@ pub fn set_verbose(on: bool) {
     VERBOSE.store(on, Ordering::Relaxed);
 }
 
-/// The CUDA runtime `ggml-cuda.dll` was built against; cuBLAS has the same
-/// major version.
-const CUDA_RUNTIME: &str = "cudart64_12.dll";
-
-/// Where to find the CUDA runtime: the DLL folder itself (the runtime that
-/// ships with the IME), then installed CUDA 12 toolkits, newest first. A folder
-/// counts only if it really has [`CUDA_RUNTIME`]: `CUDA_PATH` may name a
-/// toolkit of another major version.
+/// Prefer the shipped runtime. CUDA 13 moved its Windows x64 DLLs to bin/x64.
+/// The backend imports versioned filenames, so 12 and 13 can coexist.
 fn cuda_runtime_dirs(dir: &Path) -> Vec<PathBuf> {
     let mut toolkits: Vec<(String, PathBuf)> = std::env::vars_os()
         .filter_map(|(name, value)| {
             let name = name.into_string().ok()?.to_ascii_uppercase();
-            (name == "CUDA_PATH" || name.starts_with("CUDA_PATH_V12_")).then(|| (name, Path::new(&value).join("bin")))
+            (name == "CUDA_PATH"
+                || name.starts_with("CUDA_PATH_V12_")
+                || name.starts_with("CUDA_PATH_V13_"))
+            .then(|| (name, Path::new(&value).join("bin")))
         })
         .collect();
     // CUDA_PATH_V12_10 sorts after CUDA_PATH_V12_9 by minor number.
-    let minor = |name: &str| name.strip_prefix("CUDA_PATH_V12_").and_then(|m| m.parse::<u32>().ok());
+    let minor = |name: &str| {
+        name.rsplit_once('_')
+            .map(|(_, minor)| minor)
+            .and_then(|m| m.parse::<u32>().ok())
+    };
     toolkits.sort_by_key(|(name, _)| std::cmp::Reverse(minor(name)));
     let mut dirs = vec![dir.to_path_buf()];
     for (_, bin) in toolkits {
-        if !dirs.contains(&bin) {
-            dirs.push(bin);
+        for path in [bin.join("x64"), bin] {
+            if !dirs.contains(&path) {
+                dirs.push(path);
+            }
         }
     }
-    dirs.retain(|d| d.join(CUDA_RUNTIME).is_file());
+    dirs.retain(|d| d.join("cudart64_13.dll").is_file() || d.join("cudart64_12.dll").is_file());
     dirs
 }
 
@@ -214,9 +228,10 @@ fn cuda_runtime_dirs(dir: &Path) -> Vec<PathBuf> {
 pub fn load(dir: &Path) -> Result<&'static Api, String> {
     // Backend DLLs (ggml-cuda.dll) resolve their own dependencies such as
     // cudart64_12.dll through the normal search order, so put the DLL folder
-    // and a CUDA 12 runtime on this process's PATH first. Without a runtime
+    // and CUDA runtime directories on this process's PATH first. Without a runtime
     // ggml-cuda.dll fails to load and ggml falls back to the CPU backend.
-    let mut path = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect::<Vec<_>>();
+    let mut path =
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect::<Vec<_>>();
     let mut front = cuda_runtime_dirs(dir);
     if !front.contains(&dir.to_path_buf()) {
         front.insert(0, dir.to_path_buf());
@@ -230,15 +245,22 @@ pub fn load(dir: &Path) -> Result<&'static Api, String> {
     let mut libs = Vec::new();
     for name in ["ggml-base.dll", "ggml.dll", "llama.dll"] {
         let file = dir.join(name);
-        let lib = unsafe { LoadLibraryExW(&HSTRING::from(file.as_os_str()), None, LOAD_WITH_ALTERED_SEARCH_PATH) }
-            .map_err(|e| format!("cannot load {}: {e}", file.display()))?;
+        let lib = unsafe {
+            LoadLibraryExW(
+                &HSTRING::from(file.as_os_str()),
+                None,
+                LOAD_WITH_ALTERED_SEARCH_PATH,
+            )
+        }
+        .map_err(|e| format!("cannot load {}: {e}", file.display()))?;
         libs.push(lib);
     }
     let api: &'static Api = Box::leak(Box::new(Api::resolve(&libs)?));
     unsafe {
         (api.llama_log_set)(Some(log_sink), std::ptr::null_mut());
         if (api.ggml_backend_reg_count)() == 0 {
-            let dir = CString::new(dir.to_string_lossy().as_bytes()).map_err(|_| "bad DLL folder".to_string())?;
+            let dir = CString::new(dir.to_string_lossy().as_bytes())
+                .map_err(|_| "bad DLL folder".to_string())?;
             (api.ggml_backend_load_all_from_path)(dir.as_ptr());
         }
         (api.llama_backend_init)();
@@ -248,11 +270,21 @@ pub fn load(dir: &Path) -> Result<&'static Api, String> {
 
 /// The devices ggml registered, as `(name, description, is_cpu)`.
 pub fn devices(api: &Api) -> Vec<(String, String, bool)> {
-    let text = |p: *const c_char| if p.is_null() { String::new() } else { unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned() };
+    let text = |p: *const c_char| {
+        if p.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+        }
+    };
     (0..unsafe { (api.ggml_backend_dev_count)() })
         .map(|i| unsafe {
             let dev = (api.ggml_backend_dev_get)(i);
-            (text((api.ggml_backend_dev_name)(dev)), text((api.ggml_backend_dev_description)(dev)), (api.ggml_backend_dev_type)(dev) == DEVICE_CPU)
+            (
+                text((api.ggml_backend_dev_name)(dev)),
+                text((api.ggml_backend_dev_description)(dev)),
+                (api.ggml_backend_dev_type)(dev) == DEVICE_CPU,
+            )
         })
         .collect()
 }
@@ -267,11 +299,16 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("wubi-ai-cuda-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         assert!(!cuda_runtime_dirs(&dir).contains(&dir));
-        std::fs::write(dir.join(CUDA_RUNTIME), b"").unwrap();
-        let dirs = cuda_runtime_dirs(&dir);
+        for runtime in ["cudart64_12.dll", "cudart64_13.dll"] {
+            std::fs::write(dir.join(runtime), b"").unwrap();
+            let dirs = cuda_runtime_dirs(&dir);
+            assert_eq!(dirs.first(), Some(&dir));
+            assert!(dirs.iter().all(|d| d == &dir
+                || d.ends_with("bin")
+                || (d.ends_with("bin/x64") && d.join("cudart64_13.dll").is_file())));
+            std::fs::remove_file(dir.join(runtime)).unwrap();
+        }
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(dirs.first(), Some(&dir));
-        assert!(dirs.iter().all(|d| d == &dir || d.ends_with("bin")));
     }
 
     // Offsets printed by target/re/llama_sizes.c compiled against llama.h v1.1.1.

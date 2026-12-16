@@ -5,6 +5,7 @@
 
 #![windows_subsystem = "windows"]
 
+mod command_editor;
 mod editor;
 mod icon;
 mod theme;
@@ -13,17 +14,21 @@ mod user_tables;
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
+use theme::ThemeMode;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetDC, GetDeviceCaps, GetMonitorInfoW, GetSysColorBrush, InvalidateRect, MonitorFromWindow,
-    ReleaseDC, SetBkColor, SetBkMode, SetTextColor, COLOR_WINDOW, HDC, HFONT, LOGPIXELSY, MONITORINFO,
+    DrawTextW, GetDC, GetDeviceCaps, GetMonitorInfoW, GetSysColorBrush, InvalidateRect,
+    MonitorFromWindow, ReleaseDC, SelectObject, SetBkColor, SetBkMode, SetTextColor, COLOR_WINDOW,
+    DT_CALCRECT, DT_NOPREFIX, DT_WORDBREAK, HDC, HFONT, LOGPIXELSY, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, OPAQUE, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
-    RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+    RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD, REG_SZ, RRF_RT_REG_DWORD,
+    RRF_RT_REG_SZ,
 };
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
@@ -32,38 +37,40 @@ use windows::Win32::UI::Controls::Dialogs::{
 use windows::Win32::UI::Controls::{
     InitCommonControlsEx, SetScrollInfo, BST_CHECKED, BST_UNCHECKED, DRAWITEMSTRUCT, HKCOMB_A,
     HKCOMB_NONE, HKCOMB_S, HKCOMB_SA, HKM_GETHOTKEY, HKM_SETHOTKEY, HKM_SETRULES, HOTKEYF_ALT,
-    HOTKEYF_CONTROL, HOTKEYF_SHIFT, HOTKEY_CLASSW, ICC_HOTKEY_CLASS, INITCOMMONCONTROLSEX,
-    ODS_DISABLED, ODS_FOCUS, ODS_SELECTED,
+    HOTKEYF_CONTROL, HOTKEYF_SHIFT, HOTKEY_CLASSW, ICC_HOTKEY_CLASS, ICC_TAB_CLASSES,
+    INITCOMMONCONTROLSEX, NMHDR, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, TCIF_TEXT, TCITEMW,
+    TCM_ADJUSTRECT, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE, TCS_MULTILINE,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_SHIFT, VK_TAB,
+};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRect, CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW,
-    GetAncestor, GetClassNameW, GetClientRect, GetDlgCtrlID, GetDlgItem, GetMessageW, GetScrollInfo,
+    AdjustWindowRect, CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetAncestor,
+    GetClassNameW, GetClientRect, GetDlgCtrlID, GetDlgItem, GetMessageW, GetScrollInfo,
     GetSystemMetrics, GetWindowRect, IsDialogMessageW, LoadCursorW, MessageBoxW, PostQuitMessage,
     RegisterClassExW, SendMessageW, SetForegroundWindow, SetProcessDPIAware, SetWindowPos,
-    ShowWindow, UnregisterClassW, SetWindowTextW, TranslateMessage, BM_GETCHECK, BM_SETCHECK,
-    BN_CLICKED, BS_AUTOCHECKBOX, BS_OWNERDRAW, EN_CHANGE,
-    ES_AUTOHSCROLL, ES_READONLY, WM_CTLCOLORBTN, GA_PARENT, GET_ANCESTOR_FLAGS,
-    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WS_BORDER, CBN_SELCHANGE,
-    CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_GETDROPPEDSTATE, CB_SETCURSEL, CW_USEDEFAULT,
-    HMENU, IDC_ARROW, IDOK, MB_ICONINFORMATION,
-    MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_OKCANCEL, MSG, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP,
-    SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLBAR_COMMAND,
-    SCROLLINFO, SIF_DISABLENOSCROLL, SIF_PAGE, SIF_POS, SIF_RANGE, SIF_TRACKPOS, SM_CXSCREEN,
-    SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOW, WHEEL_DELTA,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND,
-    WM_MOUSEWHEEL, WM_NEXTDLGCTL, WM_PAINT, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED,
-    WM_VSCROLL, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    SetWindowTextW, ShowWindow, TranslateMessage, UnregisterClassW, BM_GETCHECK, BM_SETCHECK,
+    BN_CLICKED, BS_AUTOCHECKBOX, BS_OWNERDRAW, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING,
+    CB_GETCURSEL, CB_GETDROPPEDSTATE, CB_SETCURSEL, CW_USEDEFAULT, EN_CHANGE, ES_AUTOHSCROLL,
+    ES_READONLY, GA_PARENT, GET_ANCESTOR_FLAGS, HMENU, HWND_TOP, IDC_ARROW, IDOK,
+    MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_OKCANCEL, MSG, SB_BOTTOM,
+    SB_HORZ, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK,
+    SB_TOP, SB_VERT, SCROLLBAR_COMMAND, SCROLLINFO, SIF_DISABLENOSCROLL, SIF_PAGE, SIF_POS,
+    SIF_RANGE, SIF_TRACKPOS, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WHEEL_DELTA, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND,
+    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_DRAWITEM, WM_ERASEBKGND, WM_HSCROLL, WM_KEYDOWN, WM_MOUSEWHEEL, WM_NEXTDLGCTL, WM_NOTIFY,
+    WM_PAINT, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED, WM_VSCROLL, WNDCLASSEXW,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CONTROLPARENT,
+    WS_HSCROLL, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
+use wubi_ai_proto::{ErrorCode, Response};
 use wubi_ime_core::config::{
-    valid_hotkey, Config, AI_MODEL_PATH, DEFAULT_AI_MODEL, HOTKEY_ALT, HOTKEY_CTRL, HOTKEY_SHIFT, KEY,
-    MAX_CANDIDATES_LIMIT, MIN_CANDIDATES,
+    valid_hotkey, Config, AI_MODEL_PATH, DEFAULT_AI_MODEL, HOTKEY_ALT, HOTKEY_CTRL, HOTKEY_SHIFT,
+    KEY, MAX_CANDIDATES_LIMIT, MIN_CANDIDATES,
 };
 use wubi_ime_core::{CandidateOrder, EnterAction};
-use wubi_ai_proto::{ErrorCode, Response};
-use theme::ThemeMode;
 const ID_ORDER: i32 = 117;
 const ID_FIFTH: i32 = 118;
 const ID_GROUP: i32 = 119;
@@ -82,6 +89,19 @@ const ID_AI_TRANSLATE_KEY: i32 = 131;
 const ID_AI_HOTKEY_ENABLE: i32 = 132;
 const ID_AI_CPU_ONLY: i32 = 133;
 const ID_AI_RELEASE: i32 = 134;
+const ID_AI_COMMANDS: i32 = 135;
+const ID_AI_GENERAL_MODEL: i32 = 136;
+const ID_AI_GENERAL_BROWSE: i32 = 137;
+const AI_GENERAL_MODEL_PATH: &str = "AiGeneralModelPath";
+const AI_OCR_MODEL_PATH: &str = "AiOcrModelPath";
+const AI_OCR_PROJECTOR_PATH: &str = "AiOcrProjectorPath";
+const ID_AI_OCR_MODEL: i32 = 138;
+const ID_AI_OCR_MODEL_BROWSE: i32 = 139;
+const ID_AI_OCR_PROJECTOR: i32 = 140;
+const ID_AI_OCR_PROJECTOR_BROWSE: i32 = 141;
+const ID_SCREEN_OCR: i32 = 142;
+const ID_SCREEN_TRANSLATE: i32 = 143;
+const ID_SCREEN_TABLE: i32 = 144;
 
 const CLASS_NAME: PCWSTR = w!("WubiReplicaSettings");
 const TITLE: &str = "牧龙五笔 设置";
@@ -108,30 +128,24 @@ const ID_TABLE_MANAGE: i32 = 116;
 const ID_MUTED: i32 = 160;
 const ID_HINT: i32 = 161;
 
-/// Persistent left navigation. `ID_NAV_BASE + index` is the category button.
-const ID_NAV_BASE: i32 = 301;
+const ID_TABS: i32 = 301;
+const ID_VIEWPORT: i32 = 302;
 const ID_THEME: i32 = 307;
-const NAV_SECTIONS: [&str; 6] = ["常规", "按键", "外观", "词语联想", "AI 功能", "码表与还原"];
+const SECTIONS: [&str; 8] = ["常规", "按键", "外观", "词语联想", "AI 功能", "AI 指令", "截图识别", "码表与还原"];
 
-/// Layout at 96 DPI: a 208 px navigation rail plus a 656 px page.
-const NAV_WIDTH: i32 = 208;
+/// Logical pixels; the viewport scrolls only the selected category on small screens.
 const VIEW_WIDTH: i32 = 656;
-const WIDTH: i32 = NAV_WIDTH + VIEW_WIDTH;
-const PAGE_MARGIN: i32 = 24;
+const WIDTH: i32 = VIEW_WIDTH + 48;
+const PAGE_MARGIN: i32 = 12;
 const CARD_WIDTH: i32 = VIEW_WIDTH - 2 * PAGE_MARGIN;
-const CARD_PAD: i32 = 24;
-const CARD_X: i32 = NAV_WIDTH + PAGE_MARGIN;
+const CARD_PAD: i32 = 18;
+const CARD_X: i32 = PAGE_MARGIN;
 const INNER_X: i32 = CARD_X + CARD_PAD;
 const INNER_WIDTH: i32 = CARD_WIDTH - 2 * CARD_PAD;
-const PAGE_TOP: i32 = 22;
-const CARD_GAP: i32 = 14;
+const PAGE_TOP: i32 = 12;
 const CARD_HEADER: i32 = 54;
 const CARD_BOTTOM: i32 = 18;
 const COMBO_WIDTH: i32 = 220;
-const NAV_PAD: i32 = 14;
-const NAV_TOP: i32 = 96;
-const NAV_ITEM_HEIGHT: i32 = 42;
-const NAV_ITEM_GAP: i32 = 5;
 
 /// `SS_RIGHT` from winuser.h; the bindings omit this static style.
 const SS_RIGHT_STYLE: i32 = 0x0000_0002;
@@ -151,6 +165,8 @@ struct Child {
     x: i32,
     y: i32,
     height: i32,
+    width: i32,
+    section: usize,
     /// Placed with `WS_TABSTOP`, in layout order.
     tab: bool,
 }
@@ -179,22 +195,28 @@ struct Page {
     /// Card geometry in physical pixels.
     card_x: i32,
     card_width: i32,
+    width: i32,
+    x_offset: i32,
 }
 
 #[derive(Default)]
-struct NavState {
-    buttons: Vec<HWND>,
+struct TabState {
+    tab: HWND,
+    viewport: HWND,
     theme: HWND,
+    scale: f32,
 }
 
 thread_local! {
     static CONFIG: RefCell<Config> = RefCell::new(Config::default());
     static PAGE: RefCell<Page> = RefCell::new(Page::default());
-    static NAV: RefCell<NavState> = RefCell::new(NavState::default());
+    static TABS: RefCell<TabState> = RefCell::new(TabState::default());
     static FOCUS: Cell<isize> = const { Cell::new(0) };
     static ACTIVE: Cell<usize> = const { Cell::new(0) };
     static THEME_MODE: Cell<ThemeMode> = const { Cell::new(ThemeMode::System) };
-    static BRAND_ICON: Cell<isize> = const { Cell::new(0) };
+    // UI notification tests capture saves in memory, never in the user's registry.
+    #[cfg(test)]
+    static TEST_SAVES: RefCell<Vec<Config>> = const { RefCell::new(Vec::new()) };
 }
 
 fn read_dword(name: &str) -> Option<u32> {
@@ -271,23 +293,38 @@ fn model_path() -> String {
 /// Config hotkey (`HOTKEY_*` | VK) to the hot key control's value.
 fn to_hotkey_control(key: u32) -> usize {
     let mut mods = 0;
-    if key & HOTKEY_CTRL != 0 { mods |= HOTKEYF_CONTROL; }
-    if key & HOTKEY_SHIFT != 0 { mods |= HOTKEYF_SHIFT; }
-    if key & HOTKEY_ALT != 0 { mods |= HOTKEYF_ALT; }
+    if key & HOTKEY_CTRL != 0 {
+        mods |= HOTKEYF_CONTROL;
+    }
+    if key & HOTKEY_SHIFT != 0 {
+        mods |= HOTKEYF_SHIFT;
+    }
+    if key & HOTKEY_ALT != 0 {
+        mods |= HOTKEYF_ALT;
+    }
     ((key & 0xFF) | mods << 8) as usize
 }
 
 fn from_hotkey_control(value: usize) -> u32 {
     let (vk, mods) = (value as u32 & 0xFF, (value as u32 >> 8) & 0xFF);
     let mut key = vk;
-    if mods & HOTKEYF_CONTROL != 0 { key |= HOTKEY_CTRL; }
-    if mods & HOTKEYF_SHIFT != 0 { key |= HOTKEY_SHIFT; }
-    if mods & HOTKEYF_ALT != 0 { key |= HOTKEY_ALT; }
+    if mods & HOTKEYF_CONTROL != 0 {
+        key |= HOTKEY_CTRL;
+    }
+    if mods & HOTKEYF_SHIFT != 0 {
+        key |= HOTKEY_SHIFT;
+    }
+    if mods & HOTKEYF_ALT != 0 {
+        key |= HOTKEY_ALT;
+    }
     key
 }
 
 fn exe_dir() -> PathBuf {
-    std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)).unwrap_or_default()
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from))
+        .unwrap_or_default()
 }
 
 /// One line on the installed AI parts, the model file and the compute mode.
@@ -296,7 +333,11 @@ fn ai_state(model: &str, cpu_only: bool) -> String {
     if !dir.join("wubi-ai.exe").is_file() {
         return "未安装 AI 组件".into();
     }
-    let model = if std::path::Path::new(model).is_file() { "模型文件可用" } else { "找不到模型文件" };
+    let model = if std::path::Path::new(model).is_file() {
+        "模型文件可用"
+    } else {
+        "找不到模型文件"
+    };
     let gpu = if cpu_only {
         "纯 CPU 模式"
     } else if dir.join("ggml-cuda.dll").is_file() && dir.join("cudart64_12.dll").is_file() {
@@ -313,7 +354,11 @@ fn ensure_ai_running(enabled: bool) {
     if !enabled {
         return;
     }
-    let running = wubi_ai_proto::win::call(wubi_ai_proto::Request::Ping, std::time::Duration::from_secs(2)).is_ok();
+    let running = wubi_ai_proto::win::call(
+        wubi_ai_proto::Request::Ping,
+        std::time::Duration::from_secs(2),
+    )
+    .is_ok();
     let exe = exe_dir().join("wubi-ai.exe");
     if !running && exe.is_file() {
         let _ = std::process::Command::new(exe).spawn();
@@ -328,9 +373,10 @@ fn release_model(hwnd: HWND) {
         std::time::Duration::from_secs(10),
     ) {
         Ok(Response::Released { .. }) => ("已释放模型内存和显存。下次翻译时重新加载。", false),
-        Ok(Response::Error { code: ErrorCode::Busy | ErrorCode::Loading, .. }) => {
-            ("正在翻译或加载模型，请稍后再试。", true)
-        }
+        Ok(Response::Error {
+            code: ErrorCode::Busy | ErrorCode::Loading,
+            ..
+        }) => ("正在翻译或加载模型，请稍后再试。", true),
         Ok(Response::Error { .. }) => ("释放失败，请稍后重试。", true),
         Ok(_) => ("本地翻译服务返回了意外响应，请重启后重试。", true),
         Err(_) => ("本地翻译服务未运行，没有可释放的模型。", false),
@@ -341,13 +387,24 @@ fn release_model(hwnd: HWND) {
             Some(hwnd),
             &HSTRING::from(text),
             &HSTRING::from(TITLE),
-            MB_OK | if warning { MB_ICONWARNING } else { MB_ICONINFORMATION },
+            MB_OK
+                | if warning {
+                    MB_ICONWARNING
+                } else {
+                    MB_ICONINFORMATION
+                },
         );
     }
 }
 
 /// Writes every option; false when any value could not be written.
 fn save(config: &Config) -> bool {
+    #[cfg(test)]
+    {
+        TEST_SAVES.with(|saves| saves.borrow_mut().push(config.clone()));
+        true
+    }
+    #[cfg(not(test))]
     config.values().into_iter().all(|(name, value)| unsafe {
         RegSetKeyValueW(
             HKEY_CURRENT_USER,
@@ -433,12 +490,18 @@ impl Layout {
         // control how tall it really is on the page.
         let mut rect = RECT::default();
         let _ = unsafe { GetWindowRect(hwnd, &mut rect) };
-        let height = if rect.bottom > rect.top { rect.bottom - rect.top } else { self.px(height) };
+        let height = if rect.bottom > rect.top {
+            rect.bottom - rect.top
+        } else {
+            self.px(height)
+        };
         self.children.push(Child {
             hwnd,
             x: self.px(x),
             y: self.px(y),
             height,
+            width: self.px(width),
+            section: self.anchor,
             tab: style.0 & WS_TABSTOP.0 != 0,
         });
         hwnd
@@ -446,9 +509,7 @@ impl Layout {
 
     /// Opens a rounded group card with a section title and an optional hint.
     fn begin_card(&mut self, title: &str, hint: &str, anchor: usize) {
-        if !self.cards.is_empty() {
-            self.y += CARD_GAP;
-        }
+        self.y = PAGE_TOP;
         self.card_top = self.y;
         self.anchor = anchor;
         self.control(
@@ -474,21 +535,44 @@ impl Layout {
 
     fn end_card(&mut self) {
         let height = self.y - self.card_top + CARD_BOTTOM;
-        self.cards.push(Card { y: self.card_top, height, anchor: self.anchor });
+        self.cards.push(Card {
+            y: self.px(self.card_top),
+            height: self.px(height),
+            anchor: self.anchor,
+        });
         self.y = self.card_top + height;
     }
 
     /// A muted explanatory line inside the current card.
     fn label(&mut self, text: &str) {
+        // Use the actual font to wrap explanatory text instead of truncating it.
+        let mut measured = RECT {
+            right: self.px(INNER_WIDTH),
+            ..Default::default()
+        };
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let dc = GetDC(Some(self.parent));
+            let old = SelectObject(dc, self.fonts.small.into());
+            DrawTextW(
+                dc,
+                &mut wide,
+                &mut measured,
+                DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
+            );
+            SelectObject(dc, old);
+            ReleaseDC(Some(self.parent), dc);
+        }
+        let height = ((measured.bottom as f32 / self.scale).ceil() as i32).max(18);
         self.control(
             w!("STATIC"),
             text,
             WINDOW_STYLE(0),
             ID_MUTED,
-            (INNER_X, self.y, INNER_WIDTH, 18),
+            (INNER_X, self.y, INNER_WIDTH, height),
             self.fonts.small,
         );
-        self.y += 20;
+        self.y += height + 4;
     }
 
     fn check(&mut self, id: i32, text: &str) {
@@ -556,8 +640,12 @@ impl Layout {
         );
         let invalid = HKCOMB_NONE | HKCOMB_S | HKCOMB_A | HKCOMB_SA;
         unsafe {
-            SendMessageW(control, HKM_SETRULES, Some(WPARAM(invalid as usize)),
-                Some(LPARAM(HOTKEYF_CONTROL as isize)));
+            SendMessageW(
+                control,
+                HKM_SETRULES,
+                Some(WPARAM(invalid as usize)),
+                Some(LPARAM(HOTKEYF_CONTROL as isize)),
+            );
         }
         self.y += 40;
     }
@@ -592,7 +680,7 @@ unsafe extern "system" fn wheel_to_page(
 
 fn page_height(hwnd: HWND) -> i32 {
     let mut rect = RECT::default();
-    let _ = unsafe { GetClientRect(hwnd, &mut rect) };
+    let _ = unsafe { GetClientRect(viewport(hwnd), &mut rect) };
     rect.bottom.max(0)
 }
 
@@ -620,7 +708,7 @@ fn update_scrollbar(hwnd: HWND) -> i32 {
         nPos: offset,
         ..Default::default()
     };
-    let _ = unsafe { SetScrollInfo(hwnd, SB_VERT, &info, true) };
+    let _ = unsafe { SetScrollInfo(viewport(hwnd), SB_VERT, &info, true) };
     offset
 }
 
@@ -633,12 +721,16 @@ fn scroll_to(hwnd: HWND, target: i32) {
             return false;
         }
         page.offset = target;
-        for child in &page.children {
+        for child in page
+            .children
+            .iter()
+            .filter(|child| child.section == ACTIVE.with(Cell::get))
+        {
             let _ = unsafe {
                 SetWindowPos(
                     child.hwnd,
                     None,
-                    child.x,
+                    child.x - page.x_offset,
                     child.y - target,
                     0,
                     0,
@@ -654,59 +746,149 @@ fn scroll_to(hwnd: HWND, target: i32) {
         nPos: target,
         ..Default::default()
     };
-    let _ = unsafe { SetScrollInfo(hwnd, SB_VERT, &info, true) };
+    let _ = unsafe { SetScrollInfo(viewport(hwnd), SB_VERT, &info, true) };
     if moved {
         // Only the uncovered strip needs erasing; WS_CLIPCHILDREN keeps the
         // controls themselves from being painted over.
-        let _ = unsafe { InvalidateRect(Some(hwnd), None, true) };
+        let _ = unsafe { InvalidateRect(Some(viewport(hwnd)), None, true) };
     }
-    update_active(hwnd);
 }
 
-/// The section whose card is under the top of the viewport. Keeping this in
-/// sync with the scroll position makes the rail a real location indicator.
-fn update_active(hwnd: HWND) {
-    let (cards, offset) = PAGE.with(|page| {
-        let page = page.borrow();
-        (page.cards.clone(), page.offset)
-    });
-    if cards.is_empty() {
+fn viewport(hwnd: HWND) -> HWND {
+    let page = TABS.with(|tabs| tabs.borrow().viewport);
+    if page.is_invalid() {
+        hwnd
+    } else {
+        page
+    }
+}
+
+/// Retain controls: switching categories cannot lose state or send setting changes.
+/// Hidden categories never enter the focus walk.
+fn select_section(hwnd: HWND, index: usize) {
+    if index >= SECTIONS.len() {
         return;
     }
-    let threshold = offset + ui::metrics(hwnd).px(52);
-    let active = cards
-        .iter()
-        .rposition(|card| card.y <= threshold)
-        .map(|index| cards[index].anchor)
-        .unwrap_or(0);
-    let previous = ACTIVE.with(|slot| slot.replace(active));
-    if previous != active {
-        NAV.with(|nav| {
-            for button in &nav.borrow().buttons {
-                ui::invalidate(*button);
-            }
-        });
+    let (children, content) = PAGE.with(|page| {
+        let mut page = page.borrow_mut();
+        let Some(card) = page.cards.get(index).copied() else {
+            return (Vec::new(), 0);
+        };
+        page.content = card.y + card.height + page.margin;
+        page.offset = 0;
+        page.x_offset = 0;
+        (page.children.clone(), page.content)
+    });
+    if content == 0 {
+        return;
     }
+    ACTIVE.with(|active| active.set(index));
+    let tab = TABS.with(|tabs| tabs.borrow().tab);
+    unsafe {
+        if SendMessageW(tab, TCM_GETCURSEL, None, None).0 != index as isize {
+            SendMessageW(tab, TCM_SETCURSEL, Some(WPARAM(index)), None);
+        }
+    }
+    let focus = unsafe { GetFocus() };
+    if children
+        .iter()
+        .any(|child| child.hwnd == focus && child.section != index)
+    {
+        let _ = unsafe { SetFocus(Some(tab)) };
+    }
+    for child in children {
+        unsafe {
+            if child.section == index {
+                let _ = SetWindowPos(
+                    child.hwnd,
+                    None,
+                    child.x,
+                    child.y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let _ = ShowWindow(
+                child.hwnd,
+                if child.section == index {
+                    SW_SHOW
+                } else {
+                    SW_HIDE
+                },
+            );
+        }
+    }
+    update_scrollbar(hwnd);
+    scroll_horizontal(hwnd, 0);
+    FOCUS.with(|focus| focus.set(0));
+    ui::invalidate(viewport(hwnd));
 }
 
-/// Jump to one navigation category; the selected row is updated even when the
-/// page is already at (or clamped before) the requested position.
-fn scroll_to_section(hwnd: HWND, index: usize) {
-    let target = PAGE.with(|page| {
-        page.borrow()
-            .cards
-            .get(index)
-            .map(|card| card.y - ui::metrics(hwnd).px(8))
+fn scroll_horizontal(hwnd: HWND, target: i32) {
+    let host = viewport(hwnd);
+    let mut rect = RECT::default();
+    let _ = unsafe { GetClientRect(host, &mut rect) };
+    let (children, offset, width) = PAGE.with(|page| {
+        let page = page.borrow();
+        (page.children.clone(), page.offset, page.width)
     });
-    if let Some(target) = target {
-        scroll_to(hwnd, target);
-        ACTIVE.with(|slot| slot.set(index));
-        NAV.with(|nav| {
-            for button in &nav.borrow().buttons {
-                ui::invalidate(*button);
-            }
-        });
+    let target = target.clamp(0, (width - rect.right).max(0));
+    PAGE.with(|page| page.borrow_mut().x_offset = target);
+    let info = SCROLLINFO {
+        cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+        fMask: SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL,
+        nMax: width.max(1) - 1,
+        nPage: rect.right.max(0) as u32,
+        nPos: target,
+        ..Default::default()
+    };
+    unsafe {
+        SetScrollInfo(host, SB_HORZ, &info, true);
     }
+    for child in children
+        .iter()
+        .filter(|child| child.section == ACTIVE.with(Cell::get))
+    {
+        let _ = unsafe {
+            SetWindowPos(
+                child.hwnd,
+                None,
+                child.x - target,
+                child.y - offset,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+    }
+    ui::invalidate(host);
+}
+
+fn on_hscroll(hwnd: HWND, code: SCROLLBAR_COMMAND) {
+    let offset = PAGE.with(|page| page.borrow().x_offset);
+    let line = PAGE.with(|page| page.borrow().line).max(1);
+    let mut rect = RECT::default();
+    let _ = unsafe { GetClientRect(viewport(hwnd), &mut rect) };
+    let target = match code {
+        c if c == SB_LINEUP => offset - line,
+        c if c == SB_LINEDOWN => offset + line,
+        c if c == SB_PAGEUP => offset - rect.right,
+        c if c == SB_PAGEDOWN => offset + rect.right,
+        c if c == SB_TOP => 0,
+        c if c == SB_BOTTOM => i32::MAX,
+        c if c == SB_THUMBTRACK || c == SB_THUMBPOSITION => {
+            let mut info = SCROLLINFO {
+                cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                fMask: SIF_TRACKPOS,
+                ..Default::default()
+            };
+            let _ = unsafe { GetScrollInfo(viewport(hwnd), SB_HORZ, &mut info) };
+            info.nTrackPos
+        }
+        _ => return,
+    };
+    scroll_horizontal(hwnd, target);
 }
 
 fn scroll_by(hwnd: HWND, delta: i32) {
@@ -741,7 +923,7 @@ fn on_vscroll(hwnd: HWND, code: SCROLLBAR_COMMAND) {
                 fMask: SIF_TRACKPOS,
                 ..Default::default()
             };
-            let _ = unsafe { GetScrollInfo(hwnd, SB_VERT, &mut info) };
+            let _ = unsafe { GetScrollInfo(viewport(hwnd), SB_VERT, &mut info) };
             scroll_to(hwnd, info.nTrackPos);
         }
         _ => {}
@@ -753,7 +935,10 @@ fn reveal(hwnd: HWND, child: HWND) {
     let (found, offset, margin) = PAGE.with(|page| {
         let page = page.borrow();
         (
-            page.children.iter().copied().find(|c| c.hwnd == child),
+            page.children
+                .iter()
+                .copied()
+                .find(|c| c.hwnd == child && c.section == ACTIVE.with(Cell::get)),
             page.offset,
             page.margin,
         )
@@ -761,6 +946,16 @@ fn reveal(hwnd: HWND, child: HWND) {
     let Some(child) = found else {
         return;
     };
+    let mut rect = RECT::default();
+    let _ = unsafe { GetClientRect(viewport(hwnd), &mut rect) };
+    let x = PAGE.with(|page| page.borrow().x_offset);
+    // An oversized field cannot fit both edges. Prefer its label/left edge;
+    // the horizontal scrollbar still exposes the rest without focus oscillation.
+    if child.width + 2 * margin > rect.right || child.x < x {
+        scroll_horizontal(hwnd, child.x - margin);
+    } else if child.x + child.width > x + rect.right {
+        scroll_horizontal(hwnd, child.x + child.width - rect.right + margin);
+    }
     let top = child.y - offset;
     let bottom = top + child.height;
     let page = page_height(hwnd);
@@ -785,7 +980,7 @@ fn reveal_focused(hwnd: HWND) {
     if previous == focus.0 as isize {
         return;
     }
-    if unsafe { GetAncestor(focus, GA_PARENT) } != hwnd {
+    if unsafe { GetAncestor(focus, GA_PARENT) } != viewport(hwnd) {
         return;
     }
     reveal(hwnd, focus);
@@ -799,24 +994,50 @@ fn page_tab_stops() -> Vec<HWND> {
         page.borrow()
             .children
             .iter()
-            .filter(|child| child.tab)
+            .filter(|child| child.tab && child.section == ACTIVE.with(Cell::get))
             .map(|child| child.hwnd)
             .collect()
     })
 }
 
-/// The rail comes first in the keyboard order, then the page fields.
+/// The native tab, the selected page's fields, then the persistent theme button.
 fn tab_stops() -> Vec<HWND> {
-    let mut stops = NAV.with(|nav| {
-        let nav = nav.borrow();
-        let mut stops = nav.buttons.clone();
-        if !nav.theme.is_invalid() {
-            stops.push(nav.theme);
-        }
-        stops
-    });
+    let (tab, theme) = TABS.with(|tabs| (tabs.borrow().tab, tabs.borrow().theme));
+    let mut stops = vec![tab];
     stops.extend(page_tab_stops());
+    stops.push(theme);
+    stops.retain(|stop| !stop.is_invalid());
     stops
+}
+
+/// Handle main-window Tab only; native arrows and editor navigation remain native.
+fn settings_key(hwnd: HWND, msg: &MSG) -> bool {
+    if msg.message != WM_KEYDOWN || msg.wParam.0 != VK_TAB.0 as usize {
+        return false;
+    }
+    let forward = unsafe { GetKeyState(VK_SHIFT.0 as i32) } >= 0;
+    let control = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+    navigate_tab(hwnd, forward, control);
+    true
+}
+
+fn navigate_tab(hwnd: HWND, forward: bool, control: bool) {
+    if control {
+        let current = ACTIVE.with(Cell::get);
+        let next = (current + if forward { 1 } else { SECTIONS.len() - 1 }) % SECTIONS.len();
+        select_section(hwnd, next);
+        let tab = TABS.with(|tabs| tabs.borrow().tab);
+        let _ = unsafe { SetFocus(Some(tab)) };
+    } else {
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_NEXTDLGCTL,
+                Some(WPARAM((!forward) as usize)),
+                Some(LPARAM(0)),
+            );
+        }
+    }
 }
 
 /// The next (or previous) stop, wrapping at both ends. A control that is not a
@@ -837,7 +1058,9 @@ fn next_tab_stop(focus: HWND, forward: bool) -> Option<HWND> {
 }
 
 fn item(hwnd: HWND, id: i32) -> HWND {
-    unsafe { GetDlgItem(Some(hwnd), id) }.unwrap_or_default()
+    unsafe { GetDlgItem(Some(hwnd), id) }
+        .or_else(|_| unsafe { GetDlgItem(Some(viewport(hwnd)), id) })
+        .unwrap_or_default()
 }
 
 fn checked(hwnd: HWND, id: i32) -> bool {
@@ -871,8 +1094,16 @@ fn select(hwnd: HWND, id: i32, index: usize) {
 /// Microsoft shows one auto-finalize option whose value belongs to the
 /// selected input mode.
 fn auto_finalize(config: &Config) -> usize {
-    let enabled = if config.pinyin_mix { config.auto_finalize_for_mix } else { config.auto_finalize };
-    if !enabled { 2 } else { config.always_commit as usize }
+    let enabled = if config.pinyin_mix {
+        config.auto_finalize_for_mix
+    } else {
+        config.auto_finalize
+    };
+    if !enabled {
+        2
+    } else {
+        config.always_commit as usize
+    }
 }
 
 fn show_config(hwnd: HWND, config: &Config) {
@@ -912,8 +1143,12 @@ fn show_config(hwnd: HWND, config: &Config) {
     set_checked(hwnd, ID_AI_CPU_ONLY, config.ai_cpu_only);
     set_checked(hwnd, ID_AI_HOTKEY_ENABLE, config.ai_hotkey_enabled);
     unsafe {
-        SendMessageW(item(hwnd, ID_AI_TRANSLATE_KEY), HKM_SETHOTKEY,
-            Some(WPARAM(to_hotkey_control(config.ai_translate_key))), None);
+        SendMessageW(
+            item(hwnd, ID_AI_TRANSLATE_KEY),
+            HKM_SETHOTKEY,
+            Some(WPARAM(to_hotkey_control(config.ai_translate_key))),
+            None,
+        );
     }
     show_model(hwnd, &model_path(), config.ai_cpu_only);
 }
@@ -921,7 +1156,10 @@ fn show_config(hwnd: HWND, config: &Config) {
 fn show_model(hwnd: HWND, model: &str, cpu_only: bool) {
     unsafe {
         let _ = SetWindowTextW(item(hwnd, ID_AI_MODEL), &HSTRING::from(model));
-        let _ = SetWindowTextW(item(hwnd, ID_AI_STATE), &HSTRING::from(ai_state(model, cpu_only)));
+        let _ = SetWindowTextW(
+            item(hwnd, ID_AI_STATE),
+            &HSTRING::from(ai_state(model, cpu_only)),
+        );
     }
 }
 
@@ -936,19 +1174,44 @@ fn build(hwnd: HWND) -> i32 {
             1.0
         }
     };
-    ui::set_dark(current_mode().is_dark(ui::system_is_dark()));
+    build_at_scale(hwnd, scale)
+}
+
+fn build_at_scale(hwnd: HWND, scale: f32) -> i32 {
+    ui::set_dark(false);
     let fonts = ui::Fonts::for_scale(scale);
-    create_navigation(hwnd, scale, fonts);
-    let mut ui = Layout::new(hwnd, scale, fonts);
+    create_tabs(hwnd, scale, fonts);
+    let mut ui = Layout::new(viewport(hwnd), scale, fonts);
 
     ui.begin_card("常规", "输入模式、候选与上屏", 0);
     ui.combo(ID_DEFAULT_MODE, "选择输入法默认模式", &["中文", "英语"]);
     ui.combo(ID_INPUT_MODE, "选择输入模式", &["五笔输入", "五笔拼音混输"]);
-    ui.combo(ID_ORDER, "候选排序", &["五笔优先", "拼音优先", "按使用频率"]);
-    ui.combo(ID_AUTO_FINALIZE, "四码自动上屏", &["五笔唯一码自动上屏", "始终上屏首个五笔候选", "从不自动上屏"]);
-    for (i, (id, label)) in [(ID_FIFTH, "第五码顶屏"), (ID_GROUP, "五笔拼音分组"), (ID_DEDUP, "候选去重")].into_iter().enumerate() {
-        ui.control(w!("BUTTON"), label, WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
-            id, (INNER_X + i as i32 * 170, ui.y, 165, 24), ui.fonts.body);
+    ui.combo(
+        ID_ORDER,
+        "候选排序",
+        &["五笔优先", "拼音优先", "按使用频率"],
+    );
+    ui.combo(
+        ID_AUTO_FINALIZE,
+        "四码自动上屏",
+        &["五笔唯一码自动上屏", "始终上屏首个五笔候选", "从不自动上屏"],
+    );
+    for (i, (id, label)) in [
+        (ID_FIFTH, "第五码顶屏"),
+        (ID_GROUP, "五笔拼音分组"),
+        (ID_DEDUP, "候选去重"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ui.control(
+            w!("BUTTON"),
+            label,
+            WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
+            id,
+            (INNER_X + i as i32 * 170, ui.y, 165, 24),
+            ui.fonts.body,
+        );
     }
     ui.y += 30;
     ui.combo(
@@ -996,22 +1259,54 @@ fn build(hwnd: HWND) -> i32 {
     ui.y += 30;
     ui.check(ID_ASSOCIATION_SINGLE, "单字上屏后也显示联想");
     ui.combo(ID_ASSOCIATION_SIZE, "联想候选数", &counts);
-    ui.button(ID_ASSOCIATION_CLEAR, "清除联想学习记录…", (INNER_X, ui.y, 180, 32));
+    ui.button(
+        ID_ASSOCIATION_CLEAR,
+        "清除联想学习记录…",
+        (INNER_X, ui.y, 180, 32),
+    );
     ui.y += 42;
     ui.end_card();
 
     ui.begin_card("AI 功能", "本机运行，不联网", 4);
-    ui.control(w!("BUTTON"), "启用 AI 划词翻译", WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
-        ID_AI_ENABLE, (INNER_X, ui.y, 240, 24), ui.fonts.body);
-    ui.control(w!("BUTTON"), "启用翻译快捷键", WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
-        ID_AI_HOTKEY_ENABLE, (INNER_X + 250, ui.y, 220, 24), ui.fonts.body);
+    ui.control(
+        w!("BUTTON"),
+        "启用 AI 划词助手",
+        WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
+        ID_AI_ENABLE,
+        (INNER_X, ui.y, 240, 24),
+        ui.fonts.body,
+    );
+    ui.control(
+        w!("BUTTON"),
+        "启用翻译快捷键",
+        WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
+        ID_AI_HOTKEY_ENABLE,
+        (INNER_X + 250, ui.y, 220, 24),
+        ui.fonts.body,
+    );
     ui.y += 30;
-    ui.control(w!("BUTTON"), "仅使用 CPU（不占用显存，较慢）", WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
-        ID_AI_CPU_ONLY, (INNER_X, ui.y, 330, 24), ui.fonts.body);
-    ui.button(ID_AI_RELEASE, "释放模型内存", (INNER_X + 340, ui.y - 2, 160, 30));
+    ui.control(
+        w!("BUTTON"),
+        "仅使用 CPU（不占用显存，较慢）",
+        WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
+        ID_AI_CPU_ONLY,
+        (INNER_X, ui.y, 330, 24),
+        ui.fonts.body,
+    );
+    ui.button(
+        ID_AI_RELEASE,
+        "释放模型内存",
+        (INNER_X + 340, ui.y - 2, 160, 30),
+    );
     ui.y += 36;
-    ui.control(w!("STATIC"), "模型文件", WINDOW_STYLE(0), 0,
-        (INNER_X, ui.y + 4, 80, 22), ui.fonts.body);
+    ui.control(
+        w!("STATIC"),
+        "翻译模型",
+        WINDOW_STYLE(0),
+        0,
+        (INNER_X, ui.y + 4, 80, 22),
+        ui.fonts.body,
+    );
     ui.control(
         w!("EDIT"),
         "",
@@ -1020,23 +1315,78 @@ fn build(hwnd: HWND) -> i32 {
         (INNER_X + 80, ui.y, INNER_WIDTH - 80 - 90, 28),
         ui.fonts.body,
     );
-    ui.button(ID_AI_BROWSE, "浏览…", (INNER_X + INNER_WIDTH - 80, ui.y, 80, 28));
+    ui.button(
+        ID_AI_BROWSE,
+        "浏览…",
+        (INNER_X + INNER_WIDTH - 80, ui.y, 80, 28),
+    );
     ui.y += 38;
-    ui.control(w!("STATIC"), "", WINDOW_STYLE(0), ID_AI_STATE,
-        (INNER_X, ui.y, INNER_WIDTH, 20), ui.fonts.small);
+    ui.control(
+        w!("STATIC"),
+        "",
+        WINDOW_STYLE(0),
+        ID_AI_STATE,
+        (INNER_X, ui.y, INNER_WIDTH, 20),
+        ui.fonts.small,
+    );
     ui.y += 26;
     ui.hotkey(ID_AI_TRANSLATE_KEY, "翻译选中文字");
-    ui.label("选中文字后点击“翻译”或按快捷键，预览译文后可复制或替换。");
+    ui.label("选中文字后点翻译或指令；快捷键仅翻译。结果可复制，不自动替换。");
     ui.label("总显存 ≥ 8 GB 且空闲充足时预加载并常驻；其他按需加载。");
-    ui.label("按需加载的模型空闲 60 秒释放；手动释放后到下次翻译才加载。");
+    ui.label("按需加载的模型空闲 60 秒释放；手动释放后下次使用时加载。");
     ui.end_card();
 
-    ui.begin_card("码表与还原", "数据只保存在本机", 5);
+    ui.begin_card("AI 指令", "通用文本处理", 5);
+    ui.label("为纠错、润色、摘要等指令选择通用 Qwen3 GGUF 模型，并管理提示词模板。");
+    ui.control(
+        w!("STATIC"), "通用模型", WINDOW_STYLE(0), 0,
+        (INNER_X, ui.y + 4, 80, 22), ui.fonts.body,
+    );
+    ui.control(
+        w!("EDIT"), "", WINDOW_STYLE((ES_AUTOHSCROLL | ES_READONLY) as u32) | WS_BORDER | WS_TABSTOP,
+        ID_AI_GENERAL_MODEL, (INNER_X + 80, ui.y, INNER_WIDTH - 80 - 90, 28), ui.fonts.body,
+    );
+    ui.button(ID_AI_GENERAL_BROWSE, "浏览…", (INNER_X + INNER_WIDTH - 80, ui.y, 80, 28));
+    ui.y += 42;
+    ui.button(ID_AI_COMMANDS, "管理 AI 指令…", (INNER_X, ui.y, 160, 32));
+    ui.y += 42;
+    ui.label("模板必须包含一个 {{text}} 占位符；导入时会先完整校验，不会部分覆盖。");
+    ui.end_card();
+
+    ui.begin_card("截图识别", "浅色原生截图工具", 6);
+    ui.label("为截图识字选择视觉 GGUF 模型及对应的 projector GGUF 文件。");
+    for (label, edit_id, browse_id) in [
+        ("识字模型", ID_AI_OCR_MODEL, ID_AI_OCR_MODEL_BROWSE),
+        ("Projector", ID_AI_OCR_PROJECTOR, ID_AI_OCR_PROJECTOR_BROWSE),
+    ] {
+        ui.control(w!("STATIC"), label, WINDOW_STYLE(0), 0,
+            (INNER_X, ui.y + 4, 80, 22), ui.fonts.body);
+        ui.control(w!("EDIT"), "", WINDOW_STYLE((ES_AUTOHSCROLL | ES_READONLY) as u32) | WS_BORDER | WS_TABSTOP,
+            edit_id, (INNER_X + 80, ui.y, INNER_WIDTH - 80 - 90, 28), ui.fonts.body);
+        ui.button(browse_id, "浏览…", (INNER_X + INNER_WIDTH - 80, ui.y, 80, 28));
+        ui.y += 38;
+    }
+    ui.button(ID_SCREEN_OCR, "识字", (INNER_X, ui.y, 110, 32));
+    ui.button(ID_SCREEN_TRANSLATE, "翻译", (INNER_X + 120, ui.y, 110, 32));
+    ui.button(ID_SCREEN_TABLE, "表格", (INNER_X + 240, ui.y, 110, 32));
+    ui.y += 42;
+    ui.label("翻译需先在“AI 功能”中开启 AI 服务；启动截图时设置窗口会最小化。");
+    ui.end_card();
+
+    ui.begin_card("码表与还原", "数据只保存在本机", 7);
     ui.label("用户码表：%APPDATA%\\WubiIME\\user_dict.yaml（系统码表只读）");
     ui.button(ID_TABLE_MANAGE, "管理词条…", (INNER_X, ui.y, 110, 32));
     ui.button(ID_TABLE_BACKUP, "备份码表…", (INNER_X + 120, ui.y, 105, 32));
-    ui.button(ID_TABLE_RESTORE, "恢复码表…", (INNER_X + 235, ui.y, 105, 32));
-    ui.button(ID_TABLE_RESET, "清空用户码表", (INNER_X + 350, ui.y, 130, 32));
+    ui.button(
+        ID_TABLE_RESTORE,
+        "恢复码表…",
+        (INNER_X + 235, ui.y, 105, 32),
+    );
+    ui.button(
+        ID_TABLE_RESET,
+        "清空用户码表",
+        (INNER_X + 350, ui.y, 130, 32),
+    );
     ui.y += 44;
     ui.label("备份包含用户码表和联想学习数据；恢复前会校验并保留原文件。旧版纯码表备份仍可恢复。");
     ui.y += 8;
@@ -1046,9 +1396,36 @@ fn build(hwnd: HWND) -> i32 {
     ui.label("更改后，回到正在打字的程序即可生效。");
     ui.end_card();
 
+    // The settings shell has no editable text. Keep focus changes between
+    // tabs and native controls out of IME composition. This applies only to
+    // existing children, not the separate dictionary editor or file picker.
+    unsafe {
+        use windows::Win32::UI::Input::Ime::{ImmAssociateContextEx, HIMC, IACE_CHILDREN};
+        let _ = ImmAssociateContextEx(hwnd, HIMC::default(), IACE_CHILDREN);
+    }
     let initial = CONFIG.with(|config| config.borrow().clone());
     show_config(hwnd, &initial);
-    let content = ui.px(ui.y);
+    unsafe {
+        let _ = SetWindowTextW(
+            item(hwnd, ID_AI_GENERAL_MODEL),
+            &HSTRING::from(read_string(AI_GENERAL_MODEL_PATH).unwrap_or_default()),
+        );
+        let _ = SetWindowTextW(
+            item(hwnd, ID_AI_OCR_MODEL),
+            &HSTRING::from(read_string(AI_OCR_MODEL_PATH).unwrap_or_default()),
+        );
+        let _ = SetWindowTextW(
+            item(hwnd, ID_AI_OCR_PROJECTOR),
+            &HSTRING::from(read_string(AI_OCR_PROJECTOR_PATH).unwrap_or_default()),
+        );
+    }
+    let content = ui
+        .cards
+        .iter()
+        .map(|card| card.y + card.height)
+        .max()
+        .unwrap_or(0)
+        + ui.px(PAGE_MARGIN);
     let line = ui.px(64);
     let margin = ui.px(10);
     let card_x = ui.px(CARD_X);
@@ -1065,97 +1442,207 @@ fn build(hwnd: HWND) -> i32 {
         page.margin = margin;
         page.card_x = card_x;
         page.card_width = card_width;
+        page.width = (VIEW_WIDTH as f32 * scale).round() as i32;
+        page.x_offset = 0;
     });
     update_theme_text(hwnd);
-    update_theme_button(hwnd);
+    layout_tabs(hwnd);
+    select_section(hwnd, 0);
     update_native_controls(hwnd);
-    content
+    content + (110.0 * scale).round() as i32
 }
 
-/// Creates the persistent navigation rail. It is outside the scrolling page,
-/// so every category stays one click (and a few Tab presses) away.
-fn create_navigation(hwnd: HWND, scale: f32, fonts: ui::Fonts) {
-    let px = |value: i32| (value as f32 * scale).round() as i32;
-    let mut buttons = Vec::new();
-    for (index, title) in NAV_SECTIONS.iter().enumerate() {
-        let button = unsafe {
-            CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                w!("BUTTON"),
-                &HSTRING::from(*title),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
-                px(NAV_PAD),
-                px(NAV_TOP + index as i32 * (NAV_ITEM_HEIGHT + NAV_ITEM_GAP)),
-                px(NAV_WIDTH - 2 * NAV_PAD),
-                px(NAV_ITEM_HEIGHT),
-                Some(hwnd),
-                Some(HMENU((ID_NAV_BASE + index as i32) as isize as *mut c_void)),
-                None,
-                None,
-            )
-        }
-        .unwrap_or_default();
-        unsafe {
-            SendMessageW(button, WM_SETFONT, Some(WPARAM(fonts.body.0 as usize)), Some(LPARAM(1)));
-            let _ = SetWindowSubclass(button, Some(wheel_to_page), 1, 0);
-        }
-        buttons.push(button);
-    }
-    let theme = unsafe {
-        CreateWindowExW(
+/// SysTabControl32 owns native selection, arrow navigation and accessibility.
+/// A sibling viewport clips scrolled controls below the tab header and above the footer.
+fn create_tabs(hwnd: HWND, scale: f32, fonts: ui::Fonts) {
+    unsafe {
+        let tab = CreateWindowExW(
             WINDOW_EX_STYLE(0),
-            w!("BUTTON"),
-            &HSTRING::from(current_mode().footer_label()),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
-            px(NAV_PAD),
-            px(NAV_TOP + 7 * (NAV_ITEM_HEIGHT + NAV_ITEM_GAP)),
-            px(NAV_WIDTH - 2 * NAV_PAD),
-            px(36),
+            w!("SysTabControl32"),
+            w!(""),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | WINDOW_STYLE(TCS_MULTILINE),
+            0,
+            0,
+            0,
+            0,
             Some(hwnd),
-            Some(HMENU(ID_THEME as isize as *mut c_void)),
+            Some(HMENU(ID_TABS as *mut c_void)),
             None,
             None,
         )
+        .expect("create native settings tabs");
+        SendMessageW(
+            tab,
+            WM_SETFONT,
+            Some(WPARAM(fonts.body.0 as usize)),
+            Some(LPARAM(1)),
+        );
+        for (index, title) in SECTIONS.iter().enumerate() {
+            let mut text: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+            let item = TCITEMW {
+                mask: TCIF_TEXT,
+                pszText: windows::core::PWSTR(text.as_mut_ptr()),
+                ..Default::default()
+            };
+            SendMessageW(
+                tab,
+                TCM_INSERTITEMW,
+                Some(WPARAM(index)),
+                Some(LPARAM(&item as *const _ as isize)),
+            );
+        }
+        let page = CreateWindowExW(
+            WS_EX_CONTROLPARENT,
+            w!("STATIC"),
+            w!(""),
+            WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_VSCROLL | WS_HSCROLL,
+            0,
+            0,
+            0,
+            0,
+            Some(hwnd),
+            Some(HMENU(ID_VIEWPORT as *mut c_void)),
+            None,
+            None,
+        )
+        .expect("create settings viewport");
+        assert!(SetWindowSubclass(page, Some(page_proc), 1, 0).as_bool());
+        let theme = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("BUTTON"),
+            &HSTRING::from(ime_theme_label()),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_OWNERDRAW as u32),
+            0,
+            0,
+            0,
+            0,
+            Some(hwnd),
+            Some(HMENU(ID_THEME as *mut c_void)),
+            None,
+            None,
+        )
+        .expect("create theme button");
+        SendMessageW(
+            theme,
+            WM_SETFONT,
+            Some(WPARAM(fonts.body.0 as usize)),
+            Some(LPARAM(1)),
+        );
+        TABS.with(|tabs| {
+            *tabs.borrow_mut() = TabState {
+                tab,
+                viewport: page,
+                theme,
+                scale,
+            }
+        });
     }
-    .unwrap_or_default();
-    unsafe {
-        SendMessageW(theme, WM_SETFONT, Some(WPARAM(fonts.body.0 as usize)), Some(LPARAM(1)));
-        let _ = SetWindowSubclass(theme, Some(wheel_to_page), 1, 0);
-    }
-    NAV.with(|nav| {
-        let mut nav = nav.borrow_mut();
-        nav.buttons = buttons;
-        nav.theme = theme;
-    });
-    update_theme_button(hwnd);
 }
 
-fn update_theme_button(hwnd: HWND) {
-    let scale = ui::metrics(hwnd).scale();
-    let px = |value: i32| (value as f32 * scale).round() as i32;
-    let mut rect = RECT::default();
-    let _ = unsafe { GetClientRect(hwnd, &mut rect) };
-    let height = px(36);
-    let below = px(NAV_TOP + 7 * (NAV_ITEM_HEIGHT + NAV_ITEM_GAP));
-    let y = (rect.bottom - height - px(16)).max(below);
-    let theme = NAV.with(|nav| nav.borrow().theme);
-    if !theme.is_invalid() {
-        let _ = unsafe {
-            SetWindowPos(
-                theme,
-                None,
-                px(NAV_PAD),
-                y,
-                px(NAV_WIDTH - 2 * NAV_PAD),
-                height,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            )
-        };
+fn layout_tabs(hwnd: HWND) {
+    let (tab, page, theme, scale) = TABS.with(|tabs| {
+        let tabs = tabs.borrow();
+        (tabs.tab, tabs.viewport, tabs.theme, tabs.scale)
+    });
+    if tab.is_invalid() {
+        return;
     }
+    let px = |value: i32| (value as f32 * scale).round() as i32;
+    let mut client = RECT::default();
+    let _ = unsafe { GetClientRect(hwnd, &mut client) };
+    let gap = px(8);
+    let width = (client.right - 2 * gap).max(1);
+    let height = (client.bottom - px(52) - gap).max(1);
+    let mut display = RECT {
+        right: width,
+        bottom: height,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = SetWindowPos(
+            tab,
+            None,
+            gap,
+            gap,
+            width,
+            height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        SendMessageW(
+            tab,
+            TCM_ADJUSTRECT,
+            Some(WPARAM(0)),
+            Some(LPARAM(&mut display as *mut _ as isize)),
+        );
+        let _ = SetWindowPos(
+            page,
+            Some(HWND_TOP),
+            gap + display.left,
+            gap + display.top,
+            (display.right - display.left).max(1),
+            (display.bottom - display.top).max(1),
+            SWP_NOACTIVATE,
+        );
+        let _ = SetWindowPos(
+            theme,
+            None,
+            gap,
+            (client.bottom - px(44)).max(0),
+            px(200).min(width),
+            px(36),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    let x = PAGE.with(|page| page.borrow().x_offset);
+    scroll_horizontal(hwnd, x);
+    update_scrollbar(hwnd);
+    let y = PAGE.with(|page| page.borrow().offset);
+    scroll_to(hwnd, y);
+}
+
+unsafe extern "system" fn page_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    match msg {
+        WM_COMMAND | WM_NOTIFY | WM_DRAWITEM | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN
+        | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_NEXTDLGCTL => SendMessageW(
+            GetAncestor(hwnd, GA_PARENT),
+            msg,
+            Some(wparam),
+            Some(lparam),
+        ),
+        WM_PAINT => {
+            paint(hwnd);
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_MOUSEWHEEL => {
+            on_wheel(hwnd, ((wparam.0 >> 16) as u16 as i16) as i32);
+            LRESULT(0)
+        }
+        WM_VSCROLL => {
+            on_vscroll(hwnd, SCROLLBAR_COMMAND((wparam.0 & 0xffff) as i32));
+            LRESULT(0)
+        }
+        WM_HSCROLL => {
+            on_hscroll(hwnd, SCROLLBAR_COMMAND((wparam.0 & 0xffff) as i32));
+            LRESULT(0)
+        }
+        _ => DefSubclassProc(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn ime_theme_label() -> String {
+    format!("输入法{}", current_mode().footer_label())
 }
 
 fn update_theme_text(hwnd: HWND) {
-    let text = current_mode().footer_label();
+    let text = ime_theme_label();
     unsafe {
         let _ = SetWindowTextW(item(hwnd, ID_THEME), &HSTRING::from(text));
     }
@@ -1167,10 +1654,11 @@ fn current_mode() -> ThemeMode {
 }
 
 fn apply_theme(hwnd: HWND) {
-    ui::set_dark(current_mode().is_dark(ui::system_is_dark()));
+    ui::set_dark(false);
     update_native_controls(hwnd);
     ui::invalidate(hwnd);
     ui::invalidate_children(hwnd);
+    ui::invalidate_children(viewport(hwnd));
 }
 
 /// Native check boxes keep their keyboard and BM_GETCHECK semantics, but the
@@ -1178,10 +1666,22 @@ fn apply_theme(hwnd: HWND) {
 /// classic control, whose text and background honour `WM_CTLCOLORBTN`.
 fn update_native_controls(hwnd: HWND) {
     for id in [
-        ID_FIFTH, ID_GROUP, ID_DEDUP, ID_PINYIN_CAND_CODE, ID_WUBI_CAND_PINYIN,
-        ID_DIGIT_PUNCT, ID_PUNCT_KEY, ID_SHAPE_KEY, ID_EMOJI, ID_ASSOCIATION,
-        ID_ASSOCIATION_CHAIN, ID_ASSOCIATION_LEARN, ID_ASSOCIATION_SINGLE, ID_AI_ENABLE,
-        ID_AI_HOTKEY_ENABLE, ID_AI_CPU_ONLY,
+        ID_FIFTH,
+        ID_GROUP,
+        ID_DEDUP,
+        ID_PINYIN_CAND_CODE,
+        ID_WUBI_CAND_PINYIN,
+        ID_DIGIT_PUNCT,
+        ID_PUNCT_KEY,
+        ID_SHAPE_KEY,
+        ID_EMOJI,
+        ID_ASSOCIATION,
+        ID_ASSOCIATION_CHAIN,
+        ID_ASSOCIATION_LEARN,
+        ID_ASSOCIATION_SINGLE,
+        ID_AI_ENABLE,
+        ID_AI_HOTKEY_ENABLE,
+        ID_AI_CPU_ONLY,
     ] {
         let control = item(hwnd, id);
         if !control.is_invalid() {
@@ -1238,7 +1738,9 @@ fn choose_model(hwnd: HWND) {
     let current: Vec<u16> = model_path().encode_utf16().collect();
     let n = current.len().min(buffer.len() - 1);
     buffer[..n].copy_from_slice(&current[..n]);
-    let mut filter: Vec<u16> = "GGUF 模型 (*.gguf)\0*.gguf\0所有文件\0*.*\0\0".encode_utf16().collect();
+    let mut filter: Vec<u16> = "GGUF 模型 (*.gguf)\0*.gguf\0所有文件\0*.*\0\0"
+        .encode_utf16()
+        .collect();
     let mut dialog = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: hwnd,
@@ -1255,12 +1757,101 @@ fn choose_model(hwnd: HWND) {
     let path = String::from_utf16_lossy(&buffer[..len]);
     if !save_string(AI_MODEL_PATH, &path) {
         unsafe {
-            MessageBoxW(Some(hwnd), &HSTRING::from("无法保存设置。"), &HSTRING::from(TITLE), MB_OK | MB_ICONWARNING);
+            MessageBoxW(
+                Some(hwnd),
+                &HSTRING::from("无法保存设置。"),
+                &HSTRING::from(TITLE),
+                MB_OK | MB_ICONWARNING,
+            );
         }
         return;
     }
     show_model(hwnd, &path, CONFIG.with(|c| c.borrow().ai_cpu_only));
     ensure_ai_running(CONFIG.with(|c| c.borrow().ai_enabled));
+}
+
+fn choose_ocr_file(hwnd: HWND, value_name: &str, control_id: i32, description: &str) {
+    let mut buffer = [0u16; 32768];
+    if let Some(current) = read_string(value_name) {
+        let wide: Vec<u16> = current.encode_utf16().collect();
+        let n = wide.len().min(buffer.len() - 1);
+        buffer[..n].copy_from_slice(&wide[..n]);
+    }
+    let mut filter: Vec<u16> = "GGUF 模型 (*.gguf)\0*.gguf\0所有文件\0*.*\0\0".encode_utf16().collect();
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_mut_ptr()),
+        lpstrFile: windows::core::PWSTR(buffer.as_mut_ptr()),
+        nMaxFile: buffer.len() as u32,
+        Flags: OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST,
+        ..Default::default()
+    };
+    if !unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() {
+        return;
+    }
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    let path = String::from_utf16_lossy(&buffer[..len]);
+    if save_string(value_name, &path) {
+        unsafe { let _ = SetWindowTextW(item(hwnd, control_id), &HSTRING::from(path)); }
+    } else {
+        unsafe { MessageBoxW(Some(hwnd), &HSTRING::from(format!("无法保存{description}路径。")), &HSTRING::from(TITLE), MB_OK | MB_ICONWARNING); }
+    }
+}
+
+fn launch_screen(hwnd: HWND, mode: &str) {
+    if mode == "translate" {
+        let enabled = CONFIG.with(|config| config.borrow().ai_enabled);
+        if !enabled {
+            unsafe { MessageBoxW(Some(hwnd), w!("翻译需要 AI 服务，请先在“AI 功能”中开启 AI。"), &HSTRING::from(TITLE), MB_OK | MB_ICONINFORMATION); }
+            return;
+        }
+        ensure_ai_running(true);
+    }
+    let exe = exe_dir().join("wubi-ai.exe");
+    if !exe.is_file() {
+        unsafe { MessageBoxW(Some(hwnd), w!("未找到同目录下的 wubi-ai.exe。"), &HSTRING::from(TITLE), MB_OK | MB_ICONWARNING); }
+        return;
+    }
+    unsafe { let _ = ShowWindow(hwnd, SW_MINIMIZE); }
+    let result = std::process::Command::new(exe)
+        .args(["--screen", mode])
+        .creation_flags(0x0800_0000)
+        .spawn();
+    if let Err(error) = result {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            MessageBoxW(Some(hwnd), &HSTRING::from(format!("无法启动截图工具：{error}")), &HSTRING::from(TITLE), MB_OK | MB_ICONWARNING);
+        }
+    }
+}
+
+fn choose_general_model(hwnd: HWND) {
+    let mut buffer = [0u16; 32768];
+    if let Some(current) = read_string(AI_GENERAL_MODEL_PATH) {
+        let wide: Vec<u16> = current.encode_utf16().collect();
+        let n = wide.len().min(buffer.len() - 1);
+        buffer[..n].copy_from_slice(&wide[..n]);
+    }
+    let mut filter: Vec<u16> = "Qwen3 GGUF 模型 (*.gguf)\0*.gguf\0所有文件\0*.*\0\0".encode_utf16().collect();
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_mut_ptr()),
+        lpstrFile: windows::core::PWSTR(buffer.as_mut_ptr()),
+        nMaxFile: buffer.len() as u32,
+        Flags: OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST,
+        ..Default::default()
+    };
+    if unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() {
+        let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+        let path = String::from_utf16_lossy(&buffer[..len]);
+        if save_string(AI_GENERAL_MODEL_PATH, &path) {
+            unsafe { let _ = SetWindowTextW(item(hwnd, ID_AI_GENERAL_MODEL), &HSTRING::from(path)); }
+        } else {
+            unsafe { MessageBoxW(Some(hwnd), w!("无法保存通用模型路径。"), &HSTRING::from(TITLE), MB_OK | MB_ICONWARNING); }
+        }
+    }
 }
 
 fn table_action(hwnd: HWND, id: i32) {
@@ -1291,7 +1882,10 @@ fn table_action(hwnd: HWND, id: i32) {
                 }
                 let kept = store.restore(&target, &inspected)?;
                 Ok(match kept {
-                    Some(p) => format!("恢复成功。恢复前的用户数据已保留；原码表位于：\n{}", p.display()),
+                    Some(p) => format!(
+                        "恢复成功。恢复前的用户数据已保留；原码表位于：\n{}",
+                        p.display()
+                    ),
                     None => "恢复成功（此前没有用户码表；联想数据如被替换也已另行保留）。".into(),
                 })
             }
@@ -1355,18 +1949,19 @@ fn clear_association_learning(hwnd: HWND) {
         Err(e) => (e.to_string(), MB_OK | MB_ICONWARNING),
     };
     unsafe {
-        MessageBoxW(Some(hwnd), &HSTRING::from(text), &HSTRING::from(TITLE), flags);
+        MessageBoxW(
+            Some(hwnd),
+            &HSTRING::from(text),
+            &HSTRING::from(TITLE),
+            flags,
+        );
     }
 }
 
 fn on_command(hwnd: HWND, id: i32, code: u32) {
     // SetWindowTextW on the read-only model edit sends synchronous notifications.
     // These are not user edits and must not re-enter the settings store.
-    if id == ID_AI_MODEL || id == ID_AI_STATE {
-        return;
-    }
-    if code == BN_CLICKED && (ID_NAV_BASE..ID_NAV_BASE + NAV_SECTIONS.len() as i32).contains(&id) {
-        scroll_to_section(hwnd, (id - ID_NAV_BASE) as usize);
+    if matches!(id, ID_AI_MODEL | ID_AI_STATE | ID_AI_GENERAL_MODEL | ID_AI_OCR_MODEL | ID_AI_OCR_PROJECTOR) {
         return;
     }
     if code == BN_CLICKED && id == ID_THEME {
@@ -1383,6 +1978,31 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
     }
     if code == BN_CLICKED && id == ID_AI_RELEASE {
         release_model(hwnd);
+        return;
+    }
+    if code == BN_CLICKED && id == ID_AI_GENERAL_BROWSE {
+        choose_general_model(hwnd);
+        return;
+    }
+    if code == BN_CLICKED && id == ID_AI_OCR_MODEL_BROWSE {
+        choose_ocr_file(hwnd, AI_OCR_MODEL_PATH, ID_AI_OCR_MODEL, "识字模型");
+        return;
+    }
+    if code == BN_CLICKED && id == ID_AI_OCR_PROJECTOR_BROWSE {
+        choose_ocr_file(hwnd, AI_OCR_PROJECTOR_PATH, ID_AI_OCR_PROJECTOR, "Projector");
+        return;
+    }
+    if code == BN_CLICKED && matches!(id, ID_SCREEN_OCR | ID_SCREEN_TRANSLATE | ID_SCREEN_TABLE) {
+        let mode = match id {
+            ID_SCREEN_TRANSLATE => "translate",
+            ID_SCREEN_TABLE => "table",
+            _ => "ocr",
+        };
+        launch_screen(hwnd, mode);
+        return;
+    }
+    if code == BN_CLICKED && id == ID_AI_COMMANDS {
+        command_editor::open(hwnd);
         return;
     }
     if code == BN_CLICKED && id == ID_TABLE_MANAGE {
@@ -1403,18 +2023,22 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
                 config.pinyin_mix = selection(hwnd, id) == 1;
                 select(hwnd, ID_AUTO_FINALIZE, auto_finalize(&config));
             }
-            ID_ORDER if picked => config.order = match selection(hwnd, id) {
-                1 => CandidateOrder::PinyinFirst,
-                2 => CandidateOrder::Frequency,
-                _ => CandidateOrder::WubiFirst,
-            },
+            ID_ORDER if picked => {
+                config.order = match selection(hwnd, id) {
+                    1 => CandidateOrder::PinyinFirst,
+                    2 => CandidateOrder::Frequency,
+                    _ => CandidateOrder::WubiFirst,
+                }
+            }
             ID_FIFTH if clicked => config.fifth = checked(hwnd, id),
             ID_GROUP if clicked => config.group = checked(hwnd, id),
             ID_DEDUP if clicked => config.dedup = checked(hwnd, id),
             ID_AUTO_FINALIZE if picked => {
                 let policy = selection(hwnd, id);
                 let on = policy != 2;
-                if on { config.always_commit = policy == 1; }
+                if on {
+                    config.always_commit = policy == 1;
+                }
                 if config.pinyin_mix {
                     config.auto_finalize_for_mix = on;
                 } else {
@@ -1496,8 +2120,7 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
     }
 }
 
-/// Repaints the canvas, the persistent rail and every visible card. Child
-/// controls paint themselves; `WS_CLIPCHILDREN` keeps this pass underneath.
+/// Repaints only the selected category; native controls paint themselves.
 fn paint(hwnd: HWND) {
     let Some(buffer) = ui::Buffer::begin(hwnd) else {
         return;
@@ -1510,25 +2133,23 @@ fn paint_scene(hdc: HDC, rect: RECT, hwnd: HWND) {
     let palette = ui::palette();
     let scale = ui::metrics(hwnd).scale();
     let px = |value: i32| (value as f32 * scale).round() as i32;
-    let fonts = ui::Fonts::for_scale(scale);
-
     ui::fill(hdc, rect, palette.canvas);
-    let rail = RECT { left: 0, top: 0, right: px(NAV_WIDTH), bottom: rect.bottom };
-    ui::fill(hdc, rail, palette.sidebar);
-    ui::brand(
-        hdc,
-        rail,
-        BRAND_ICON.with(Cell::get),
-        "牧龙五笔",
-        "设置",
-        fonts,
-    );
-
+    if hwnd != viewport(hwnd) {
+        return;
+    }
     let (cards, offset, card_x, card_width) = PAGE.with(|page| {
         let page = page.borrow();
-        (page.cards.clone(), page.offset, page.card_x, page.card_width)
+        (
+            page.cards.clone(),
+            page.offset,
+            page.card_x - page.x_offset,
+            page.card_width,
+        )
     });
-    for card in cards {
+    for card in cards
+        .into_iter()
+        .filter(|card| card.anchor == ACTIVE.with(Cell::get))
+    {
         let top = card.y - offset;
         if top >= rect.bottom || top + card.height <= 0 {
             continue;
@@ -1541,7 +2162,6 @@ fn paint_scene(hdc: HDC, rect: RECT, hwnd: HWND) {
         };
         ui::rounded(hdc, card_rect, px(12), palette.surface, palette.border, 1);
     }
-    ui::hairline(hdc, px(NAV_WIDTH) - 1, 0, rect.bottom, palette.border);
 }
 
 fn on_control_color(_msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -1587,21 +2207,16 @@ fn on_draw_item(hwnd: HWND, lparam: LPARAM) {
     let focused = item.itemState.0 & ODS_FOCUS.0 != 0;
     let pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
     let disabled = item.itemState.0 & ODS_DISABLED.0 != 0;
-    if (ID_NAV_BASE..ID_NAV_BASE + NAV_SECTIONS.len() as i32).contains(&id) {
-        let active = ACTIVE.with(Cell::get) == (id - ID_NAV_BASE) as usize;
-        ui::nav_item(item.hDC, button, &text, active, focused, pressed, fonts);
-    } else {
-        ui::push_button(
-            item.hDC,
-            button,
-            &text,
-            button_kind(id),
-            focused,
-            pressed,
-            disabled,
-            fonts,
-        );
-    }
+    ui::push_button(
+        item.hDC,
+        button,
+        &text,
+        button_kind(id),
+        focused,
+        pressed,
+        disabled,
+        fonts,
+    );
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -1611,6 +2226,20 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_NOTIFY => {
+            if lparam.0 != 0 {
+                let notification = &*(lparam.0 as *const NMHDR);
+                let tab = TABS.with(|tabs| tabs.borrow().tab);
+                if notification.hwndFrom == tab && notification.code == TCN_SELCHANGE {
+                    let index = SendMessageW(tab, TCM_GETCURSEL, None, None).0;
+                    if index >= 0 {
+                        select_section(hwnd, index as usize);
+                    }
+                    return LRESULT(0);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as i32;
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
@@ -1645,7 +2274,8 @@ unsafe extern "system" fn wnd_proc(
                 next_tab_stop(unsafe { GetFocus() }, wparam.0 == 0)
             };
             if let Some(target) = target {
-                if unsafe { SetFocus(Some(target)) }.is_ok() {
+                let _ = SetFocus(Some(target));
+                if GetFocus() == target {
                     reveal_focused(hwnd);
                 }
             }
@@ -1656,10 +2286,7 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_SIZE => {
-            update_theme_button(hwnd);
-            update_scrollbar(hwnd);
-            let offset = PAGE.with(|page| page.borrow().offset);
-            scroll_to(hwnd, offset);
+            layout_tabs(hwnd);
             LRESULT(0)
         }
         WM_SETTINGCHANGE | WM_THEMECHANGED => {
@@ -1669,6 +2296,10 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            TABS.with(|tabs| *tabs.borrow_mut() = TabState::default());
+            PAGE.with(|page| *page.borrow_mut() = Page::default());
+            ACTIVE.with(|active| active.set(0));
+            FOCUS.with(|focus| focus.set(0));
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -1676,10 +2307,9 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-/// Fixed-size page with the native vertical scroll bar. `WS_CLIPCHILDREN` keeps
-/// the background repaint from flashing through the controls as they scroll.
+/// A compact native tab shell; scrolling is confined to the category viewport.
 fn window_style() -> WINDOW_STYLE {
-    WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VSCROLL | WS_CLIPCHILDREN
+    WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN
 }
 
 /// Shrinks a window to the work area and keeps it inside, so neither the title
@@ -1687,8 +2317,12 @@ fn window_style() -> WINDOW_STYLE {
 fn fit_to_work_area(work: RECT, current: RECT, width: i32, height: i32) -> (i32, i32, i32, i32) {
     let width = width.min(work.right - work.left).max(1);
     let height = height.min(work.bottom - work.top).max(1);
-    let x = current.left.clamp(work.left, (work.right - width).max(work.left));
-    let y = current.top.clamp(work.top, (work.bottom - height).max(work.top));
+    let x = current
+        .left
+        .clamp(work.left, (work.right - width).max(work.left));
+    let y = current
+        .top
+        .clamp(work.top, (work.bottom - height).max(work.top));
     (x, y, width, height)
 }
 
@@ -1699,9 +2333,8 @@ fn place_on_work_area(hwnd: HWND, width: i32, height: i32) -> (i32, i32, i32, i3
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    let _ = unsafe {
-        GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info)
-    };
+    let _ =
+        unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) };
     let work = info.rcWork;
     let work = if work.right > work.left && work.bottom > work.top {
         work
@@ -1725,36 +2358,73 @@ fn settings_dialog_builds_with_real_notifications() {
     unsafe {
         let controls = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_HOTKEY_CLASS,
+            dwICC: ICC_HOTKEY_CLASS | ICC_TAB_CLASSES,
         };
         assert!(InitCommonControlsEx(&controls).as_bool());
         let name = w!("WubiSettingsDialogTest");
         let module = HINSTANCE(GetModuleHandleW(None).unwrap().0);
         let class = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(wnd_proc), hInstance: module, lpszClassName: name,
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: module,
+            lpszClassName: name,
             ..Default::default()
         };
         assert_ne!(RegisterClassExW(&class), 0);
-        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), name, w!(""), WS_OVERLAPPED | WS_CAPTION,
-            0, 0, 600, 900, None, None, Some(module), None).unwrap();
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            name,
+            w!(""),
+            WS_OVERLAPPED | WS_CAPTION,
+            0,
+            0,
+            600,
+            900,
+            None,
+            None,
+            Some(module),
+            None,
+        )
+        .unwrap();
         assert!(build(hwnd) > 0);
-        let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE);
+        let _ = ShowWindow(
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE,
+        );
+        // Every feature is still built; exactly one category is visible.
         for id in ID_DEFAULT_MODE..=ID_AI_RELEASE {
-            let child = GetDlgItem(Some(hwnd), id).unwrap();
-            assert!(IsWindowVisible(child).as_bool(), "missing control {id}");
+            assert!(!item(hwnd, id).is_invalid(), "missing control {id}");
         }
-        for id in ID_NAV_BASE..=ID_THEME {
-            let child = GetDlgItem(Some(hwnd), id).unwrap();
-            assert!(IsWindowVisible(child).as_bool(), "missing navigation control {id}");
+        for index in 0..SECTIONS.len() {
+            select_section(hwnd, index);
+            PAGE.with(|page| {
+                for child in &page.borrow().children {
+                    assert_eq!(
+                        IsWindowVisible(child.hwnd).as_bool(),
+                        child.section == index
+                    );
+                }
+            });
+        }
+        for id in [ID_TABS, ID_THEME] {
+            assert!(
+                IsWindowVisible(item(hwnd, id)).as_bool(),
+                "missing shell control {id}"
+            );
         }
         // The release button is reachable with Tab, not only by mouse.
         assert_ne!(
             GetWindowLongW(item(hwnd, ID_AI_RELEASE), GWL_STYLE) & WS_TABSTOP.0 as i32,
             0
         );
-        assert_eq!(SendMessageW(item(hwnd, ID_INPUT_MODE), CB_GETCOUNT, None, None).0, 2);
-        assert_eq!(SendMessageW(item(hwnd, ID_ENTER), CB_GETCOUNT, None, None).0, 3);
+        assert_eq!(
+            SendMessageW(item(hwnd, ID_INPUT_MODE), CB_GETCOUNT, None, None).0,
+            2
+        );
+        assert_eq!(
+            SendMessageW(item(hwnd, ID_ENTER), CB_GETCOUNT, None, None).0,
+            3
+        );
         DestroyWindow(hwnd).unwrap();
         UnregisterClassW(name, Some(module)).unwrap();
     }
@@ -1763,10 +2433,20 @@ fn settings_dialog_builds_with_real_notifications() {
 /// A real settings window, smaller than its page, for the scroll tests.
 #[cfg(test)]
 fn open_test_window(name: PCWSTR, width: i32, height: i32) -> (HWND, HINSTANCE) {
+    open_scaled_test_window(name, width, height, None)
+}
+
+#[cfg(test)]
+fn open_scaled_test_window(
+    name: PCWSTR,
+    width: i32,
+    height: i32,
+    scale: Option<f32>,
+) -> (HWND, HINSTANCE) {
     unsafe {
         let controls = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_HOTKEY_CLASS,
+            dwICC: ICC_HOTKEY_CLASS | ICC_TAB_CLASSES,
         };
         assert!(InitCommonControlsEx(&controls).as_bool());
         let module = HINSTANCE(GetModuleHandleW(None).unwrap().0);
@@ -1779,12 +2459,25 @@ fn open_test_window(name: PCWSTR, width: i32, height: i32) -> (HWND, HINSTANCE) 
         };
         assert_ne!(RegisterClassExW(&class), 0);
         let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE(0), name, w!(""), window_style(),
-            0, 0, width, height, None, None, Some(module), None,
+            WINDOW_EX_STYLE(0),
+            name,
+            w!(""),
+            window_style(),
+            0,
+            0,
+            width,
+            height,
+            None,
+            None,
+            Some(module),
+            None,
         )
         .unwrap();
-        assert!(build(hwnd) > 0);
-        let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE);
+        assert!(scale.map_or_else(|| build(hwnd), |scale| build_at_scale(hwnd, scale)) > 0);
+        let _ = ShowWindow(
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE,
+        );
         (hwnd, module)
     }
 }
@@ -1827,33 +2520,45 @@ fn wheel_wparam(delta: i32) -> WPARAM {
 fn a_narrow_screen_window_scrolls_to_the_last_control() {
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongW, GWL_STYLE};
     let name = w!("WubiSettingsScrollTest");
-    let (hwnd, module) = open_test_window(name, 600, 420);
+    let (hwnd, module) = open_test_window(name, 600, 260);
     let content = PAGE.with(|page| page.borrow().content);
     let visible = page_height(hwnd);
     // The page is taller than the window, and the initial size is the small
     // window: what a 125% laptop screen forces.
-    assert!(content > visible + 200, "content {content} vs client {visible}");
+    assert!(content > visible, "content {content} vs client {visible}");
     assert_eq!(scroll_limit(hwnd), content - visible);
     assert_ne!(
-        unsafe { GetWindowLongW(hwnd, GWL_STYLE) } & WS_VSCROLL.0 as i32,
+        unsafe { GetWindowLongW(viewport(hwnd), GWL_STYLE) } & WS_VSCROLL.0 as i32,
         0,
-        "the window must carry a native vertical scroll bar"
+        "the category viewport must carry a native vertical scroll bar"
     );
 
-    let before = screen_top(hwnd, ID_RESTORE);
+    let before = screen_top(hwnd, ID_DIGIT_PUNCT);
     unsafe {
-        SendMessageW(hwnd, WM_VSCROLL, Some(WPARAM(SB_BOTTOM.0 as usize)), Some(LPARAM(0)))
+        SendMessageW(
+            hwnd,
+            WM_VSCROLL,
+            Some(WPARAM(SB_BOTTOM.0 as usize)),
+            Some(LPARAM(0)),
+        )
     };
     let limit = content - visible;
     assert_eq!(PAGE.with(|page| page.borrow().offset), limit);
     assert_eq!(
-        before - screen_top(hwnd, ID_RESTORE),
+        before - screen_top(hwnd, ID_DIGIT_PUNCT),
         limit,
         "the controls must move by exactly one page"
     );
 
     // Everything, including the last line of the page, is inside the client area.
-    let last = PAGE.with(|page| *page.borrow().children.last().unwrap());
+    let last = PAGE.with(|page| {
+        *page
+            .borrow()
+            .children
+            .iter()
+            .rfind(|child| child.section == 0)
+            .unwrap()
+    });
     let top = last.y - limit;
     assert!(top >= 0, "the last control starts above the client area");
     assert!(
@@ -1865,7 +2570,7 @@ fn a_narrow_screen_window_scrolls_to_the_last_control() {
     assert_eq!(PAGE.with(|page| page.borrow().offset), scroll_limit(hwnd));
     // Growing the window clamps the page. The controls must follow that new
     // offset instead of staying at the old scrolled position.
-    let bottom_top = screen_top(hwnd, ID_RESTORE);
+    let bottom_top = screen_top(hwnd, ID_DIGIT_PUNCT);
     unsafe {
         windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
             hwnd,
@@ -1881,24 +2586,30 @@ fn a_narrow_screen_window_scrolls_to_the_last_control() {
         .unwrap();
     }
     let taller_limit = scroll_limit(hwnd);
-    assert!(taller_limit < limit, "the taller window must need less scrolling");
+    assert!(
+        taller_limit < limit,
+        "the taller window must need less scrolling"
+    );
     let moved = limit - taller_limit;
     assert_eq!(
-        screen_top(hwnd, ID_RESTORE) - bottom_top,
+        screen_top(hwnd, ID_DIGIT_PUNCT) - bottom_top,
         moved,
         "controls follow the clamped page offset"
     );
     // The size the window opens with is clamped to this monitor's work area.
     let (.., width, height) = place_on_work_area(hwnd, 560, 100_000);
     assert!(width > 0 && width <= 560);
-    assert!(height > 0 && height < 100_000, "the work area must cap the height");
+    assert!(
+        height > 0 && height < 100_000,
+        "the work area must cap the height"
+    );
     close_test_window(hwnd, name, module);
 }
 
 #[test]
 fn the_wheel_scrolls_the_page_and_not_the_combo_under_it() {
     let name = w!("WubiSettingsWheelTest");
-    let (hwnd, module) = open_test_window(name, 600, 420);
+    let (hwnd, module) = open_test_window(name, 600, 260);
     let combo = item(hwnd, ID_INPUT_MODE);
     select(hwnd, ID_INPUT_MODE, 1);
     let chosen = unsafe { SendMessageW(combo, CB_GETCURSEL, None, None) }.0;
@@ -1907,9 +2618,18 @@ fn the_wheel_scrolls_the_page_and_not_the_combo_under_it() {
     let line = PAGE.with(|page| page.borrow().line);
     assert!(line > 0);
     unsafe {
-        SendMessageW(combo, WM_MOUSEWHEEL, Some(wheel_wparam(-(WHEEL_DELTA as i32))), Some(LPARAM(0)))
+        SendMessageW(
+            combo,
+            WM_MOUSEWHEEL,
+            Some(wheel_wparam(-(WHEEL_DELTA as i32))),
+            Some(LPARAM(0)),
+        )
     };
-    assert_eq!(PAGE.with(|page| page.borrow().offset), line, "one notch is one line");
+    assert_eq!(
+        PAGE.with(|page| page.borrow().offset),
+        line,
+        "one notch is one line"
+    );
     // The combo has focus whenever the pointer is over it; the wheel must not
     // change the value the user picked.
     assert_eq!(
@@ -1923,12 +2643,17 @@ fn the_wheel_scrolls_the_page_and_not_the_combo_under_it() {
         fMask: SIF_POS,
         ..Default::default()
     };
-    let _ = unsafe { GetScrollInfo(hwnd, SB_VERT, &mut info) };
+    let _ = unsafe { GetScrollInfo(viewport(hwnd), SB_VERT, &mut info) };
     assert_eq!(info.nPos, line, "the scroll bar thumb follows the page");
 
     // The wheel over any other control scrolls the page too, and up again.
     unsafe {
-        SendMessageW(item(hwnd, ID_FIFTH), WM_MOUSEWHEEL, Some(wheel_wparam(WHEEL_DELTA as i32)), Some(LPARAM(0)))
+        SendMessageW(
+            item(hwnd, ID_FIFTH),
+            WM_MOUSEWHEEL,
+            Some(wheel_wparam(WHEEL_DELTA as i32)),
+            Some(LPARAM(0)),
+        )
     };
     assert_eq!(PAGE.with(|page| page.borrow().offset), 0);
     close_test_window(hwnd, name, module);
@@ -1937,9 +2662,9 @@ fn the_wheel_scrolls_the_page_and_not_the_combo_under_it() {
 #[test]
 fn a_control_below_the_page_is_scrolled_into_view() {
     let name = w!("WubiSettingsRevealTest");
-    let (hwnd, module) = open_test_window(name, 600, 420);
+    let (hwnd, module) = open_test_window(name, 600, 260);
     let visible = page_height(hwnd);
-    let restore = page_of(item(hwnd, ID_RESTORE));
+    let restore = page_of(item(hwnd, ID_DIGIT_PUNCT));
     assert_eq!(PAGE.with(|page| page.borrow().offset), 0);
     assert!(restore.y > visible, "the button starts below the window");
 
@@ -1968,20 +2693,22 @@ fn a_control_below_the_page_is_scrolled_into_view() {
 }
 
 #[test]
-fn tab_walks_the_rail_and_page_and_wraps_at_both_ends() {
+fn tab_walks_only_the_selected_page_and_wraps_at_both_ends() {
     let name = w!("WubiSettingsTabOrderTest");
     let (hwnd, module) = open_test_window(name, 900, 700);
     let stops = tab_stops();
     assert!(stops.len() > 10, "only {} tab stops", stops.len());
-    for (index, _) in NAV_SECTIONS.iter().enumerate() {
-        assert_eq!(stops[index], item(hwnd, ID_NAV_BASE + index as i32));
-    }
-    assert_eq!(stops[NAV_SECTIONS.len()], item(hwnd, ID_THEME));
-    let first_field = NAV_SECTIONS.len() + 1;
-    assert_eq!(stops[first_field], item(hwnd, ID_DEFAULT_MODE), "Tab starts at the first field");
+    assert_eq!(stops[0], item(hwnd, ID_TABS));
+    assert_eq!(*stops.last().unwrap(), item(hwnd, ID_THEME));
+    let first_field = 1;
+    assert_eq!(
+        stops[first_field],
+        item(hwnd, ID_DEFAULT_MODE),
+        "Tab starts at the first field"
+    );
     assert_eq!(stops[first_field + 1], item(hwnd, ID_INPUT_MODE));
-    assert!(stops.contains(&item(hwnd, ID_AI_RELEASE)));
-    assert!(stops.contains(&item(hwnd, ID_RESTORE)));
+    assert!(!stops.contains(&item(hwnd, ID_AI_RELEASE)));
+    assert!(!stops.contains(&item(hwnd, ID_RESTORE)));
     // Every stop leads to the next one in layout order, and the last wraps
     // back to the first: the page scrolls after the focus, so all are reachable.
     let mut focus = stops[0];
@@ -1990,7 +2717,11 @@ fn tab_walks_the_rail_and_page_and_wraps_at_both_ends() {
         assert_eq!(next, *expected);
         focus = next;
     }
-    assert_eq!(next_tab_stop(focus, true), Some(stops[0]), "Tab wraps to the top");
+    assert_eq!(
+        next_tab_stop(focus, true),
+        Some(stops[0]),
+        "Tab wraps to the top"
+    );
     assert_eq!(
         next_tab_stop(stops[0], false),
         Some(*stops.last().unwrap()),
@@ -2003,61 +2734,86 @@ fn tab_walks_the_rail_and_page_and_wraps_at_both_ends() {
 }
 
 #[test]
-fn navigation_jumps_between_cards_and_never_scrolls_away() {
+fn native_tab_notifications_select_one_category_without_scrolling_the_header() {
+    use windows::Win32::UI::Controls::TCM_GETITEMCOUNT;
+    use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
     let name = w!("WubiSettingsNavigationTest");
-    let (hwnd, module) = open_test_window(name, 900, 700);
+    let (hwnd, module) = open_test_window(name, 700, 300);
+    let tab = item(hwnd, ID_TABS);
+    let mut class = [0u16; 32];
+    let length = unsafe { GetClassNameW(tab, &mut class) } as usize;
+    assert_eq!(
+        String::from_utf16_lossy(&class[..length]),
+        "SysTabControl32"
+    );
+    assert_eq!(
+        unsafe { SendMessageW(tab, TCM_GETITEMCOUNT, None, None) }.0,
+        SECTIONS.len() as isize
+    );
     let cards = PAGE.with(|page| page.borrow().cards.clone());
-    assert_eq!(cards.len(), NAV_SECTIONS.len());
+    assert_eq!(cards.len(), SECTIONS.len());
     for (index, card) in cards.iter().enumerate() {
         assert_eq!(card.anchor, index);
         assert!(card.height > 0);
-        if index > 0 {
-            assert!(card.y > cards[index - 1].y, "cards must stack downward");
+        assert_eq!(
+            card.y, cards[0].y,
+            "categories are separate pages, not stacked cards"
+        );
+    }
+    let header_top = screen_top(hwnd, ID_TABS);
+    let theme_top = screen_top(hwnd, ID_THEME);
+    for index in 0..SECTIONS.len() {
+        unsafe {
+            SendMessageW(tab, TCM_SETCURSEL, Some(WPARAM(index)), None);
+            let notification = NMHDR {
+                hwndFrom: tab,
+                idFrom: ID_TABS as usize,
+                code: TCN_SELCHANGE,
+            };
+            SendMessageW(
+                hwnd,
+                WM_NOTIFY,
+                Some(WPARAM(ID_TABS as usize)),
+                Some(LPARAM(&notification as *const _ as isize)),
+            );
         }
-    }
-    assert_eq!(ACTIVE.with(Cell::get), 0);
-
-    let rail_top = screen_top(hwnd, ID_NAV_BASE + 5);
-    let restore_top = screen_top(hwnd, ID_RESTORE);
-    let last = ID_NAV_BASE + 5;
-    unsafe {
-        SendMessageW(
-            hwnd,
-            WM_COMMAND,
-            Some(WPARAM((last as usize) | ((BN_CLICKED as usize) << 16))),
-            Some(LPARAM(0)),
+        assert_eq!(ACTIVE.with(Cell::get), index);
+        assert_eq!(PAGE.with(|page| page.borrow().offset), 0);
+        let stops = page_tab_stops();
+        PAGE.with(|page| {
+            for child in &page.borrow().children {
+                assert_eq!(
+                    unsafe { IsWindowVisible(child.hwnd) }.as_bool(),
+                    child.section == index
+                );
+                assert_eq!(
+                    stops.contains(&child.hwnd),
+                    child.tab && child.section == index
+                );
+            }
+        });
+        scroll_to(hwnd, i32::MAX);
+        assert_eq!(
+            ACTIVE.with(Cell::get),
+            index,
+            "scrolling must not change category"
         );
+        assert_eq!(screen_top(hwnd, ID_TABS), header_top);
+        assert_eq!(screen_top(hwnd, ID_THEME), theme_top);
     }
-    assert_eq!(ACTIVE.with(Cell::get), 5, "the clicked category becomes active");
-    assert!(PAGE.with(|page| page.borrow().offset) > 0, "the page jumped");
-    assert_eq!(screen_top(hwnd, ID_NAV_BASE + 5), rail_top, "the rail did not scroll");
-    assert!(screen_top(hwnd, ID_RESTORE) < restore_top, "the page did scroll");
-
-    // The wheel over the rail belongs to the page; the rail itself stays put.
-    unsafe {
-        SendMessageW(hwnd, WM_VSCROLL, Some(WPARAM(SB_TOP.0 as usize)), Some(LPARAM(0)));
-        let line = PAGE.with(|page| page.borrow().line);
-        SendMessageW(
-            item(hwnd, ID_NAV_BASE + 5),
-            WM_MOUSEWHEEL,
-            Some(wheel_wparam(-(WHEEL_DELTA as i32))),
-            Some(LPARAM(0)),
-        );
-        assert_eq!(PAGE.with(|page| page.borrow().offset), line);
-    }
-    assert_eq!(screen_top(hwnd, ID_NAV_BASE + 5), rail_top);
     close_test_window(hwnd, name, module);
 }
 
 #[test]
-fn manual_theme_selection_resolves_to_the_matching_palette() {
+fn ime_theme_selection_keeps_settings_light() {
     let name = w!("WubiSettingsThemeTest");
     let (hwnd, module) = open_test_window(name, 900, 700);
     let original = current_mode();
     for mode in ThemeMode::ALL {
         THEME_MODE.with(|slot| slot.set(mode));
         apply_theme(hwnd);
-        assert_eq!(ui::is_dark(), mode.is_dark(ui::system_is_dark()));
+        assert!(!ui::is_dark());
+        assert_eq!(ime_theme_label(), format!("输入法{}", mode.footer_label()));
     }
     THEME_MODE.with(|slot| slot.set(original));
     apply_theme(hwnd);
@@ -2065,7 +2821,7 @@ fn manual_theme_selection_resolves_to_the_matching_palette() {
 }
 
 #[test]
-fn the_painted_scene_uses_canvas_cards_and_a_persistent_rail_in_both_palettes() {
+fn selected_page_stays_light_for_both_ime_palettes() {
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetPixel, SelectObject,
     };
@@ -2079,19 +2835,70 @@ fn the_painted_scene_uses_canvas_cards_and_a_persistent_rail_in_both_palettes() 
     let bitmap = unsafe { CreateCompatibleBitmap(screen, width, height) };
     let old = unsafe { SelectObject(memory, bitmap.into()) };
     let original = current_mode();
-    for (mode, palette) in [(ThemeMode::Light, &theme::LIGHT), (ThemeMode::Dark, &theme::DARK)] {
+    let palette = &theme::LIGHT;
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
         THEME_MODE.with(|slot| slot.set(mode));
         apply_theme(hwnd);
-        paint_scene(memory, RECT { left: 0, top: 0, right: width, bottom: height }, hwnd);
-        let sample = |x: i32, y: i32| unsafe { GetPixel(memory, x, y).0 };
-        assert_eq!(sample(px(6), px(6)), palette.sidebar.colorref(), "rail {mode:?}");
-        assert_eq!(sample(px(244), px(28)), palette.surface.colorref(), "card {mode:?}");
-        assert_eq!(sample(px(214), px(6)), palette.canvas.colorref(), "canvas {mode:?}");
-        assert_eq!(
-            sample(px(NAV_WIDTH) - 1, px(400)),
-            palette.border.colorref(),
-            "rail separator {mode:?}"
+        // Exercise the actual WM_PAINT buffer transfer, not only paint_scene.
+        let page = viewport(hwnd);
+        ui::invalidate(page);
+        unsafe {
+            SendMessageW(page, WM_PAINT, None, None);
+            let dc = GetDC(Some(page));
+            let canvas = GetPixel(dc, px(6), px(6));
+            // WS_CLIPCHILDREN excludes the heading starting at INNER_X.
+            let card = GetPixel(dc, px(CARD_X + CARD_PAD / 2), px(32));
+            ReleaseDC(Some(page), dc);
+            assert_eq!(
+                canvas.0,
+                palette.canvas.colorref(),
+                "presented canvas {mode:?}"
+            );
+            assert_eq!(
+                card.0,
+                palette.surface.colorref(),
+                "presented card {mode:?}"
+            );
+        }
+        paint_scene(
+            memory,
+            RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            },
+            viewport(hwnd),
         );
+        let sample = |x: i32, y: i32| unsafe { GetPixel(memory, x, y).0 };
+        assert_eq!(
+            sample(px(6), px(6)),
+            palette.canvas.colorref(),
+            "canvas {mode:?}"
+        );
+        assert_eq!(
+            sample(px(36), px(32)),
+            palette.surface.colorref(),
+            "card {mode:?}"
+        );
+        // A shorter category must not paint the old page's card underneath it.
+        select_section(hwnd, 1);
+        paint_scene(
+            memory,
+            RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            },
+            viewport(hwnd),
+        );
+        assert_eq!(
+            sample(px(36), px(300)),
+            palette.canvas.colorref(),
+            "inactive card {mode:?}"
+        );
+        select_section(hwnd, 0);
     }
     THEME_MODE.with(|slot| slot.set(original));
     apply_theme(hwnd);
@@ -2105,19 +2912,231 @@ fn the_painted_scene_uses_canvas_cards_and_a_persistent_rail_in_both_palettes() 
 }
 
 #[test]
+fn page_notifications_save_immediately_and_switching_preserves_all_values() {
+    let name = w!("WubiSettingsSaveTest");
+    let (hwnd, module) = open_test_window(name, 720, 600);
+    TEST_SAVES.with(|saves| saves.borrow_mut().clear());
+    let original = CONFIG.with(|config| config.borrow().clone());
+    let mut expected = original.clone();
+    expected.default_english = !original.default_english;
+    select(hwnd, ID_DEFAULT_MODE, expected.default_english as usize);
+    // This is the notification path used by a real combo in the child viewport.
+    unsafe {
+        SendMessageW(
+            viewport(hwnd),
+            WM_COMMAND,
+            Some(WPARAM(
+                ID_DEFAULT_MODE as usize | ((CBN_SELCHANGE as usize) << 16),
+            )),
+            Some(LPARAM(item(hwnd, ID_DEFAULT_MODE).0 as isize)),
+        );
+    }
+    assert_eq!(CONFIG.with(|config| config.borrow().clone()), expected);
+    TEST_SAVES.with(|saves| assert_eq!(&*saves.borrow(), &[expected.clone()]));
+    for index in (0..SECTIONS.len()).rev() {
+        select_section(hwnd, index);
+    }
+    assert_eq!(
+        selection(hwnd, ID_DEFAULT_MODE),
+        expected.default_english as usize
+    );
+    assert_eq!(CONFIG.with(|config| config.borrow().clone()), expected);
+    TEST_SAVES.with(|saves| assert_eq!(saves.borrow().len(), 1, "navigation must not save"));
+    CONFIG.with(|config| *config.borrow_mut() = original);
+    close_test_window(hwnd, name, module);
+}
+
+#[test]
+fn keyboard_switches_categories_and_never_leaves_focus_on_a_hidden_control() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
+    let name = w!("WubiSettingsKeyboardTest");
+    let (hwnd, module) = open_test_window(name, 720, 500);
+    let tab = item(hwnd, ID_TABS);
+    for stop in tab_stops() {
+        assert!(
+            unsafe { windows::Win32::UI::Input::Ime::ImmGetContext(stop) }.is_invalid(),
+            "non-text settings control still has an IME context"
+        );
+    }
+    // SetFocus returns the previous HWND, which may be NULL on the first call.
+    unsafe {
+        let _ = SetFocus(Some(tab));
+    }
+    assert_eq!(unsafe { GetFocus() }, tab);
+    navigate_tab(hwnd, true, false);
+    assert_eq!(unsafe { GetFocus() }, item(hwnd, ID_DEFAULT_MODE));
+    navigate_tab(hwnd, false, false);
+    assert_eq!(unsafe { GetFocus() }, tab);
+    // Let IsDialogMessage and the native tab handle arrows, as in the message loop.
+    for (key, selected) in [(VK_RIGHT, 1), (VK_LEFT, 0)] {
+        let msg = MSG {
+            hwnd: tab,
+            message: WM_KEYDOWN,
+            wParam: WPARAM(key.0 as usize),
+            ..Default::default()
+        };
+        unsafe {
+            if !IsDialogMessageW(hwnd, &msg).as_bool() {
+                DispatchMessageW(&msg);
+            }
+        }
+        assert_eq!(
+            ACTIVE.with(Cell::get),
+            selected,
+            "native arrow notification"
+        );
+    }
+    unsafe {
+        SetFocus(Some(item(hwnd, ID_DEFAULT_MODE))).unwrap();
+    }
+    for index in 1..=SECTIONS.len() {
+        navigate_tab(hwnd, true, true);
+        assert_eq!(ACTIVE.with(Cell::get), index % SECTIONS.len());
+        assert_eq!(unsafe { GetFocus() }, tab);
+    }
+    navigate_tab(hwnd, false, true);
+    assert_eq!(
+        ACTIVE.with(Cell::get),
+        SECTIONS.len() - 1,
+        "Ctrl+Shift+Tab wraps backwards"
+    );
+    navigate_tab(hwnd, true, false);
+    assert_eq!(unsafe { GetFocus() }, item(hwnd, ID_TABLE_MANAGE));
+    navigate_tab(hwnd, false, true);
+    assert_eq!(
+        unsafe { GetFocus() },
+        tab,
+        "a hidden page must not retain focus"
+    );
+    close_test_window(hwnd, name, module);
+}
+
+#[test]
+fn scaled_pages_keep_every_field_reachable_and_clip_below_the_tab_header() {
+    // Retain the existing system-DPI-aware model. Exercise its layout at 96,
+    // 144 and 192 DPI, including a work area narrower than the scaled content.
+    for scale in [1.0, 1.5, 2.0] {
+        let name = w!("WubiSettingsDpiLayoutTest");
+        let (hwnd, module) = open_scaled_test_window(name, 600, 440, Some(scale));
+        let host = viewport(hwnd);
+        let mut shell = RECT::default();
+        let mut page_rect = RECT::default();
+        let mut theme_rect = RECT::default();
+        unsafe {
+            GetWindowRect(hwnd, &mut shell).unwrap();
+            GetWindowRect(host, &mut page_rect).unwrap();
+            GetWindowRect(item(hwnd, ID_THEME), &mut theme_rect).unwrap();
+        }
+        assert!(page_rect.top > shell.top + (24.0 * scale) as i32);
+        assert!(
+            page_rect.bottom <= theme_rect.top,
+            "viewport overlaps footer at {scale}"
+        );
+        assert!(theme_rect.bottom <= shell.bottom);
+        assert_eq!(
+            PAGE.with(|page| page.borrow().width),
+            (VIEW_WIDTH as f32 * scale).round() as i32
+        );
+        for index in 0..SECTIONS.len() {
+            select_section(hwnd, index);
+            for field in page_tab_stops() {
+                reveal(hwnd, field);
+                let mut actual = RECT::default();
+                let mut client = RECT::default();
+                unsafe {
+                    GetWindowRect(field, &mut actual).unwrap();
+                    GetClientRect(host, &mut client).unwrap();
+                }
+                let child = page_of(field);
+                let (x, y) = PAGE.with(|page| (page.borrow().x_offset, page.borrow().offset));
+                assert!(
+                    child.y - y >= 0 && child.y - y + child.height <= client.bottom,
+                    "field {} vertically unreachable at {scale}",
+                    unsafe { GetDlgCtrlID(field) }
+                );
+                assert!(
+                    child.x - x >= 0 && child.x - x < client.right,
+                    "field's label/left edge unreachable at {scale}"
+                );
+                let margin = PAGE.with(|page| page.borrow().margin);
+                if child.width + 2 * margin <= client.right {
+                    assert!(
+                        child.x + child.width - x <= client.right,
+                        "fitting field's right edge unreachable at {scale}"
+                    );
+                }
+                assert!(actual.top >= page_rect.top && actual.bottom <= page_rect.bottom);
+            }
+        }
+        unsafe {
+            SendMessageW(host, WM_HSCROLL, Some(WPARAM(SB_BOTTOM.0 as usize)), None);
+        }
+        let right = PAGE.with(|page| page.borrow().x_offset);
+        assert!(
+            right > 0,
+            "constrained width needs horizontal fallback at {scale}"
+        );
+        let mut client = RECT::default();
+        unsafe {
+            GetClientRect(host, &mut client).unwrap();
+        }
+        assert_eq!(
+            PAGE.with(|page| page.borrow().width) - right,
+            client.right,
+            "the scrollbar must reach the content's right edge"
+        );
+        unsafe {
+            SendMessageW(host, WM_HSCROLL, Some(WPARAM(SB_TOP.0 as usize)), None);
+        }
+        assert_eq!(PAGE.with(|page| page.borrow().x_offset), 0);
+        close_test_window(hwnd, name, module);
+    }
+}
+
+#[test]
 fn the_initial_window_fits_the_work_area() {
-    assert_ne!(window_style().0 & WS_VSCROLL.0, 0);
-    let work = RECT { left: 0, top: 0, right: 1024, bottom: 720 };
+    assert_eq!(
+        window_style().0 & WS_VSCROLL.0,
+        0,
+        "only the selected viewport scrolls"
+    );
+    let work = RECT {
+        left: 0,
+        top: 0,
+        right: 1024,
+        bottom: 720,
+    };
     // Taller than the screen: cut to the work area, so the scroll bar can
     // reach the rest instead of the window hanging off the bottom.
-    let current = RECT { left: 300, top: 200, right: 0, bottom: 0 };
-    assert_eq!(fit_to_work_area(work, current, 560, 1400), (300, 0, 560, 720));
+    let current = RECT {
+        left: 300,
+        top: 200,
+        right: 0,
+        bottom: 0,
+    };
+    assert_eq!(
+        fit_to_work_area(work, current, 560, 1400),
+        (300, 0, 560, 720)
+    );
     // A window that would open off the top left is pulled back inside.
-    let current = RECT { left: -80, top: -50, right: 0, bottom: 0 };
+    let current = RECT {
+        left: -80,
+        top: -50,
+        right: 0,
+        bottom: 0,
+    };
     assert_eq!(fit_to_work_area(work, current, 700, 300), (0, 0, 700, 300));
     // And one near the far corner keeps all of itself on the screen.
-    let current = RECT { left: 900, top: 600, right: 0, bottom: 0 };
-    assert_eq!(fit_to_work_area(work, current, 700, 300), (324, 420, 700, 300));
+    let current = RECT {
+        left: 900,
+        top: 600,
+        right: 0,
+        bottom: 0,
+    };
+    assert_eq!(
+        fit_to_work_area(work, current, 700, 300),
+        (324, 420, 700, 300)
+    );
 }
 
 fn main() {
@@ -2135,16 +3154,16 @@ fn main() {
     CONFIG.with(|config| *config.borrow_mut() = Config::from_values(read_dword));
     let theme_mode = ThemeMode::from_setting(read_dword(THEME_VALUE).unwrap_or(0));
     THEME_MODE.with(|mode| mode.set(theme_mode));
-    ui::set_dark(theme_mode.is_dark(ui::system_is_dark()));
+    // Settings always use a light surface. SettingsTheme belongs to the IME popups.
+    ui::set_dark(false);
     unsafe {
         let controls = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_HOTKEY_CLASS,
+            dwICC: ICC_HOTKEY_CLASS | ICC_TAB_CLASSES,
         };
         let _ = InitCommonControlsEx(&controls);
         let module = GetModuleHandleW(None).unwrap_or_default();
         let icons = icon::WindowIcons::new();
-        BRAND_ICON.with(|icon| icon.set(icons.small.0 as isize));
         let class = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(wnd_proc),
@@ -2205,6 +3224,9 @@ fn main() {
             // The editor is modeless, so it gets its own dialog navigation.
             let root = GetAncestor(msg.hwnd, GET_ANCESTOR_FLAGS(2));
             let dialog = if root.is_invalid() { hwnd } else { root };
+            if dialog == hwnd && settings_key(hwnd, &msg) {
+                continue;
+            }
             if IsDialogMessageW(dialog, &msg).as_bool() {
                 if dialog == hwnd {
                     reveal_focused(hwnd);

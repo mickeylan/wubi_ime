@@ -65,7 +65,10 @@ const SHIFT_TAP: Duration = Duration::from_millis(500);
 pub enum DocOp {
     None,
     /// Resolve a mouse selection only after TSF grants a document write lock.
-    CandidateSelect { generation: u64, offset: usize },
+    CandidateSelect {
+        generation: u64,
+        offset: usize,
+    },
     /// Replace the composition text with the typed code letters.
     Update {
         text: String,
@@ -145,12 +148,21 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
         st.focus_cookie = focus_cookie.ok();
         st.thread_focus = focused;
         let weak = Arc::downgrade(&self.state);
-        st.candidate_window.set_handler(Arc::new(move |generation, action| {
-            on_candidate_action(&weak, generation, action);
-        }));
+        st.candidate_window
+            .set_handler(Arc::new(move |generation, action| {
+                on_candidate_action(&weak, generation, action);
+            }));
         let weak = Arc::downgrade(&self.state);
         st.status_window
             .set_handler(Arc::new(move |item| on_status_click(&weak, item)));
+        let weak = Arc::downgrade(&self.state);
+        st.status_window.set_display_handler(Arc::new(move || {
+            if let Some(state) = weak.upgrade() {
+                if let Ok(mut st) = state.try_lock() {
+                    refresh_status(&mut st);
+                }
+            }
+        }));
         refresh_status(&mut st);
         drop(st);
         // The selection button lives in the TSF thread and probes metadata only.
@@ -272,6 +284,7 @@ impl ITfKeyEventSink_Impl for EventSink_Impl {
     fn OnSetFocus(&self, fforeground: BOOL) -> Result<()> {
         trace!("OnSetFocus({})", fforeground.as_bool());
         if !fforeground.as_bool() {
+            lock(&self.state).shift_pending = false;
             cancel_active_composition(&self.state);
         }
         Ok(())
@@ -291,6 +304,9 @@ impl ITfKeyEventSink_Impl for EventSink_Impl {
             reset_association(&mut st);
             trace!("OnTestKeyDown vk={vk:#x} -> 0 (input disabled)");
             return Ok(BOOL(0));
+        }
+        if is_shift(vk) && watch_mintty_shift(&self.state) {
+            return Ok(BOOL(0)); // Keep Shift available to the terminal.
         }
         if is_punct_toggle(vk) && lock(&self.state).punct_key {
             return Ok(BOOL(1));
@@ -312,7 +328,9 @@ impl ITfKeyEventSink_Impl for EventSink_Impl {
         }
         attach_mix(&mut st);
         let eaten = would_consume(&st, vk);
-        if !eaten && vk != VK_SHIFT.0 { reset_association(&mut st); }
+        if !eaten && !is_shift(vk) {
+            reset_association(&mut st);
+        }
         trace!(
             "OnTestKeyDown vk={vk:#x} pic={} -> {eaten}",
             !_pic.is_null()
@@ -329,7 +347,7 @@ impl ITfKeyEventSink_Impl for EventSink_Impl {
         let vk = (wparam.0 & 0xFF) as u16;
         let mut st = lock(&self.state);
         st.last_key = None;
-        Ok(BOOL((vk == VK_SHIFT.0 && shift_tap_ready(&st)) as i32))
+        Ok(BOOL((is_shift(vk) && shift_tap_ready(&st)) as i32))
     }
 
     fn OnKeyDown(&self, pic: Ref<'_, ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
@@ -341,6 +359,9 @@ impl ITfKeyEventSink_Impl for EventSink_Impl {
             st.shift_pending = false;
             reset_association(&mut st);
             return Ok(BOOL(0));
+        }
+        if is_shift(vk) && watch_mintty_shift(&self.state) {
+            return Ok(BOOL(0)); // Keep Shift available to the terminal.
         }
         if is_punct_toggle(vk) && lock(&self.state).punct_key {
             toggle_punct(&mut lock(&self.state));
@@ -402,13 +423,12 @@ impl ITfKeyEventSink_Impl for EventSink_Impl {
     /// [`shift_tap`].
     fn OnKeyUp(&self, pic: Ref<'_, ITfContext>, wparam: WPARAM, lparam: LPARAM) -> Result<BOOL> {
         let vk = (wparam.0 & 0xFF) as u16;
-        let right = (lparam.0 >> 16) & 0xFF == RIGHT_SHIFT_SCAN;
+        let right = vk == windows::Win32::UI::Input::KeyboardAndMouse::VK_RSHIFT.0
+            || (lparam.0 >> 16) & 0xFF == RIGHT_SHIFT_SCAN;
         let (context, tid, op) = {
             let mut st = lock(&self.state);
-            attach_tables(&mut st);
-            let lex = st.lexicon.clone();
             st.last_key = None;
-            if vk != VK_SHIFT.0 || !st.shift_pending {
+            if !is_shift(vk) || !st.shift_pending {
                 return Ok(BOOL(0));
             }
             let ready = shift_tap_ready(&st);
@@ -417,8 +437,8 @@ impl ITfKeyEventSink_Impl for EventSink_Impl {
                 trace!("Shift held too long, no switch");
                 return Ok(BOOL(0));
             }
-            let op = match &lex {
-                Some(lex) => shift_tap(&mut st, right, lex),
+            let op = match st.lexicon.clone() {
+                Some(lex) => shift_tap(&mut st, right, &lex),
                 None => toggle_mode(&mut st),
             };
             (pic.cloned().or_else(|| st.context.clone()), st.tid, op)
@@ -614,7 +634,8 @@ impl EditSession {
                     state: Arc::clone(&self.state),
                     context: self.context.clone(),
                     op,
-                }.apply(ec)?;
+                }
+                .apply(ec)?;
                 return Ok(());
             }
             DocOp::Update { text } => {
@@ -655,16 +676,23 @@ impl EditSession {
                 unsafe {
                     comp.EndComposition(ec)?;
                 }
-                let caret = unsafe { range.Clone() }.ok().filter(|r| unsafe {
-                    r.Collapse(ec, TF_ANCHOR_END).is_ok()
-                });
+                let caret = unsafe { range.Clone() }
+                    .ok()
+                    .filter(|r| unsafe { r.Collapse(ec, TF_ANCHOR_END).is_ok() });
                 {
                     let mut st = lock(&self.state);
-                    if st.thread_focus && st.chinese && st.context.as_ref().map(Interface::as_raw) == Some(self.context.as_raw()) {
+                    if st.thread_focus
+                        && st.chinese
+                        && st.context.as_ref().map(Interface::as_raw) == Some(self.context.as_raw())
+                    {
                         st.association_caret = caret;
                         association_commit_success(&mut st, text);
-                        if next.is_some() || st.session.is_composing() { clear_association(&mut st); }
-                    } else { reset_association(&mut st); }
+                        if next.is_some() || st.session.is_composing() {
+                            clear_association(&mut st);
+                        }
+                    } else {
+                        reset_association(&mut st);
+                    }
                 }
                 if let Some(next_text) = next {
                     let (comp, range) =
@@ -796,6 +824,57 @@ fn is_punct_toggle(vk: u16) -> bool {
     }
 }
 
+fn is_shift(vk: u16) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LSHIFT, VK_RSHIFT};
+    [VK_SHIFT.0, VK_LSHIFT.0, VK_RSHIFT.0].contains(&vk)
+}
+
+// Mintty may handle the release itself. Check just the focused UI thread's
+// Shift state during a tap already observed by TSF, never a global hook.
+fn watch_mintty_shift(state: &SharedState) -> bool {
+    static MINTTY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*MINTTY.get_or_init(|| {
+        std::env::current_exe().is_ok_and(|exe| {
+            exe.file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("mintty.exe"))
+        })
+    }) {
+        return false;
+    }
+    let st = lock(state);
+    if !st.shift_pending || st.session.is_composing() {
+        return false;
+    }
+    let weak = Arc::downgrade(state);
+    st.status_window.watch_shift_release(Arc::new(move || {
+        let Some(state) = weak.upgrade() else {
+            return false;
+        };
+        let Ok(mut st) = state.try_lock() else {
+            return true;
+        };
+        check_mintty_shift(&mut st)
+    }));
+    true
+}
+
+fn check_mintty_shift(st: &mut State) -> bool {
+    if !st.shift_pending {
+        return false;
+    } // Already handled by OnKeyUp or a chord.
+    if !st.thread_focus || !shift_tap_ready(st) || modifiers_down() || st.session.is_composing() {
+        st.shift_pending = false;
+        st.last_key = None;
+        return false;
+    }
+    if shift_down() {
+        return true;
+    }
+    st.last_key = None;
+    toggle_mode(st);
+    false
+}
+
 /// Tracks one key press: arms the Shift toggle on a plain Shift press (any
 /// other key disarms it) and remembers whether a digit was just typed.
 /// OnTestKeyDown and OnKeyDown both report the same press; a repeated
@@ -806,7 +885,7 @@ fn note_key_down(state: &SharedState, vk: u16, lparam: LPARAM) {
         return;
     }
     st.last_key = Some((vk, lparam.0));
-    if vk == VK_SHIFT.0 && !modifiers_down() {
+    if is_shift(vk) && !modifiers_down() {
         // Auto-repeat while held must not restart the tap timer.
         if !st.shift_pending {
             st.shift_pending = true;
@@ -1104,7 +1183,8 @@ pub(crate) fn input_disabled(state: &SharedState, pic: Option<&ITfContext>) -> b
 }
 
 fn candidate_action_allowed(st: &State, generation: u64) -> bool {
-    st.thread_focus && st.chinese
+    st.thread_focus
+        && st.chinese
         && (st.session.is_composing() || !st.association_items.is_empty())
         && st.candidate_window.is_current(generation)
 }
@@ -1125,14 +1205,26 @@ fn state_candidate_selection(st: &mut State, offset: usize) -> DocOp {
 /// Window callbacks never write the document directly. Selection is resolved
 /// under a TSF edit lock; paging and expansion only refresh the popup.
 fn on_candidate_action(state: &Weak<Mutex<State>>, generation: u64, action: CandidateAction) {
-    let Some(state) = state.upgrade() else { return; };
+    let Some(state) = state.upgrade() else {
+        return;
+    };
     let (context, tid, op) = {
-        let Ok(mut st) = state.try_lock() else { return; };
-        if !candidate_action_allowed(&st, generation) { return; }
+        let Ok(mut st) = state.try_lock() else {
+            return;
+        };
+        if !candidate_action_allowed(&st, generation) {
+            return;
+        }
         match action {
             CandidateAction::Select(offset) => {
-                let Some(context) = st.context.clone() else { return; };
-                (context, st.tid, DocOp::CandidateSelect { generation, offset })
+                let Some(context) = st.context.clone() else {
+                    return;
+                };
+                (
+                    context,
+                    st.tid,
+                    DocOp::CandidateSelect { generation, offset },
+                )
             }
             CandidateAction::Page(direction) => {
                 if !st.association_items.is_empty() {
@@ -1255,8 +1347,14 @@ fn apply_config(st: &mut State, activating: bool) {
     st.association_learn = config.association_learn;
     st.association_size = config.association_size.max(1) as usize;
     st.ai_enabled = config.ai_enabled;
-    st.ai_translate_key = if config.ai_hotkey_enabled { config.ai_translate_key } else { 0 };
-    if !st.association_enabled { clear_association(st); }
+    st.ai_translate_key = if config.ai_hotkey_enabled {
+        config.ai_translate_key
+    } else {
+        0
+    };
+    if !st.association_enabled {
+        clear_association(st);
+    }
     if activating {
         st.chinese = !config.default_english;
     }
@@ -1271,16 +1369,24 @@ fn attach_tables(st: &mut State) {
     }
     match refresh_user_table() {
         Ok(lex) => {
-            let changed = st.lexicon.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &lex));
+            let changed = st
+                .lexicon
+                .as_ref()
+                .is_none_or(|old| !Arc::ptr_eq(old, &lex));
             st.lexicon = Some(lex.clone());
             if changed {
                 st.association_index = Some(Arc::new(AssociationIndex::new(&lex, None)));
             }
             if st.association_store.is_none() {
                 if let Some(appdata) = std::env::var_os("APPDATA") {
-                    st.association_store = Some(UserTableStore::new(
-                        std::path::PathBuf::from(appdata).join("WubiIME").join("user_dict.yaml")
-                    ).association_store());
+                    st.association_store = Some(
+                        UserTableStore::new(
+                            std::path::PathBuf::from(appdata)
+                                .join("WubiIME")
+                                .join("user_dict.yaml"),
+                        )
+                        .association_store(),
+                    );
                 }
             }
         }
@@ -1299,7 +1405,8 @@ fn attach_mix(st: &mut State) {
         if changed {
             st.session.set_mix(Some(mix.clone()));
             if let Some(lex) = &st.lexicon {
-                st.association_index = Some(Arc::new(AssociationIndex::new(lex, Some(&mix.pinyin))));
+                st.association_index =
+                    Some(Arc::new(AssociationIndex::new(lex, Some(&mix.pinyin))));
             }
             st.mix = Some(mix);
         }
@@ -1326,7 +1433,9 @@ fn would_consume(st: &State, vk: u16) -> bool {
         return false;
     }
     if !st.association_items.is_empty() {
-        if association_key(st, vk) { return true; }
+        if association_key(st, vk) {
+            return true;
+        }
     }
     let vk = paging_key(&st.session, vk);
     let composing = st.session.is_composing();
@@ -1365,16 +1474,33 @@ fn process_key(st: &mut State, lex: &Lexicon, vk: u16) -> (bool, DocOp) {
     }
     if !st.association_items.is_empty() && association_key(st, vk) {
         match vk {
-            VK_ESCAPE | VK_SPACE => { reset_association(st); return (true, DocOp::None); }
-            VK_UP => { association_move(st, -1); return (true, DocOp::None); }
-            VK_DOWN => { association_move(st, 1); return (true, DocOp::None); }
-            VK_PRIOR | VK_SUBTRACT | VK_OEM_MINUS => { association_page(st, -1); return (true, DocOp::None); }
-            VK_NEXT | VK_ADD | VK_OEM_PLUS => { association_page(st, 1); return (true, DocOp::None); }
-            v if (0x31..=0x39).contains(&v) => return (true, association_selection(st, (v - VK_0 - 1) as usize)),
+            VK_ESCAPE | VK_SPACE => {
+                reset_association(st);
+                return (true, DocOp::None);
+            }
+            VK_UP => {
+                association_move(st, -1);
+                return (true, DocOp::None);
+            }
+            VK_DOWN => {
+                association_move(st, 1);
+                return (true, DocOp::None);
+            }
+            VK_PRIOR | VK_SUBTRACT | VK_OEM_MINUS => {
+                association_page(st, -1);
+                return (true, DocOp::None);
+            }
+            VK_NEXT | VK_ADD | VK_OEM_PLUS => {
+                association_page(st, 1);
+                return (true, DocOp::None);
+            }
+            v if (0x31..=0x39).contains(&v) => {
+                return (true, association_selection(st, (v - VK_0 - 1) as usize))
+            }
             VK_A..=VK_Z => clear_association(st),
             _ => unreachable!(),
         }
-    } else if !(VK_A..=VK_Z).contains(&vk) && !st.session.is_composing() && vk != VK_SHIFT.0 {
+    } else if !(VK_A..=VK_Z).contains(&vk) && !st.session.is_composing() && !is_shift(vk) {
         reset_association(st);
     }
     let vk = paging_key(&st.session, vk);
@@ -1518,15 +1644,23 @@ fn outcome_to_op(out: Outcome, session: &Session) -> (bool, DocOp) {
 }
 
 fn association_key(st: &State, vk: u16) -> bool {
-    matches!(vk, VK_SPACE | VK_ESCAPE | VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT | VK_A..=VK_Z)
-        || (st.association_items.len() > st.association_size && (matches!(vk, VK_ADD | VK_SUBTRACT | VK_OEM_PLUS) || (vk == VK_OEM_MINUS && !shift_down())))
-        || ((VK_0 + 1)..=VK_9).contains(&vk) && !shift_down()
+    matches!(
+        vk,
+        VK_SPACE | VK_ESCAPE | VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT | VK_A..=VK_Z
+    ) || (st.association_items.len() > st.association_size
+        && (matches!(vk, VK_ADD | VK_SUBTRACT | VK_OEM_PLUS)
+            || (vk == VK_OEM_MINUS && !shift_down())))
+        || ((VK_0 + 1)..=VK_9).contains(&vk)
+            && !shift_down()
             && (vk - VK_0) as usize <= st.association_size
-            && st.association_page * st.association_size + (vk - VK_0) as usize <= st.association_items.len()
+            && st.association_page * st.association_size + (vk - VK_0) as usize
+                <= st.association_items.len()
 }
 
 fn reset_association(st: &mut State) {
-    if !st.association_items.is_empty() { st.candidate_window.hide(); }
+    if !st.association_items.is_empty() {
+        st.candidate_window.hide();
+    }
     clear_association(st);
     st.association_committing = false;
     st.association_prefix = None;
@@ -1541,14 +1675,18 @@ fn clear_association(st: &mut State) {
 }
 
 fn association_move(st: &mut State, delta: isize) {
-    if st.association_items.is_empty() { return; }
+    if st.association_items.is_empty() {
+        return;
+    }
     let len = st.association_items.len() as isize;
     st.association_selected = (st.association_selected as isize + delta).rem_euclid(len) as usize;
     st.association_page = st.association_selected / st.association_size;
 }
 
 fn association_page(st: &mut State, delta: i32) {
-    if st.association_items.is_empty() { return; }
+    if st.association_items.is_empty() {
+        return;
+    }
     let pages = st.association_items.len().div_ceil(st.association_size) as i32;
     st.association_page = (st.association_page as i32 + delta).rem_euclid(pages) as usize;
     st.association_selected = st.association_page * st.association_size;
@@ -1556,16 +1694,21 @@ fn association_page(st: &mut State, delta: i32) {
 
 fn association_selection(st: &mut State, offset: usize) -> DocOp {
     let index = st.association_page * st.association_size + offset;
-    let Some(text) = st.association_items.get(index).cloned() else { return DocOp::None; };
+    let Some(text) = st.association_items.get(index).cloned() else {
+        return DocOp::None;
+    };
     st.association_committing = true;
     clear_association(st);
     DocOp::Commit { text, next: None }
 }
 
 fn is_chinese_word(text: &str) -> bool {
-    !text.is_empty() && text.chars().all(|c| matches!(c,
+    !text.is_empty()
+        && text.chars().all(|c| {
+            matches!(c,
         '\u{3007}' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}'
-        | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{2fa1f}' | '\u{30000}'..='\u{3347f}'))
+        | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{2fa1f}' | '\u{30000}'..='\u{3347f}')
+        })
 }
 
 /// Called only after EndComposition succeeds, so failed/read-only edits neither
@@ -1577,27 +1720,46 @@ fn association_commit_success(st: &mut State, word: &str) {
         return;
     }
     if st.association_learn {
-        if let (Some(previous), Some(store)) = (st.association_prefix.as_deref(), st.association_store.as_ref()) {
-            if let Err(error) = store.record(previous, word) { trace!("association record -> {error}"); }
+        if let (Some(previous), Some(store)) = (
+            st.association_prefix.as_deref(),
+            st.association_store.as_ref(),
+        ) {
+            if let Err(error) = store.record(previous, word) {
+                trace!("association record -> {error}");
+            }
         }
     }
     st.association_prefix = Some(word.to_string());
-    if !from_association || st.association_context.len() > 128 { st.association_context.clear(); }
+    if !from_association || st.association_context.len() > 128 {
+        st.association_context.clear();
+    }
     st.association_context.push_str(word);
-    if (from_association && !st.association_chain) || (!st.association_single && st.association_context.chars().count() == 1) {
+    if (from_association && !st.association_chain)
+        || (!st.association_single && st.association_context.chars().count() == 1)
+    {
         clear_association(st);
         return;
     }
     let limit = st.association_size * 10;
-    let mut items = st.association_store.as_ref().filter(|_| st.association_learn)
-        .and_then(|store| store.suggest(word, limit).ok()).unwrap_or_default();
+    let mut items = st
+        .association_store
+        .as_ref()
+        .filter(|_| st.association_learn)
+        .and_then(|store| store.suggest(word, limit).ok())
+        .unwrap_or_default();
     if let Some(index) = &st.association_index {
         for prefix in [st.association_context.as_str(), word] {
             for suffix in index.suggest(prefix, st.association_single, limit) {
-                if items.len() >= limit { break; }
-                if !items.iter().any(|item| item == suffix) { items.push(suffix.to_string()); }
+                if items.len() >= limit {
+                    break;
+                }
+                if !items.iter().any(|item| item == suffix) {
+                    items.push(suffix.to_string());
+                }
             }
-            if prefix == word { break; }
+            if prefix == word {
+                break;
+            }
         }
     }
     st.association_items = items;
@@ -1640,10 +1802,25 @@ fn candidate_view_limit(session: &Session, limit: usize) -> Option<(String, Vec<
 fn refresh_window(st: &mut State) {
     if st.thread_focus && !st.association_items.is_empty() {
         let start = st.association_page * st.association_size;
-        let items: Vec<_> = st.association_items.iter().skip(start).take(st.association_size)
-            .enumerate().map(|(i, word)| format!("{}. {}", i + 1, word)).collect();
-        let selected = st.association_selected.saturating_sub(start).min(items.len().saturating_sub(1));
-        st.candidate_window.show_grouped("联想", &items, selected, st.anchor, vec![false; items.len()]);
+        let items: Vec<_> = st
+            .association_items
+            .iter()
+            .skip(start)
+            .take(st.association_size)
+            .enumerate()
+            .map(|(i, word)| format!("{}. {}", i + 1, word))
+            .collect();
+        let selected = st
+            .association_selected
+            .saturating_sub(start)
+            .min(items.len().saturating_sub(1));
+        st.candidate_window.show_grouped(
+            "联想",
+            &items,
+            selected,
+            st.anchor,
+            vec![false; items.len()],
+        );
         return;
     }
     let view = if !st.thread_focus {
@@ -1655,8 +1832,11 @@ fn refresh_window(st: &mut State) {
     };
     if let Some((code, items, selected)) = view {
         let anchor = st.anchor;
-        let groups = (0..items.len()).map(|i| st.session.candidate_group_start(i)).collect();
-        st.candidate_window.show_grouped(&code, &items, selected, anchor, groups);
+        let groups = (0..items.len())
+            .map(|i| st.session.candidate_group_start(i))
+            .collect();
+        st.candidate_window
+            .show_grouped(&code, &items, selected, anchor, groups);
     } else {
         st.candidate_window.hide();
         if !st.session.is_composing() {
@@ -1675,38 +1855,52 @@ mod com_object_tests {
     #[test]
     fn status_bar_yields_to_focus_and_fullscreen_games() {
         assert!(status_visible(true, false));
-        assert!(!status_visible(true, true), "no chrome over a D3D full-screen app");
+        assert!(
+            !status_visible(true, true),
+            "no chrome over a D3D full-screen app"
+        );
         assert!(!status_visible(false, false));
         assert!(!status_visible(false, true));
     }
 
     #[test]
     fn expanded_pointer_selection_preserves_hints_staging_and_keyboard_pages() {
-        let lex = Lexicon::from_bytes(wubi_lex::build_lexicon(&[
-            ("wq", 1, "你"), ("wq", 2, "您"),
-        ])).unwrap();
+        let lex = Lexicon::from_bytes(wubi_lex::build_lexicon(&[("wq", 1, "你"), ("wq", 2, "您")]))
+            .unwrap();
         let mut s = Session::new(wubi_ime_core::Settings {
-            max_candidates: 1, ..wubi_ime_core::Settings::default()
+            max_candidates: 1,
+            ..wubi_ime_core::Settings::default()
         });
         s.set_mix(Some(Arc::new(wubi_ime_core::Mix {
             pinyin: wubi_lex::PinyinLexicon::from_words(&[("ni", "你"), ("ni", "尼")]),
             codes: wubi_lex::ReverseIndex::new(&lex),
         })));
-        for ch in "ni".chars() { s.type_letter(ch, &lex); }
+        for ch in "ni".chars() {
+            s.type_letter(ch, &lex);
+        }
         assert_eq!(candidate_view(&s).unwrap().1, ["1. 你(wq)"]);
-        assert_eq!(candidate_view_limit(&s, EXPANDED_LIMIT).unwrap().1, ["1. 你(wq)", "2. 尼"]);
+        assert_eq!(
+            candidate_view_limit(&s, EXPANDED_LIMIT).unwrap().1,
+            ["1. 你(wq)", "2. 尼"]
+        );
         assert!(matches!(candidate_selection(&mut s, 1), DocOp::Stage));
         assert_eq!(candidate_view(&s).unwrap().0, "尼");
         assert_eq!(s.learning().count("尼"), 0);
         let out = s.space();
-        assert!(matches!(outcome_to_op(out, &s).1, DocOp::Commit { text, next: None } if text == "尼"));
+        assert!(
+            matches!(outcome_to_op(out, &s).1, DocOp::Commit { text, next: None } if text == "尼")
+        );
         assert_eq!(s.learning().count("尼"), 1);
         assert!(matches!(candidate_selection(&mut s, 0), DocOp::None));
 
-        for ch in "wq".chars() { s.type_letter(ch, &lex); }
+        for ch in "wq".chars() {
+            s.type_letter(ch, &lex);
+        }
         s.page(1);
         assert_eq!(candidate_view(&s).unwrap().1[0], "1. 您");
-        assert!(matches!(candidate_selection(&mut s, 0), DocOp::Commit { text, next: None } if text == "您"));
+        assert!(
+            matches!(candidate_selection(&mut s, 0), DocOp::Commit { text, next: None } if text == "您")
+        );
     }
 
     #[test]
@@ -1885,6 +2079,32 @@ mod com_object_tests {
                 windows::Win32::UI::Input::KeyboardAndMouse::SetKeyboardState(&self.0).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn mintty_shift_without_keyup_toggles_once_and_ignores_chords() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LSHIFT, VK_RSHIFT};
+        let keyboard = TestKeyboard::new();
+        let state = Arc::new(std::sync::Mutex::new(State::new()));
+        lock(&state).thread_focus = true;
+        for key in [VK_SHIFT, VK_LSHIFT, VK_RSHIFT] {
+            let before = lock(&state).chinese;
+            keyboard.set(&[VK_SHIFT.0]);
+            note_key_down(&state, key.0, LPARAM(1));
+            assert!(check_mintty_shift(&mut lock(&state)));
+            keyboard.set(&[]);
+            assert!(!check_mintty_shift(&mut lock(&state)));
+            assert!(!check_mintty_shift(&mut lock(&state)));
+            assert_ne!(before, lock(&state).chinese);
+        }
+        let before = lock(&state).chinese;
+        note_key_down(&state, VK_SHIFT.0, LPARAM(1));
+        note_key_down(&state, VK_A, LPARAM(1));
+        assert!(!check_mintty_shift(&mut lock(&state)));
+        note_key_down(&state, VK_SHIFT.0, LPARAM(1));
+        lock(&state).shift_since = Some(Instant::now() - SHIFT_TAP);
+        assert!(!check_mintty_shift(&mut lock(&state)));
+        assert_eq!(before, lock(&state).chinese);
     }
 
     fn paging_test_state(count: usize) -> (State, Lexicon) {
@@ -2113,11 +2333,17 @@ mod com_object_tests {
         st.association_enabled = true;
         st.association_chain = true;
         st.association_index = Some(Arc::new(AssociationIndex::from_words([
-            ("中华民族", 1), ("中华文化", 2), ("中华儿女", 3), ("中华人民", 4), ("中华人民共和国", 5)
+            ("中华民族", 1),
+            ("中华文化", 2),
+            ("中华儿女", 3),
+            ("中华人民", 4),
+            ("中华人民共和国", 5),
         ])));
         association_commit_success(&mut st, "中华");
         association_page(&mut st, 1);
-        assert!(matches!(association_selection(&mut st, 0), DocOp::Commit { text, .. } if text == "人民"));
+        assert!(
+            matches!(association_selection(&mut st, 0), DocOp::Commit { text, .. } if text == "人民")
+        );
         association_commit_success(&mut st, "人民");
         assert_eq!(st.association_items, ["共和国"]);
         reset_association(&mut st);
@@ -2127,18 +2353,27 @@ mod com_object_tests {
     #[test]
     fn association_uses_suffixes_and_letters_start_new_code() {
         let lex = Lexicon::from_bytes(wubi_lex::build_lexicon(&[
-            ("aa", 1, "中国"), ("ab", 2, "中国人民"), ("ac", 3, "中国人"),
-        ])).unwrap();
+            ("aa", 1, "中国"),
+            ("ab", 2, "中国人民"),
+            ("ac", 3, "中国人"),
+        ]))
+        .unwrap();
         let mut st = State::new();
         st.association_enabled = true;
         st.association_single = true;
         st.association_size = 9;
         st.association_index = Some(Arc::new(AssociationIndex::new(&lex, None)));
         association_commit_success(&mut st, "中国");
-        assert!(st.association_items.iter().all(|item| !item.starts_with("中国")));
+        assert!(st
+            .association_items
+            .iter()
+            .all(|item| !item.starts_with("中国")));
         assert!(st.association_items.contains(&"人民".to_string()));
         assert!(would_consume(&st, VK_A));
-        assert!(matches!(process_key(&mut st, &lex, VK_A), (true, DocOp::Update { .. })));
+        assert!(matches!(
+            process_key(&mut st, &lex, VK_A),
+            (true, DocOp::Update { .. })
+        ));
         assert!(st.association_items.is_empty());
         assert_eq!(st.session.buffer(), "a");
     }

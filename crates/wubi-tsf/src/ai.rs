@@ -13,13 +13,15 @@ use crate::engine::{input_disabled, move_caret_to_end};
 use crate::state::{lock, SharedState};
 use crate::trace::trace;
 use std::cell::{Cell, RefCell};
-use std::sync::mpsc;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use windows::core::{implement, w, IUnknown, Interface, Result, BOOL, PCWSTR};
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    GlobalFree, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -30,8 +32,8 @@ use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::TextServices::{
     ITfContext, ITfEditSession, ITfEditSession_Impl, ITfInputScope, ITfRange, GUID_PROP_INPUTSCOPE,
-    IS_NUMERIC_PASSWORD, IS_PASSWORD, TF_ANCHOR_END, TF_ANCHOR_START, TF_ES_READ,
-    TF_ES_READWRITE, TF_ES_SYNC, TF_SELECTION,
+    IS_NUMERIC_PASSWORD, IS_PASSWORD, TF_ANCHOR_END, TF_ANCHOR_START, TF_ES_READ, TF_ES_READWRITE,
+    TF_ES_SYNC, TF_SELECTION,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, KillTimer, PostMessageW, RegisterClassExW,
@@ -73,36 +75,70 @@ enum Source {
 // Windows 10 Notepad uses a Unicode multiline EDIT, which can expose a
 // selection even when its TSF context has no readable document range.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct EditRange { hwnd: HWND, start: u32, end: u32 }
+struct EditRange {
+    hwnd: HWND,
+    start: u32,
+    end: u32,
+}
 
 impl EditRange {
     fn focused() -> Option<Self> {
-        use windows::Win32::UI::{Controls::EM_GETSEL, Input::KeyboardAndMouse::GetFocus, WindowsAndMessaging::*};
+        use windows::Win32::UI::{
+            Controls::EM_GETSEL, Input::KeyboardAndMouse::GetFocus, WindowsAndMessaging::*,
+        };
         unsafe {
             let hwnd = GetFocus();
             let mut class = [0u16; 32];
-            if hwnd.is_invalid() || GetClassNameW(hwnd, &mut class) != 4
+            if hwnd.is_invalid()
+                || GetClassNameW(hwnd, &mut class) != 4
                 || !String::from_utf16_lossy(&class[..4]).eq_ignore_ascii_case("Edit")
                 || !IsWindowUnicode(hwnd).as_bool()
                 || GetWindowLongW(hwnd, GWL_STYLE) & ES_MULTILINE == 0
-                || GetWindowThreadProcessId(hwnd, None) != windows::Win32::System::Threading::GetCurrentThreadId()
-                || native_edit_password(hwnd) != Some(false) { return None; }
+                || GetWindowThreadProcessId(hwnd, None)
+                    != windows::Win32::System::Threading::GetCurrentThreadId()
+                || native_edit_password(hwnd) != Some(false)
+            {
+                return None;
+            }
             let (mut start, mut end) = (0u32, 0u32);
-            SendMessageW(hwnd, EM_GETSEL, Some(WPARAM(&mut start as *mut _ as usize)), Some(LPARAM(&mut end as *mut _ as isize)));
+            SendMessageW(
+                hwnd,
+                EM_GETSEL,
+                Some(WPARAM(&mut start as *mut _ as usize)),
+                Some(LPARAM(&mut end as *mut _ as isize)),
+            );
             (start < end).then_some(Self { hwnd, start, end })
         }
     }
 
     fn anchor(self) -> Option<RECT> {
-        use windows::Win32::{Foundation::POINT, Graphics::Gdi::ClientToScreen, UI::{Controls::EM_POSFROMCHAR, WindowsAndMessaging::*}};
+        use windows::Win32::{
+            Foundation::POINT,
+            Graphics::Gdi::ClientToScreen,
+            UI::{Controls::EM_POSFROMCHAR, WindowsAndMessaging::*},
+        };
         unsafe {
             let mut bounds = RECT::default();
             GetClientRect(self.hwnd, &mut bounds).ok()?;
             for idx in [self.end - 1, self.start] {
-                let pos = SendMessageW(self.hwnd, EM_POSFROMCHAR, Some(WPARAM(idx as usize)), None).0;
-                let mut pt = POINT { x: pos as i16 as i32, y: (pos >> 16) as i16 as i32 };
-                if pt.x >= 0 && pt.y >= 0 && pt.x < bounds.right && pt.y < bounds.bottom && ClientToScreen(self.hwnd, &mut pt).as_bool() {
-                    return Some(RECT { left: pt.x, right: pt.x + 1, top: pt.y, bottom: pt.y + 24 });
+                let pos =
+                    SendMessageW(self.hwnd, EM_POSFROMCHAR, Some(WPARAM(idx as usize)), None).0;
+                let mut pt = POINT {
+                    x: pos as i16 as i32,
+                    y: (pos >> 16) as i16 as i32,
+                };
+                if pt.x >= 0
+                    && pt.y >= 0
+                    && pt.x < bounds.right
+                    && pt.y < bounds.bottom
+                    && ClientToScreen(self.hwnd, &mut pt).as_bool()
+                {
+                    return Some(RECT {
+                        left: pt.x,
+                        right: pt.x + 1,
+                        top: pt.y,
+                        bottom: pt.y + 24,
+                    });
                 }
             }
             None
@@ -112,14 +148,28 @@ impl EditRange {
     // Called only on explicit translate/replace. Copy just the selected UTF-16
     // units; never message the control while its local buffer is locked.
     fn read(self) -> Option<Vec<u16>> {
-        use windows::Win32::{Foundation::HLOCAL, System::Memory::{LocalLock, LocalSize, LocalUnlock}, UI::{Controls::EM_GETHANDLE, WindowsAndMessaging::SendMessageW}};
-        if Self::focused() != Some(self) || (self.end - self.start) as usize > MAX_TEXT { return None; }
+        use windows::Win32::{
+            Foundation::HLOCAL,
+            System::Memory::{LocalLock, LocalSize, LocalUnlock},
+            UI::{Controls::EM_GETHANDLE, WindowsAndMessaging::SendMessageW},
+        };
+        if Self::focused() != Some(self) || (self.end - self.start) as usize > MAX_TEXT {
+            return None;
+        }
         unsafe {
             let h = HLOCAL(SendMessageW(self.hwnd, EM_GETHANDLE, None, None).0 as *mut _);
-            if h.is_invalid() || self.end as usize > LocalSize(h) / 2 { return None; }
+            if h.is_invalid() || self.end as usize > LocalSize(h) / 2 {
+                return None;
+            }
             let p = LocalLock(h).cast::<u16>();
-            if p.is_null() { return None; }
-            let text = std::slice::from_raw_parts(p.add(self.start as usize), (self.end - self.start) as usize).to_vec();
+            if p.is_null() {
+                return None;
+            }
+            let text = std::slice::from_raw_parts(
+                p.add(self.start as usize),
+                (self.end - self.start) as usize,
+            )
+            .to_vec();
             let _ = LocalUnlock(h);
             Some(text)
         }
@@ -129,6 +179,7 @@ impl EditRange {
 /// A translation request whose text has been read.
 struct Job {
     id: u32,
+    command: Option<String>,
     result: mpsc::Receiver<std::result::Result<String, ErrorCode>>,
     selection: Selection,
     original: Vec<u16>,
@@ -140,6 +191,7 @@ struct Answer {
     selection: Selection,
     original: Vec<u16>,
     text: String,
+    command: Option<String>,
 }
 
 struct Sink {
@@ -150,6 +202,7 @@ struct Sink {
     selection: Option<Selection>,
     answer: Option<Answer>,
     timer: bool,
+    commands: Vec<(String, String)>,
 }
 
 impl Drop for Sink {
@@ -164,7 +217,13 @@ thread_local! {
     static SINK: RefCell<Option<Sink>> = const { RefCell::new(None) };
 }
 
+// Concurrent TSF host processes get disjoint high halves; the low half is a
+// local sequence. Jobs are never allowed to overlap 65535 times in one host.
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
+
+fn next_id() -> u32 {
+    (std::process::id() << 16) ^ (NEXT_ID.fetch_add(1, Ordering::Relaxed) & 0xffff)
+}
 static CLASS: OnceLock<bool> = OnceLock::new();
 
 /// The hotkey `key` (a config value) is down now, with exactly its modifiers.
@@ -172,7 +231,8 @@ fn hotkey_down(key: u32, vk: u16) -> bool {
     let held = |k: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY| unsafe {
         GetKeyState(k.0 as i32) < 0
     };
-    key != 0 && key & 0xFF == vk as u32
+    key != 0
+        && key & 0xFF == vk as u32
         && held(VK_CONTROL) == (key & HOTKEY_CTRL != 0)
         && held(VK_SHIFT) == (key & HOTKEY_SHIFT != 0)
         && held(VK_MENU) == (key & HOTKEY_ALT != 0)
@@ -200,7 +260,12 @@ pub fn on_key(state: &SharedState, context: &ITfContext, vk: u16) -> bool {
     let tid = lock(state).tid;
     start(
         state,
-        Selection { source: Source::Tsf(probe.context, probe.range), tid, anchor: probe.anchor },
+        Selection {
+            source: Source::Tsf(probe.context, probe.range),
+            tid,
+            anchor: probe.anchor,
+        },
+        None,
     );
     true
 }
@@ -212,7 +277,9 @@ pub fn activate(state: SharedState) {
         return;
     }
     SINK.with_borrow_mut(|slot| {
-        let Some(sink) = slot.as_mut() else { return; };
+        let Some(sink) = slot.as_mut() else {
+            return;
+        };
         if sink.timer {
             return;
         }
@@ -224,44 +291,83 @@ pub fn activate(state: SharedState) {
 /// Releases this thread's popup, timer and pending jobs.
 pub fn deactivate() {
     SINK.with_borrow_mut(|slot| {
-        let Some(mut sink) = slot.take() else { return; };
+        let Some(mut sink) = slot.take() else {
+            return;
+        };
         if sink.timer {
             unsafe {
                 let _ = KillTimer(Some(sink.hwnd), PROBE_TIMER);
             }
         }
         sink.panel.destroy();
-        sink.job = None;
+        if let Some(job) = sink.job.take() {
+            std::thread::spawn(move || {
+                let _ = wubi_ai_proto::win::call(Request::Cancel { id: job.id }, CALL_TIMEOUT);
+            });
+        }
     });
 }
 
 /// Hides the popup and drops any state that could still reach the document.
 pub fn cancel() {
     SINK.with_borrow_mut(|slot| {
-        let Some(sink) = slot.as_mut() else { return; };
+        let Some(sink) = slot.as_mut() else {
+            return;
+        };
         sink.panel.hide();
         sink.selection = None;
         sink.answer = None;
         // A late answer must not resurface after the panel was closed.
-        sink.job = None;
+        if let Some(job) = sink.job.take() {
+            std::thread::spawn(move || {
+                let _ = wubi_ai_proto::win::call(Request::Cancel { id: job.id }, CALL_TIMEOUT);
+            });
+        }
     });
 }
 
 fn on_action(state: &Weak<Mutex<crate::state::State>>, action: Action) {
-    let Some(state) = state.upgrade() else { return; };
+    let Some(state) = state.upgrade() else {
+        return;
+    };
     match action {
-        Action::Translate => translate_current(&state),
+        Action::Translate => execute_current(&state, None),
+        Action::Execute(index) => {
+            let command = SINK.with_borrow(|slot| slot.as_ref()?.commands.get(index as usize).map(|c| c.0.clone()));
+            if let Some(command) = command { execute_current(&state, Some(command)); }
+        }
         Action::Copy => copy_answer(),
-        Action::Replace => replace(&state),
-        Action::Close => cancel(),
+        Action::Regenerate => regenerate(&state),
+        Action::Stop | Action::Close => cancel(),
     }
 }
 
 /// Translate only the selection that the clicked button represents.
-fn translate_current(state: &SharedState) {
+fn execute_current(state: &SharedState, command: Option<String>) {
     if let Some(selection) = SINK.with_borrow(|slot| slot.as_ref()?.selection.clone()) {
-        start(state, selection);
+        start(state, selection, command);
     }
+}
+
+fn regenerate(state: &SharedState) {
+    let saved = SINK.with_borrow(|slot| {
+        let sink = slot.as_ref()?;
+        let answer = sink.answer.as_ref()?;
+        Some((answer.selection.clone(), answer.command.clone()))
+    });
+    if let Some((selection, command)) = saved { start(state, selection, command); }
+}
+
+// Refresh only on opening or moving the tools, not on every probe tick.
+fn show_tools(sink: &mut Sink, anchor: RECT) {
+    sink.commands = wubi_ai_proto::commands::load_catalog()
+        .map(|catalog| catalog.commands().iter()
+            .filter(|command| command.enabled())
+            .map(|command| (command.id().to_owned(), command.name().to_owned()))
+            .collect())
+        .unwrap_or_default();
+    let names: Vec<_> = sink.commands.iter().map(|c| c.1.clone()).collect();
+    sink.panel.show_tools(&names, anchor);
 }
 
 /// Timer callback: shows, moves or hides the selection button.
@@ -281,21 +387,40 @@ fn probe_tick() {
     }
     if matches!(mode, Some(Mode::Busy | Mode::Result)) {
         let selection = SINK.with_borrow(|slot| slot.as_ref()?.selection.clone());
-        if !selection.is_some_and(|s| still_selected(&state, &s)) { cancel(); }
+        if !selection.is_some_and(|s| still_selected(&state, &s)) {
+            cancel();
+        }
         return;
     }
     let (enabled, focused, composing, tid) = {
         let st = lock(&state);
-        (st.ai_enabled, st.thread_focus, st.session.is_composing(), st.tid)
+        (
+            st.ai_enabled,
+            st.thread_focus,
+            st.session.is_composing(),
+            st.tid,
+        )
     };
     if enabled && !composing && tid != 0 {
         if let Some(edit) = EditRange::focused() {
             if let Some(anchor) = edit.anchor() {
                 SINK.with_borrow_mut(|slot| {
-                    let Some(sink) = slot.as_mut() else { return; };
-                    if mode == Some(Mode::Button) && sink.selection.as_ref().is_some_and(|s| s.anchor == anchor && matches!(s.source, Source::Edit(r) if r == edit)) { return; }
-                    sink.selection = Some(Selection { source: Source::Edit(edit), tid, anchor });
-                    sink.panel.show_button(anchor);
+                    let Some(sink) = slot.as_mut() else {
+                        return;
+                    };
+                    if mode == Some(Mode::Button)
+                        && sink.selection.as_ref().is_some_and(|s| {
+                            s.anchor == anchor && matches!(s.source, Source::Edit(r) if r == edit)
+                        })
+                    {
+                        return;
+                    }
+                    sink.selection = Some(Selection {
+                        source: Source::Edit(edit),
+                        tid,
+                        anchor,
+                    });
+                    show_tools(sink, anchor);
                 });
                 return;
             }
@@ -306,21 +431,30 @@ fn probe_tick() {
         return;
     }
     let saved = SINK.with_borrow(|slot| {
-        slot.as_ref()
-            .and_then(|sink| sink.selection.as_ref().and_then(|s| match &s.source { Source::Tsf(_, r) => Some(r.clone()), _ => None }))
+        slot.as_ref().and_then(|sink| {
+            sink.selection.as_ref().and_then(|s| match &s.source {
+                Source::Tsf(_, r) => Some(r.clone()),
+                _ => None,
+            })
+        })
     });
     let Some(probe) = probe_selection(&state, None, saved.as_ref()) else {
         hide_button();
         return;
     };
     let shown = SINK.with_borrow(|slot| {
-        slot.as_ref().is_some_and(|sink| sink.panel.mode() == Some(Mode::Button))
+        slot.as_ref()
+            .is_some_and(|sink| sink.panel.mode() == Some(Mode::Button))
     });
     SINK.with_borrow_mut(|slot| {
-        let Some(sink) = slot.as_mut() else { return; };
+        let Some(sink) = slot.as_mut() else {
+            return;
+        };
         if probe.same && shown {
             if let Some(selection) = sink.selection.as_mut() {
-                if selection.anchor == probe.anchor { return; }
+                if selection.anchor == probe.anchor {
+                    return;
+                }
                 selection.anchor = probe.anchor;
             }
         } else {
@@ -330,7 +464,7 @@ fn probe_tick() {
                 anchor: probe.anchor,
             });
         }
-        sink.panel.show_button(probe.anchor);
+        show_tools(sink, probe.anchor);
     });
 }
 
@@ -357,14 +491,19 @@ fn still_selected(state: &SharedState, selection: &Selection) -> bool {
         Source::Edit(edit) => EditRange::focused() == Some(*edit),
         Source::Tsf(context, range) => {
             let focused = lock(state).thread_focus;
-            focused && focused_context(state).as_ref() == Some(context)
-                && probe_selection(state, Some(context), Some(range)).is_some_and(|probe| probe.same)
+            focused
+                && focused_context(state).as_ref() == Some(context)
+                && probe_selection(state, Some(context), Some(range))
+                    .is_some_and(|probe| probe.same)
         }
     }
 }
 
-fn start(state: &SharedState, selection: Selection) {
-    if !still_selected(state, &selection) { return; }
+fn start(state: &SharedState, selection: Selection, command: Option<String>) {
+    if SINK.with_borrow(|slot| slot.as_ref().is_some_and(|s| s.job.is_some()))
+        || !still_selected(state, &selection) {
+        return;
+    }
     let Some((original, text)) = read_text(state, &selection) else {
         beep();
         return;
@@ -372,27 +511,47 @@ fn start(state: &SharedState, selection: Selection) {
     let Some(hwnd) = ensure_sink(state) else {
         return;
     };
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    trace!("ai: translate job {id}, {} chars", text.chars().count());
+    let id = next_id();
+    trace!("ai: job {id}, {} chars", text.chars().count());
     let (tx, result) = mpsc::channel();
     SINK.with_borrow_mut(|slot| {
-        let Some(sink) = slot.as_mut() else { return; };
+        let Some(sink) = slot.as_mut() else {
+            return;
+        };
         sink.answer = None;
         sink.selection = Some(selection.clone());
         sink.panel.show_busy(selection.anchor);
-        sink.job = Some(Job { id, result, selection, original });
+        sink.job = Some(Job {
+            id,
+            command: command.clone(),
+            result,
+            selection,
+            original,
+        });
     });
     let hwnd_raw = hwnd.0 as isize;
     std::thread::spawn(move || {
-        let request = Request::Translate { id, target: Target::Auto, text };
+        let request = match command {
+            Some(command) => Request::Execute { id, command, text },
+            None => Request::Translate { id, target: Target::Auto, text },
+        };
         let result = match wubi_ai_proto::win::call(request, CALL_TIMEOUT) {
             Ok(Response::Text { text, .. }) => Ok(text),
             Ok(Response::Error { code, .. }) => Err(code),
-            Ok(Response::Pong { .. }) | Ok(Response::Released { .. }) | Err(_) => Err(ErrorCode::Failed),
+            Ok(Response::Pong { .. }) | Ok(Response::Released { .. }) | Err(_) => {
+                Err(ErrorCode::Failed)
+            }
         };
-        if tx.send(result).is_err() { return; }
+        if tx.send(result).is_err() {
+            return;
+        }
         unsafe {
-            let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_AI_DONE, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(
+                Some(HWND(hwnd_raw as *mut _)),
+                WM_AI_DONE,
+                WPARAM(0),
+                LPARAM(0),
+            );
         }
     });
 }
@@ -431,6 +590,7 @@ fn drain_done() {
                     selection: job.selection.clone(),
                     original: job.original.clone(),
                     text: text.clone(),
+                    command: job.command,
                 });
                 sink.selection = Some(job.selection);
                 sink.panel.show_result(&text, "", anchor);
@@ -449,7 +609,11 @@ fn copy_answer() {
     }) else {
         return;
     };
-    let note = if copy_text(&text) { "已复制" } else { "复制失败" };
+    let note = if copy_text(&text) {
+        "已复制"
+    } else {
+        "复制失败"
+    };
     SINK.with_borrow_mut(|slot| {
         if let Some(sink) = slot.as_mut() {
             sink.panel.show_result(&text, note, anchor);
@@ -468,16 +632,18 @@ enum ReplaceOutcome {
 /// Replaces the selection only when it is still exactly the text that was
 /// translated, in the same document and with the thread still focused.
 fn replace(state: &SharedState) {
-    let Some(answer) = SINK.with_borrow(|slot| {
-        slot.as_ref().and_then(|sink| sink.answer.clone())
-    }) else {
+    let Some(answer) = SINK.with_borrow(|slot| slot.as_ref().and_then(|sink| sink.answer.clone()))
+    else {
         return;
     };
     let (tid, focused) = {
         let st = lock(state);
         (st.tid, st.thread_focus)
     };
-    if tid == 0 || (!focused && matches!(answer.selection.source, Source::Tsf(..))) || answer.selection.tid != tid {
+    if tid == 0
+        || (!focused && matches!(answer.selection.source, Source::Tsf(..)))
+        || answer.selection.tid != tid
+    {
         note(&answer, "窗口已失去焦点，未替换");
         return;
     }
@@ -489,13 +655,21 @@ fn replace(state: &SharedState) {
         Source::Tsf(context, range) => (context, range),
         Source::Edit(edit) => {
             use windows::Win32::UI::{Controls::EM_REPLACESEL, WindowsAndMessaging::*};
-            if edit.read().as_ref() != Some(&answer.original) || EditRange::focused() != Some(*edit) {
+            if edit.read().as_ref() != Some(&answer.original) || EditRange::focused() != Some(*edit)
+            {
                 note(&answer, "选区已改变，未替换");
             } else if unsafe { GetWindowLongW(edit.hwnd, GWL_STYLE) } & ES_READONLY != 0 {
                 note(&answer, "只读文档，请复制译文");
             } else {
                 let wide: Vec<u16> = answer.text.encode_utf16().chain(Some(0)).collect();
-                unsafe { SendMessageW(edit.hwnd, EM_REPLACESEL, Some(WPARAM(1)), Some(LPARAM(wide.as_ptr() as isize))); }
+                unsafe {
+                    SendMessageW(
+                        edit.hwnd,
+                        EM_REPLACESEL,
+                        Some(WPARAM(1)),
+                        Some(LPARAM(wide.as_ptr() as isize)),
+                    );
+                }
                 cancel();
             }
             return;
@@ -510,9 +684,8 @@ fn replace(state: &SharedState) {
         outcome: Rc::clone(&outcome),
     }
     .into();
-    let requested = unsafe {
-        context.RequestEditSession(tid, &session, TF_ES_SYNC | TF_ES_READWRITE)
-    };
+    let requested =
+        unsafe { context.RequestEditSession(tid, &session, TF_ES_SYNC | TF_ES_READWRITE) };
     match (requested.is_ok(), outcome.get()) {
         (true, ReplaceOutcome::Replaced) => cancel(),
         (true, ReplaceOutcome::Changed) => note(&answer, "选区已改变，未替换"),
@@ -524,7 +697,8 @@ fn replace(state: &SharedState) {
 fn note(answer: &Answer, text: &str) {
     SINK.with_borrow_mut(|slot| {
         if let Some(sink) = slot.as_mut() {
-            sink.panel.show_result(&answer.text, text, answer.selection.anchor);
+            sink.panel
+                .show_result(&answer.text, text, answer.selection.anchor);
             sink.answer = Some(answer.clone());
             sink.selection = Some(answer.selection.clone());
         }
@@ -575,7 +749,12 @@ fn probe_selection(
         return None;
     }
     let (range, anchor, same) = out.borrow_mut().take()?;
-    Some(Probe { context, range, anchor, same })
+    Some(Probe {
+        context,
+        range,
+        anchor,
+        same,
+    })
 }
 
 fn focused_context(state: &SharedState) -> Option<ITfContext> {
@@ -693,8 +872,14 @@ fn selected_range(context: &ITfContext, ec: u32) -> Option<ITfRange> {
     unsafe {
         let mut selections: [TF_SELECTION; 1] = std::array::from_fn(|_| TF_SELECTION::default());
         let mut fetched = 0u32;
-        context.GetSelection(ec, windows::Win32::UI::TextServices::TF_DEFAULT_SELECTION,
-            &mut selections, &mut fetched).ok()?;
+        context
+            .GetSelection(
+                ec,
+                windows::Win32::UI::TextServices::TF_DEFAULT_SELECTION,
+                &mut selections,
+                &mut fetched,
+            )
+            .ok()?;
         if fetched == 0 {
             return None;
         }
@@ -727,34 +912,59 @@ fn range_rect(context: &ITfContext, ec: u32, range: &ITfRange) -> Option<RECT> {
 // Standard Win32 edit controls may not publish input scopes. Only trust a
 // native edit when the TSF view itself is the focused control, not its parent.
 fn native_edit_password(hwnd: HWND) -> Option<bool> {
-    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowLongW, SendMessageW, ES_PASSWORD, GWL_STYLE};
     use windows::Win32::UI::Controls::EM_GETPASSWORDCHAR;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetWindowLongW, SendMessageW, ES_PASSWORD, GWL_STYLE,
+    };
     unsafe {
         let mut name = [0u16; 64];
         let len = GetClassNameW(hwnd, &mut name);
-        if len <= 0 { return None; }
+        if len <= 0 {
+            return None;
+        }
         let class = String::from_utf16_lossy(&name[..len as usize]).to_ascii_lowercase();
-        if !matches!(class.as_str(), "edit" | "richedit20w" | "richedit50w" | "richeditd2dpt") {
+        if !matches!(
+            class.as_str(),
+            "edit" | "richedit20w" | "richedit50w" | "richeditd2dpt"
+        ) {
             return None;
         }
         let style = GetWindowLongW(hwnd, GWL_STYLE);
-        if style == 0 { return None; }
+        if style == 0 {
+            return None;
+        }
         Some(style & ES_PASSWORD != 0 || SendMessageW(hwnd, EM_GETPASSWORDCHAR, None, None).0 != 0)
     }
 }
 
 fn password(context: &ITfContext, ec: u32, range: &ITfRange) -> Option<bool> {
     unsafe {
-        let native = context.GetActiveView().and_then(|view| view.GetWnd()).ok()
-            .filter(|hwnd| !hwnd.is_invalid() && *hwnd == windows::Win32::UI::Input::KeyboardAndMouse::GetFocus())
+        let native = context
+            .GetActiveView()
+            .and_then(|view| view.GetWnd())
+            .ok()
+            .filter(|hwnd| {
+                !hwnd.is_invalid()
+                    && *hwnd == windows::Win32::UI::Input::KeyboardAndMouse::GetFocus()
+            })
             .and_then(native_edit_password);
-        if native == Some(true) { return native; }
+        if native == Some(true) {
+            return native;
+        }
         // GUID_PROP_INPUTSCOPE is an application-supplied read-only property.
-        let app = context.GetAppProperty(&GUID_PROP_INPUTSCOPE).ok()
-            .and_then(|p| p.GetValue(ec, range).ok()).and_then(|v| scope_password(&v));
-        let tip = context.GetProperty(&GUID_PROP_INPUTSCOPE).ok()
-            .and_then(|p| p.GetValue(ec, range).ok()).and_then(|v| scope_password(&v));
-        if app == Some(true) || tip == Some(true) { return Some(true); }
+        let app = context
+            .GetAppProperty(&GUID_PROP_INPUTSCOPE)
+            .ok()
+            .and_then(|p| p.GetValue(ec, range).ok())
+            .and_then(|v| scope_password(&v));
+        let tip = context
+            .GetProperty(&GUID_PROP_INPUTSCOPE)
+            .ok()
+            .and_then(|p| p.GetValue(ec, range).ok())
+            .and_then(|v| scope_password(&v));
+        if app == Some(true) || tip == Some(true) {
+            return Some(true);
+        }
         app.or(tip).or(native)
     }
 }
@@ -911,6 +1121,7 @@ fn ensure_sink(state: &SharedState) -> Option<HWND> {
         let mut panel = Panel::new();
         let weak = Arc::downgrade(state);
         panel.set_handler(Arc::new(move |action| on_action(&weak, action)));
+        let commands = Vec::new();
         *slot = Some(Sink {
             state: state.clone(),
             hwnd,
@@ -919,6 +1130,7 @@ fn ensure_sink(state: &SharedState) -> Option<HWND> {
             selection: None,
             answer: None,
             timer: false,
+            commands,
         });
         Some(hwnd)
     })
@@ -948,19 +1160,53 @@ mod tests {
     #[test]
     fn multiline_edit_selection_shows_translation_button() {
         use super::*;
-        use windows::Win32::UI::{Controls::EM_SETSEL, Input::KeyboardAndMouse::SetFocus, WindowsAndMessaging::*};
+        use windows::Win32::UI::{
+            Controls::EM_SETSEL, Input::KeyboardAndMouse::SetFocus, WindowsAndMessaging::*,
+        };
         // The test drives the in-tree TIP itself. Do not also activate the
         // machine's installed TIP on this test thread when EDIT takes focus.
         #[link(name = "imm32")]
-        unsafe extern "system" { fn ImmDisableIME(thread: u32) -> BOOL; }
-        unsafe { assert!(ImmDisableIME(windows::Win32::System::Threading::GetCurrentThreadId()).as_bool()); }
+        unsafe extern "system" {
+            fn ImmDisableIME(thread: u32) -> BOOL;
+        }
+        unsafe {
+            assert!(
+                ImmDisableIME(windows::Win32::System::Threading::GetCurrentThreadId()).as_bool()
+            );
+        }
         let state = Arc::new(Mutex::new(crate::state::State::new()));
         lock(&state).tid = 1;
         unsafe {
-            let host = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!(""),
-                WS_POPUP, 0, 0, 500, 150, None, None, None, None).unwrap();
-            let edit = CreateWindowExW(WINDOW_EX_STYLE(0), w!("EDIT"), w!("abc Hello world!"),
-                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_MULTILINE as u32), 0, 0, 500, 150, Some(host), None, None, None).unwrap();
+            let host = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                500,
+                150,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let edit = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("EDIT"),
+                w!("abc Hello world!"),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_MULTILINE as u32),
+                0,
+                0,
+                500,
+                150,
+                Some(host),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
             let _ = SetFocus(Some(edit));
             activate(state.clone());
             let tick = || {
@@ -978,7 +1224,10 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
             DispatchMessageW(&timer);
-            assert_eq!(SINK.with_borrow(|s| s.as_ref().unwrap().panel.mode()), Some(Mode::Button));
+            assert_eq!(
+                SINK.with_borrow(|s| s.as_ref().unwrap().panel.mode()),
+                Some(Mode::Button)
+            );
             let panel = SINK.with_borrow(|s| s.as_ref().unwrap().panel.hwnd().unwrap());
             assert!(IsWindowVisible(panel).as_bool());
             let selected = SINK.with_borrow(|s| s.as_ref().unwrap().selection.clone().unwrap());
@@ -991,19 +1240,28 @@ mod tests {
                 assert_eq!(tick(), Some(Mode::Busy));
                 let deadline = std::time::Instant::now() + CALL_TIMEOUT;
                 let mut msg = MSG::default();
-                while !PeekMessageW(&mut msg, Some(sink), WM_AI_DONE, WM_AI_DONE, PM_REMOVE).as_bool() {
-                    assert!(std::time::Instant::now() < deadline, "translation timed out");
+                while !PeekMessageW(&mut msg, Some(sink), WM_AI_DONE, WM_AI_DONE, PM_REMOVE)
+                    .as_bool()
+                {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "translation timed out"
+                    );
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 DispatchMessageW(&msg);
                 assert_eq!(tick(), Some(Mode::Result));
-                let translated = SINK.with_borrow(|s| s.as_ref().unwrap().answer.as_ref().unwrap().text.clone());
+                let translated =
+                    SINK.with_borrow(|s| s.as_ref().unwrap().answer.as_ref().unwrap().text.clone());
                 assert!(translated.chars().any(|c| ('一'..='鿿').contains(&c)));
                 assert!(still_selected(&state, &selected));
                 replace(&state);
                 let mut buf = [0u16; 256];
                 let n = GetWindowTextW(edit, &mut buf) as usize;
-                assert_eq!(String::from_utf16_lossy(&buf[..n]), format!("abc {translated}!"));
+                assert_eq!(
+                    String::from_utf16_lossy(&buf[..n]),
+                    format!("abc {translated}!")
+                );
             } else {
                 assert_eq!(read_text(&state, &selected).unwrap().1, "Hello world");
             }
@@ -1021,10 +1279,26 @@ mod tests {
         use windows::core::w;
         use windows::Win32::UI::WindowsAndMessaging::*;
         unsafe {
-            for (class, style, expected) in [(w!("EDIT"), 0, Some(false)),
-                (w!("EDIT"), ES_PASSWORD, Some(true)), (w!("STATIC"), 0, None)] {
-                let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!(""),
-                    WS_POPUP | WINDOW_STYLE(style as u32), 0, 0, 60, 20, None, None, None, None).unwrap();
+            for (class, style, expected) in [
+                (w!("EDIT"), 0, Some(false)),
+                (w!("EDIT"), ES_PASSWORD, Some(true)),
+                (w!("STATIC"), 0, None),
+            ] {
+                let hwnd = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    class,
+                    w!(""),
+                    WS_POPUP | WINDOW_STYLE(style as u32),
+                    0,
+                    0,
+                    60,
+                    20,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
                 let result = super::native_edit_password(hwnd);
                 DestroyWindow(hwnd).unwrap();
                 assert_eq!(result, expected);
@@ -1041,11 +1315,23 @@ mod tests {
     #[test]
     fn selection_policy_fails_closed() {
         assert!(button_allowed(false, Some(false), false, true));
-        assert!(!button_allowed(true, Some(false), false, true), "empty selection");
-        assert!(!button_allowed(false, Some(true), false, true), "password field");
-        assert!(!button_allowed(false, None, false, true), "unreadable input scope");
+        assert!(
+            !button_allowed(true, Some(false), false, true),
+            "empty selection"
+        );
+        assert!(
+            !button_allowed(false, Some(true), false, true),
+            "password field"
+        );
+        assert!(
+            !button_allowed(false, None, false, true),
+            "unreadable input scope"
+        );
         assert!(!button_allowed(false, Some(false), true, true), "composing");
-        assert!(!button_allowed(false, Some(false), false, false), "no thread focus");
+        assert!(
+            !button_allowed(false, Some(false), false, false),
+            "no thread focus"
+        );
     }
 
     /// A replacement needs the identical range, text, context and focus.
@@ -1069,7 +1355,13 @@ mod tests {
             (true, true, true, false, true),
             (true, true, true, true, false),
         ] {
-            assert!(!replace_allowed(same_range, same_text, same_context, same_tid, focused));
+            assert!(!replace_allowed(
+                same_range,
+                same_text,
+                same_context,
+                same_tid,
+                focused
+            ));
         }
     }
 }

@@ -8,18 +8,17 @@ use crate::theme::{Metrics, Palette, Rgb, DARK as DARK_PALETTE, LIGHT};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::UI::Controls::SetWindowTheme;
 use windows::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawFocusRect, DrawTextW, EndPaint, FillRect, GetDC,
-    GetDeviceCaps, ReleaseDC, RoundRect, SelectObject, SetBkMode, SetTextColor,
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DRAW_TEXT_FORMAT, DT_CENTER,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_BOLD,
-    FW_NORMAL, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, LOGPIXELSY, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    PS_SOLID, SRCCOPY, TRANSPARENT,
+    GetDeviceCaps, ReleaseDC, RoundRect, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_BOLD, FW_NORMAL, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN,
+    LOGPIXELSY, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::UI::Controls::SetWindowTheme;
 use windows::Win32::UI::WindowsAndMessaging::{
     DrawIconEx, GetClientRect, GetWindowTextLengthW, GetWindowTextW, DI_NORMAL, HICON,
 };
@@ -33,7 +32,11 @@ thread_local! {
 
 /// The palette currently used by every settings window on this thread.
 pub fn palette() -> &'static Palette {
-    if DARK_MODE.with(Cell::get) { &DARK_PALETTE } else { &LIGHT }
+    if DARK_MODE.with(Cell::get) {
+        &DARK_PALETTE
+    } else {
+        &LIGHT
+    }
 }
 
 pub fn is_dark() -> bool {
@@ -88,7 +91,11 @@ pub fn solid_brush(color: Rgb) -> HBRUSH {
 fn pen(color: Rgb, width: i32) -> HPEN {
     let key = color.colorref();
     PENS.with(|cache| {
-        if let Some((_, _, cached)) = cache.borrow().iter().find(|(c, w, _)| *c == key && *w == width) {
+        if let Some((_, _, cached)) = cache
+            .borrow()
+            .iter()
+            .find(|(c, w, _)| *c == key && *w == width)
+        {
             return *cached;
         }
         let pen = unsafe { CreatePen(PS_SOLID, width, COLORREF(color.colorref())) };
@@ -168,7 +175,14 @@ pub fn text(
 
 /// One line of interface text, vertically centred in `rect`.
 pub fn line(hdc: HDC, value: &str, rect: RECT, color: Rgb, font: HFONT) -> RECT {
-    text(hdc, value, rect, color, font, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
+    text(
+        hdc,
+        value,
+        rect,
+        color,
+        font,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    )
 }
 
 pub fn fill(hdc: HDC, rect: RECT, color: Rgb) {
@@ -191,14 +205,31 @@ pub fn rounded(
     unsafe {
         let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
         let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
-        let _ = RoundRect(hdc, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
+        let _ = RoundRect(
+            hdc,
+            rect.left,
+            rect.top,
+            rect.right,
+            rect.bottom,
+            radius,
+            radius,
+        );
         SelectObject(hdc, old_pen);
         SelectObject(hdc, old_brush);
     }
 }
 
 pub fn hairline(hdc: HDC, x: i32, top: i32, bottom: i32, color: Rgb) {
-    fill(hdc, RECT { left: x, top, right: x + 1, bottom }, color);
+    fill(
+        hdc,
+        RECT {
+            left: x,
+            top,
+            right: x + 1,
+            bottom,
+        },
+        color,
+    );
 }
 
 /// A double-buffered paint session, so scrolling and theme changes do not
@@ -207,7 +238,7 @@ pub struct Buffer {
     pub hdc: HDC,
     pub rect: RECT,
     pub paint: PAINTSTRUCT,
-    memory: HDC,
+    window_dc: HDC,
     bitmap: windows::Win32::Graphics::Gdi::HBITMAP,
     old: HGDIOBJ,
 }
@@ -227,26 +258,34 @@ impl Buffer {
             let memory = CreateCompatibleDC(Some(hdc));
             let bitmap = CreateCompatibleBitmap(hdc, width, height);
             let old = SelectObject(memory, HGDIOBJ(bitmap.0));
-            Some(Self { hdc, rect, paint, memory, bitmap, old })
+            // Callers draw into the bitmap. Only finish writes to the window.
+            Some(Self {
+                hdc: memory,
+                rect,
+                paint,
+                window_dc: hdc,
+                bitmap,
+                old,
+            })
         }
     }
 
     pub fn finish(self, hwnd: HWND) {
         unsafe {
             let _ = BitBlt(
-                self.hdc,
+                self.window_dc,
                 self.rect.left,
                 self.rect.top,
                 self.rect.right - self.rect.left,
                 self.rect.bottom - self.rect.top,
-                Some(self.memory),
+                Some(self.hdc),
                 0,
                 0,
                 SRCCOPY,
             );
-            SelectObject(self.memory, self.old);
+            SelectObject(self.hdc, self.old);
             let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
-            let _ = DeleteDC(self.memory);
+            let _ = DeleteDC(self.hdc);
             let _ = EndPaint(hwnd, &self.paint);
         }
     }
@@ -291,7 +330,11 @@ pub fn push_button(
                 Rgb::hex(0xFFFFFF),
             ),
             ButtonKind::Secondary => (
-                if pressed { p.accent_soft } else { p.surface_alt },
+                if pressed {
+                    p.accent_soft
+                } else {
+                    p.surface_alt
+                },
                 p.border_strong,
                 p.text,
             ),
@@ -333,14 +376,24 @@ pub fn brand(hdc: HDC, rect: RECT, icon: isize, title: &str, subtitle: &str, fon
     line(
         hdc,
         title,
-        RECT { left: rect.left + 62, top: rect.top + 16, right: rect.right - 12, bottom: rect.top + 44 },
+        RECT {
+            left: rect.left + 62,
+            top: rect.top + 16,
+            right: rect.right - 12,
+            bottom: rect.top + 44,
+        },
         p.text,
         fonts.section,
     );
     line(
         hdc,
         subtitle,
-        RECT { left: rect.left + 62, top: rect.top + 40, right: rect.right - 12, bottom: rect.top + 64 },
+        RECT {
+            left: rect.left + 62,
+            top: rect.top + 40,
+            right: rect.right - 12,
+            bottom: rect.top + 64,
+        },
         p.text_muted,
         fonts.small,
     );
@@ -360,7 +413,12 @@ pub fn nav_item(
     let _ = unsafe { GetClientRect(hwnd, &mut rect) };
     let p = palette();
     fill(hdc, rect, p.sidebar);
-    let body = RECT { left: rect.left + 2, top: rect.top + 2, right: rect.right - 2, bottom: rect.bottom - 2 };
+    let body = RECT {
+        left: rect.left + 2,
+        top: rect.top + 2,
+        right: rect.right - 2,
+        bottom: rect.bottom - 2,
+    };
     if active {
         rounded(hdc, body, 8, p.accent_soft, p.accent_soft, 1);
         let indicator = RECT {

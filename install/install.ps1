@@ -10,7 +10,7 @@ param(
     [string]$AiPath = "",
     [string]$LlamaDir = "",
     [switch]$NoAi,
-    # GPU add-on: ggml-cuda.dll plus the NVIDIA CUDA 12 runtime (cudart, cuBLAS).
+    # GPU add-on: ggml-cuda.dll plus the NVIDIA CUDA 12/13 runtime (cudart, cuBLAS).
     [switch]$WithCuda,
     [string]$CudaDir = "",
     [switch]$RemoveCuda
@@ -128,14 +128,26 @@ Copy-Item -LiteralPath $IconPath -Destination $installedIcon -Force
 # ---- AI components (local only; models are never installed, the user picks one in settings) ----
 $AiRunName = 'WubiIME.AI'
 $RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-$CudaRuntime = @('cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll')
-$GpuFiles = @('ggml-cuda.dll') + $CudaRuntime
+$Runtime12 = @('cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll')
+$Runtime13 = @('cudart64_13.dll', 'cublas64_13.dll', 'cublasLt64_13.dll')
+$GpuFiles = @('ggml-cuda.dll') + $Runtime12 + $Runtime13
 if (-not $AiPath) { $AiPath = Join-Path $repoRoot 'target\release\wubi-ai.exe' }
 if (-not $LlamaDir) { $LlamaDir = Join-Path $repoRoot 'target\llama-dist\bin\Release' }
 $installedAi = Join-Path $InstallDir 'wubi-ai.exe'
 
 function Find-CudaDir {
-    # Newest installed CUDA 12 toolkit that really has the runtime.
+    # Prefer the matching toolkit, not CUDA_PATH which may be stale.
+    if ($CudaMajor -eq 13) {
+        $roots = Get-ChildItem Env: | Where-Object Name -Like 'CUDA_PATH_V13_*' |
+            Sort-Object { [int]($_.Name.Split('_')[-1]) } -Descending
+        foreach ($root in $roots) {
+            foreach ($sub in @('bin\x64','bin')) {
+                $dir = Join-Path $root.Value $sub
+                if (Test-Path -LiteralPath (Join-Path $dir 'cudart64_13.dll')) { return $dir }
+            }
+        }
+        return ''
+    }
     $candidates = Get-ChildItem Env: | Where-Object { $_.Name -match '^CUDA_PATH_V12_(\d+)$' } |
         Sort-Object { [int]($_.Name -replace '^CUDA_PATH_V12_', '') } -Descending |
         ForEach-Object { Join-Path $_.Value 'bin' }
@@ -151,12 +163,19 @@ if ($NoAi) {
     Write-Warning "AI components not built; skipping them (wubi-ai: $AiPath, llama.cpp DLLs: $LlamaDir)."
 } else {
     if ($WithCuda) {
+        $backend = Join-Path $LlamaDir 'ggml-cuda.dll'
+        if (-not (Test-Path -LiteralPath $backend)) { throw "GPU add-on: missing $backend" }
+        # Match the versioned DLL import without loading the backend as administrator.
+        $imports = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Get-Item -LiteralPath $backend).FullName))
+        if ($imports -match 'cublas64_13\.dll') { $CudaMajor = 13; $CudaRuntime = $Runtime13 }
+        elseif ($imports -match 'cublas64_12\.dll') { $CudaMajor = 12; $CudaRuntime = $Runtime12 }
+        else { throw 'GPU add-on: cannot determine CUDA version from ggml-cuda.dll' }
+        $imports = $null
         if (-not $CudaDir) { $CudaDir = Find-CudaDir }
-        if (-not $CudaDir) { throw 'GPU add-on: no CUDA 12 toolkit found; pass -CudaDir <folder with cudart64_12.dll>.' }
+        if (-not $CudaDir) { throw "GPU add-on: pass -CudaDir pointing to a CUDA $CudaMajor runtime directory." }
         foreach ($name in $CudaRuntime) {
             if (-not (Test-Path -LiteralPath (Join-Path $CudaDir $name))) { throw "GPU add-on: $name not found in $CudaDir" }
         }
-        if (-not (Test-Path -LiteralPath (Join-Path $LlamaDir 'ggml-cuda.dll'))) { throw "GPU add-on: ggml-cuda.dll not found in $LlamaDir" }
     }
     # The llama.cpp DLLs need the Visual C++ 2015-2022 runtime (x64).
     foreach ($name in @('msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll', 'vcomp140.dll')) {
@@ -169,8 +188,17 @@ if ($NoAi) {
     Start-Sleep -Milliseconds 500
     Write-Host "  AI    : $AiPath"
     Install-Binary $AiPath $installedAi
-    Get-ChildItem -LiteralPath $LlamaDir -Filter '*.dll' | Where-Object { $GpuFiles -notcontains $_.Name } |
+    Get-ChildItem -LiteralPath $LlamaDir -Filter '*.dll' | Where-Object { $GpuFiles -notcontains $_.Name -and $_.Name -ne 'mtmd.dll' } |
         ForEach-Object { Install-Binary $_.FullName (Join-Path $InstallDir $_.Name) }
+    # mtmd.dll may be emitted beside Release rather than with the other llama DLLs.
+    $mtmdCandidates = @((Join-Path $LlamaDir 'mtmd.dll'))
+    if ((Split-Path -Leaf $LlamaDir) -eq 'Release') {
+        $mtmdCandidates += Join-Path (Split-Path -Parent $LlamaDir) 'mtmd.dll'
+    } else {
+        $mtmdCandidates += Join-Path $LlamaDir 'Release\mtmd.dll'
+    }
+    $mtmd = $mtmdCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    if ($mtmd) { Install-Binary $mtmd (Join-Path $InstallDir 'mtmd.dll') }
     $licenseDir = Join-Path $InstallDir 'licenses'
     New-Item -ItemType Directory -Path $licenseDir -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $repoRoot 'licenses\llama.cpp-LICENSE.txt') -Destination $licenseDir -Force
@@ -178,7 +206,9 @@ if ($NoAi) {
         Write-Host "  GPU   : ggml-cuda.dll + CUDA runtime from $CudaDir"
         Install-Binary (Join-Path $LlamaDir 'ggml-cuda.dll') (Join-Path $InstallDir 'ggml-cuda.dll')
         foreach ($name in $CudaRuntime) { Install-Binary (Join-Path $CudaDir $name) (Join-Path $InstallDir $name) }
-        $eula = Join-Path (Split-Path -Parent $CudaDir) 'EULA.txt'
+        $root = Split-Path -Parent $CudaDir
+        if ((Split-Path -Leaf $CudaDir) -eq 'x64') { $root = Split-Path -Parent $root }
+        $eula = Join-Path $root 'EULA.txt'
         if (Test-Path -LiteralPath $eula) {
             Copy-Item -LiteralPath $eula -Destination (Join-Path $licenseDir 'NVIDIA-CUDA-EULA.txt') -Force
         }

@@ -2,19 +2,23 @@
 
 use std::path::PathBuf;
 
+use windows::Win32::System::Registry::{
+    HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
+};
 use windows::core::HSTRING;
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
 
 // Same key and names as `wubi_ime_core::config`.
 const KEY: &str = r"Software\WubiIME\Settings";
 pub const MODEL_PATH: &str = "AiModelPath";
+/// Qwen3 GGUF used by catalog commands.
+pub const GENERAL_MODEL_PATH: &str = "AiGeneralModelPath";
 const AI_ENABLE: &str = "AiEnable";
 /// Keep the model on the CPU even when a GPU backend is installed.
 pub const CPU_ONLY: &str = "AiCpuOnly";
 /// Used when the settings do not name a model file (`DEFAULT_AI_MODEL`).
 pub const DEFAULT_MODEL: &str = r"E:\Users\Administrator\Downloads\Hy-MT3-1.8B-Q8_0.gguf";
 
-fn read_string(name: &str) -> Option<String> {
+pub(crate) fn read_string(name: &str) -> Option<String> {
     let mut buf = vec![0u16; 1024];
     let mut size = (buf.len() * 2) as u32;
     let status = unsafe {
@@ -64,4 +68,9 @@ pub fn cpu_only() -> bool {
 
 pub fn model_path() -> PathBuf {
     PathBuf::from(read_string(MODEL_PATH).unwrap_or_else(|| DEFAULT_MODEL.to_string()))
+}
+
+/// No bundled/default general model: commands remain unavailable until configured.
+pub fn general_model_path() -> Option<PathBuf> {
+    read_string(GENERAL_MODEL_PATH).map(PathBuf::from)
 }

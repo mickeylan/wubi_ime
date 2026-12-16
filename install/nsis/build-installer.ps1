@@ -112,6 +112,19 @@ function Resolve-PayloadSource {
     return (Join-Path $BaseAiDir $Name)
 }
 
+function Resolve-OptionalMtmd {
+    $candidates = @((Join-Path $BaseAiDir 'mtmd.dll'))
+    if ((Split-Path -Leaf $BaseAiDir) -eq 'Release') {
+        $candidates += Join-Path (Split-Path -Parent $BaseAiDir) 'mtmd.dll'
+    } else {
+        $candidates += Join-Path $BaseAiDir 'Release\mtmd.dll'
+    }
+    foreach ($candidate in $candidates) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+    }
+    return ''
+}
+
 function Find-Makensis {
     param([string]$Explicit, [string]$Root)
     if ($Explicit) {
@@ -190,7 +203,7 @@ if ($wantBase) {
     # Every DLL in the AI staging directory must be declared: a new ggml CPU
     # variant is a packaging decision, not something to pick up silently.
     foreach ($dll in @(Get-ChildItem -LiteralPath $BaseAiDir -Filter '*.dll' -File)) {
-        if ($baseFiles -notcontains $dll.Name -and $dll.Name -ne 'ggml-cuda.dll') {
+        if ($baseFiles -notcontains $dll.Name -and @('ggml-cuda.dll', 'mtmd.dll') -notcontains $dll.Name) {
             throw "unlisted DLL $($dll.Name) in $BaseAiDir; add it to install\nsis\base-payload.nsh or remove it from the staging directory"
         }
     }
@@ -201,6 +214,8 @@ if ($wantBase) {
         if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "payload source not found: $source" }
         Copy-PayloadFile $source (Join-Path $baseStage $name)
     }
+    $mtmdSource = Resolve-OptionalMtmd
+    if ($mtmdSource) { Copy-PayloadFile $mtmdSource (Join-Path $baseStage 'mtmd.dll') }
     Assert-CleanTree $baseStage
 }
 

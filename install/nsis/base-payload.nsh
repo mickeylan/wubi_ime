@@ -25,6 +25,8 @@
   SetOutPath "$INSTDIR"
   File "${PAYLOAD}\wubi-ai.exe"
   File "${PAYLOAD}\llama.dll"
+  ; Optional across llama.cpp builds; when present it stays beside llama.dll.
+  File /nonfatal "${PAYLOAD}\mtmd.dll"
   File "${PAYLOAD}\ggml.dll"
   File "${PAYLOAD}\ggml-base.dll"
   File "${PAYLOAD}\ggml-cpu-x64.dll"

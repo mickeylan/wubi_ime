@@ -59,7 +59,8 @@ foreach ($key in @($tipKey, $clsidKey)) {
 
 if (Test-Path -LiteralPath $InstallDir -PathType Container) {
     # Custom directories may contain unrelated files: remove only our payload.
-    $aiFiles = @('wubi-ai.exe', 'llama.dll', 'cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll') +
+    $aiFiles = @('wubi-ai.exe', 'llama.dll', 'mtmd.dll', 'cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll',
+        'cudart64_13.dll', 'cublas64_13.dll', 'cublasLt64_13.dll') +
         @(Get-ChildItem -LiteralPath $InstallDir -Filter 'ggml*.dll' -File | ForEach-Object { $_.Name })
     foreach ($name in @('wubi_tsf.dll', 'wubi-settings.exe', 'wubi.yaml', 'wubi-roots.jpg', 'mulong.ico') + $aiFiles) {
         $path = Join-Path $InstallDir $name

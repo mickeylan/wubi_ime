@@ -1,6 +1,7 @@
 //! Non-activating Win32 candidate popup. Painting and hit testing share one
 //! measured layout; callbacks run on the TSF thread, outside the UI lock.
 
+use crate::ui_theme::{self, Palette};
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::{w, PCWSTR};
@@ -16,19 +17,29 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW,
-    LoadCursorW, RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
-    WM_PAINT, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW, LoadCursorW,
+    RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_USERDATA, HWND_TOPMOST,
+    IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
+    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCDESTROY, WM_PAINT, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
-use crate::ui_theme::{self, Palette};
+use windows::Win32::UI::WindowsAndMessaging::{
+    PostMessageW, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE,
+};
 
 const CLASS_NAME: PCWSTR = w!("WubiReplicaCandidateWindow");
+const REFLOW: u32 = WM_APP + 51;
 const GAP: i32 = 2;
+
+// Use the popup's coordinate space: unaware hosts already get Windows bitmap
+// scaling. Never change DPI awareness on the application's thread.
+fn px(value: i32, dpi: u32) -> i32 {
+    (value * dpi.clamp(96, 768) as i32 + 48) / 96
+}
 const BORDER: i32 = 1;
 /// Rounded corner radius of the popup and of the selected-candidate pill.
 const CORNER: i32 = 6;
@@ -56,7 +67,12 @@ struct Layout {
 }
 
 fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
-    RECT { left, top, right, bottom }
+    RECT {
+        left,
+        top,
+        right,
+        bottom,
+    }
 }
 
 fn contains(rc: &RECT, x: i32, y: i32) -> bool {
@@ -65,14 +81,29 @@ fn contains(rc: &RECT, x: i32, y: i32) -> bool {
 
 impl Layout {
     fn hit(&self, x: i32, y: i32) -> Option<CandidateAction> {
-        self.buttons.iter().find(|(rc, _)| contains(rc, x, y)).map(|(_, a)| *a)
-            .or_else(|| self.items.iter().position(|rc| contains(rc, x, y)).map(CandidateAction::Select))
+        self.buttons
+            .iter()
+            .find(|(rc, _)| contains(rc, x, y))
+            .map(|(_, a)| *a)
+            .or_else(|| {
+                self.items
+                    .iter()
+                    .position(|rc| contains(rc, x, y))
+                    .map(CandidateAction::Select)
+            })
     }
 }
 
 /// Geometry uses measured pixel widths, not character counts. Collapsed mode
 /// keeps every keyboard-page candidate on one row; long text is ellipsized.
-fn layout(code_width: i32, widths: &[i32], row: i32, max_width: i32, max_height: i32, expanded: bool) -> Layout {
+fn layout(
+    code_width: i32,
+    widths: &[i32],
+    row: i32,
+    max_width: i32,
+    max_height: i32,
+    expanded: bool,
+) -> Layout {
     let row = row.min((max_height - 2).max(1));
     // Only compress controls on exceptionally narrow work areas; reserve
     // positive hit widths for the header and every collapsed-page candidate.
@@ -80,8 +111,13 @@ fn layout(code_width: i32, widths: &[i32], row: i32, max_width: i32, max_height:
     let button = row.min(((max_width - 2) / slots).max(1));
     let controls = button * 4;
     let natural = code_width + widths.iter().sum::<i32>() + controls + 2;
-    let width = if expanded { natural.clamp(420, 1000) } else { natural.max(180) }
-        .min(max_width).max(2);
+    let width = if expanded {
+        natural.clamp(420, 1000)
+    } else {
+        natural.max(180)
+    }
+    .min(max_width)
+    .max(2);
     let content_right = width - BORDER;
     let button_left = content_right - controls;
     let header_width = code_width.min(if expanded || natural <= width {
@@ -95,7 +131,15 @@ fn layout(code_width: i32, widths: &[i32], row: i32, max_width: i32, max_height:
         header: rect(1, 1, 1 + header_width, 1 + row),
         ..Layout::default()
     };
-    for (i, action) in [CandidateAction::Page(-1), CandidateAction::Page(1), CandidateAction::Emoji, CandidateAction::ToggleExpanded].into_iter().enumerate() {
+    for (i, action) in [
+        CandidateAction::Page(-1),
+        CandidateAction::Page(1),
+        CandidateAction::Emoji,
+        CandidateAction::ToggleExpanded,
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let x = button_left + i as i32 * button;
         out.buttons.push((rect(x, 1, x + button, row + 1), action));
     }
@@ -115,7 +159,9 @@ fn layout(code_width: i32, widths: &[i32], row: i32, max_width: i32, max_height:
             x = 1;
             y += row;
         }
-        if y + row + BORDER > (rows * row + 2).min(max_height) { break; }
+        if y + row + BORDER > (rows * row + 2).min(max_height) {
+            break;
+        }
         out.items.push(rect(x, y, x + width, y + row));
         x += width;
         out.height = out.height.max(y + row + 1);
@@ -124,6 +170,9 @@ fn layout(code_width: i32, widths: &[i32], row: i32, max_width: i32, max_height:
 }
 
 struct CandUi {
+    dpi: u32,
+    anchor: RECT,
+    above: bool,
     code: String,
     items: Vec<String>,
     group_starts: Vec<bool>,
@@ -143,9 +192,22 @@ struct CandUi {
 impl Default for CandUi {
     fn default() -> Self {
         Self {
-            code: String::new(), items: Vec::new(), group_starts: Vec::new(), selected: 0, expanded: false,
-            visible: false, dark: false, generation: 0, hover: None, pressed: None,
-            wheel: 0, layout: Layout::default(), handler: None,
+            dpi: 96,
+            anchor: RECT::default(),
+            above: false,
+            code: String::new(),
+            items: Vec::new(),
+            group_starts: Vec::new(),
+            selected: 0,
+            expanded: false,
+            visible: false,
+            dark: false,
+            generation: 0,
+            hover: None,
+            pressed: None,
+            wheel: 0,
+            layout: Layout::default(),
+            handler: None,
         }
     }
 }
@@ -182,32 +244,71 @@ fn ensure_class() -> bool {
     })
 }
 
-unsafe extern "system" fn cand_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe extern "system" fn cand_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         // The buffered frame covers every pixel it invalidates, so erasing the
         // background here would only show a flash.
         WM_ERASEBKGND => LRESULT(1),
-        WM_PAINT => { paint(hwnd); LRESULT(0) }
+        WM_PAINT => {
+            paint(hwnd);
+            LRESULT(0)
+        }
+        WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            // A move can synchronously deliver WM_DPICHANGED. Wait for the
+            // move to finish, then use the current DPI, not a stale message.
+            let _ = PostMessageW(Some(hwnd), REFLOW, WPARAM(0), LPARAM(0));
+            LRESULT(0)
+        }
+        REFLOW => {
+            let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Mutex<CandUi>;
+            if !raw.is_null() {
+                reflow(hwnd, &*raw);
+            }
+            LRESULT(0)
+        }
         WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEWHEEL => {
             let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Mutex<CandUi>;
-            if raw.is_null() { return LRESULT(0); }
+            if raw.is_null() {
+                return LRESULT(0);
+            }
             // Never call the engine with this mutex held: it refreshes us.
             let callback = {
-                let Ok(mut ui) = (*raw).lock() else { return LRESULT(0); };
-                if !ui.visible { return LRESULT(0); }
+                let Ok(mut ui) = (*raw).lock() else {
+                    return LRESULT(0);
+                };
+                if !ui.visible {
+                    return LRESULT(0);
+                }
                 let x = lparam.0 as u16 as i16 as i32;
                 let y = (lparam.0 >> 16) as u16 as i16 as i32;
                 let hit = ui.layout.hit(x, y);
                 let action = match msg {
                     WM_MOUSEMOVE => {
                         ui.hover = hit;
-                        let mut tracking = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                        let mut tracking = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
                         let _ = TrackMouseEvent(&mut tracking);
                         None
                     }
-                    WM_MOUSELEAVE => { ui.hover = None; ui.pressed = None; None }
-                    WM_LBUTTONDOWN => { ui.pressed = hit.map(|a| (ui.generation, a)); None }
+                    WM_MOUSELEAVE => {
+                        ui.hover = None;
+                        ui.pressed = None;
+                        None
+                    }
+                    WM_LBUTTONDOWN => {
+                        ui.pressed = hit.map(|a| (ui.generation, a));
+                        None
+                    }
                     WM_LBUTTONUP => {
                         let pressed = ui.pressed.take();
                         hit.filter(|a| pressed == Some((ui.generation, *a)))
@@ -222,7 +323,9 @@ unsafe extern "system" fn cand_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 action.and_then(|a| ui.handler.clone().map(|h| (h, ui.generation, a)))
             };
             let _ = InvalidateRect(Some(hwnd), None, false);
-            if let Some((handler, generation, action)) = callback { handler(generation, action); }
+            if let Some((handler, generation, action)) = callback {
+                handler(generation, action);
+            }
             LRESULT(0)
         }
         WM_NCDESTROY => {
@@ -249,7 +352,15 @@ unsafe fn pill(hdc: HDC, rc: RECT, radius: i32, color: u32) {
     let brush = CreateSolidBrush(COLORREF(color));
     let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
     let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
-    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius.max(1), radius.max(1));
+    let _ = RoundRect(
+        hdc,
+        rc.left,
+        rc.top,
+        rc.right,
+        rc.bottom,
+        radius.max(1),
+        radius.max(1),
+    );
     SelectObject(hdc, old_pen);
     SelectObject(hdc, old_brush);
     let _ = DeleteObject(HGDIOBJ(brush.0));
@@ -260,7 +371,15 @@ unsafe fn outline(hdc: HDC, rc: RECT, radius: i32, color: u32) {
     let pen = CreatePen(PS_SOLID, 1, COLORREF(color));
     let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
     let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius.max(1), radius.max(1));
+    let _ = RoundRect(
+        hdc,
+        rc.left,
+        rc.top,
+        rc.right,
+        rc.bottom,
+        radius.max(1),
+        radius.max(1),
+    );
     SelectObject(hdc, old_brush);
     SelectObject(hdc, old_pen);
     let _ = DeleteObject(HGDIOBJ(pen.0));
@@ -269,17 +388,29 @@ unsafe fn outline(hdc: HDC, rc: RECT, radius: i32, color: u32) {
 unsafe fn text(hdc: HDC, value: &str, mut rc: RECT, color: u32, centered: bool) {
     SetTextColor(hdc, COLORREF(color));
     let mut wide: Vec<u16> = value.encode_utf16().collect();
-    DrawTextW(hdc, &mut wide, &mut rc, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | if centered { DT_CENTER } else { DT_LEFT });
+    DrawTextW(
+        hdc,
+        &mut wide,
+        &mut rc,
+        DT_SINGLELINE
+            | DT_VCENTER
+            | DT_NOPREFIX
+            | DT_END_ELLIPSIS
+            | if centered { DT_CENTER } else { DT_LEFT },
+    );
 }
 
 // Use the same enlarged system font for layout and drawing.
-unsafe fn select_candidate_font(hdc: HDC) -> (HGDIOBJ, Option<HGDIOBJ>) {
+unsafe fn select_candidate_font(hdc: HDC, dpi: u32) -> (HGDIOBJ, Option<HGDIOBJ>) {
     use windows::Win32::Graphics::Gdi::{CreateFontIndirectW, GetObjectW, LOGFONTW};
     let stock = GetStockObject(DEFAULT_GUI_FONT);
     let mut desc = LOGFONTW::default();
     let size = std::mem::size_of::<LOGFONTW>() as i32;
     if GetObjectW(stock, size, Some((&mut desc as *mut LOGFONTW).cast())) == size {
-        desc.lfHeight += if desc.lfHeight < 0 { -2 } else { 2 };
+        // DEFAULT_GUI_FONT is a legacy, non-scaling stock font. Always
+        // start from its original metrics, never from a previous frame.
+        let height = px(desc.lfHeight.abs() + 2, dpi);
+        desc.lfHeight = if desc.lfHeight < 0 { -height } else { height };
         let font = CreateFontIndirectW(&desc);
         if !font.is_invalid() {
             let obj = HGDIOBJ(font.0);
@@ -301,7 +432,8 @@ unsafe fn restore_font(hdc: HDC, (old, owned): (HGDIOBJ, Option<HGDIOBJ>)) {
 unsafe fn paint_frame(hdc: HDC, rc: RECT, ui: &CandUi) {
     let p: &Palette = ui_theme::palette_for(ui.dark);
     fill(hdc, &rc, p.surface.colorref());
-    let old_font = select_candidate_font(hdc);
+    let old_font = select_candidate_font(hdc, ui.dpi);
+    let inset = px(5, ui.dpi);
     let _ = SetBkMode(hdc, TRANSPARENT);
     // The code header gets a pale jade pill, so the pinyin reading stays
     // legible without competing with the selected candidate.
@@ -309,7 +441,7 @@ unsafe fn paint_frame(hdc: HDC, rc: RECT, ui: &CandUi) {
     let radius = ((header.bottom - header.top) / 2).max(2);
     if header.right - header.left > 2 {
         pill(hdc, header, radius, p.accent_soft.colorref());
-        header.left += 5;
+        header.left += inset;
         text(hdc, &ui.code, header, p.accent_text.colorref(), false);
     }
     for (index, rc) in ui.layout.items.iter().enumerate() {
@@ -318,34 +450,92 @@ unsafe fn paint_frame(hdc: HDC, rc: RECT, ui: &CandUi) {
         // The first candidate is highlighted by selection, never by hover, so
         // the primary choice always reads stronger than the pointer.
         let label = if selected {
-            pill(hdc, rect(rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1), 4, p.accent_soft.colorref());
+            pill(
+                hdc,
+                rect(rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1),
+                4,
+                p.accent_soft.colorref(),
+            );
             (p.accent.colorref(), p.accent_text.colorref())
         } else {
             if hovered {
-                pill(hdc, rect(rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1), 4, p.surface_alt.colorref());
+                pill(
+                    hdc,
+                    rect(rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1),
+                    4,
+                    p.surface_alt.colorref(),
+                );
             }
             (p.text_muted.colorref(), p.text.colorref())
         };
         if ui.group_starts.get(index) == Some(&true) {
-            fill(hdc, &rect(rc.left, rc.top + 5, rc.left + 1, rc.bottom - 5), p.border.colorref());
+            fill(
+                hdc,
+                &rect(rc.left, rc.top + 5, rc.left + 1, rc.bottom - 5),
+                p.border.colorref(),
+            );
         }
         // Labels originate in the engine. Splitting only affects paint;
         // selection always uses the layout's numeric offset, never text.
-        let (number, word) = ui.items[index].split_once(". ").unwrap_or(("", &ui.items[index]));
+        let (number, word) = ui.items[index]
+            .split_once(". ")
+            .unwrap_or(("", &ui.items[index]));
         let number_width = measure(hdc, &format!("{number}. ")).cx;
-        text(hdc, &format!("{number}."), rect(rc.left + 5, rc.top, (rc.left + 5 + number_width).min(rc.right), rc.bottom), label.0, false);
-        text(hdc, word, rect((rc.left + 5 + number_width).min(rc.right), rc.top, rc.right - 5, rc.bottom), label.1, false);
+        text(
+            hdc,
+            &format!("{number}."),
+            rect(
+                rc.left + inset,
+                rc.top,
+                (rc.left + inset + number_width).min(rc.right),
+                rc.bottom,
+            ),
+            label.0,
+            false,
+        );
+        text(
+            hdc,
+            word,
+            rect(
+                (rc.left + inset + number_width).min(rc.right),
+                rc.top,
+                rc.right - inset,
+                rc.bottom,
+            ),
+            label.1,
+            false,
+        );
     }
     for (index, (rc, action)) in ui.layout.buttons.iter().enumerate() {
         let hovered = ui.hover == Some(*action);
         if hovered {
-            pill(hdc, rect(rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1), 4, p.accent_soft.colorref());
+            pill(
+                hdc,
+                rect(rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1),
+                4,
+                p.accent_soft.colorref(),
+            );
         }
-        let glyph = match index { 0 => "‹", 1 => "›", 2 => "☺", _ if ui.expanded => "▴", _ => "▾" };
-        let color = if hovered { p.accent_text.colorref() } else { p.text_muted.colorref() };
+        let glyph = match index {
+            0 => "‹",
+            1 => "›",
+            2 => "☺",
+            _ if ui.expanded => "▴",
+            _ => "▾",
+        };
+        let color = if hovered {
+            p.accent_text.colorref()
+        } else {
+            p.text_muted.colorref()
+        };
         text(hdc, glyph, *rc, color, true);
     }
-    outline(hdc, rect(rc.left, rc.top, rc.right, rc.bottom), CORNER, p.border_strong.colorref());
+    outline(
+        hdc,
+        rect(rc.left, rc.top, rc.right, rc.bottom),
+        CORNER,
+        p.border_strong.colorref(),
+    );
     restore_font(hdc, old_font);
 }
 
@@ -412,12 +602,14 @@ unsafe fn round_region(hwnd: HWND, width: i32, height: i32) {
 pub struct CandidateWindow {
     hwnd: isize,
     ui: Arc<Mutex<CandUi>>,
-    above: bool,
 }
 
 impl CandidateWindow {
     pub fn new() -> Self {
-        Self { hwnd: 0, ui: Arc::new(Mutex::new(CandUi::default())), above: false }
+        Self {
+            hwnd: 0,
+            ui: Arc::new(Mutex::new(CandUi::default())),
+        }
     }
 
     pub fn set_handler(&mut self, handler: Handler) {
@@ -440,14 +632,37 @@ impl CandidateWindow {
     }
 
     fn ensure(&mut self) -> Option<HWND> {
-        if self.hwnd != 0 { return Some(HWND(self.hwnd as *mut c_void)); }
-        if !ensure_class() { return None; }
+        if self.hwnd != 0 {
+            return Some(HWND(self.hwnd as *mut c_void));
+        }
+        if !ensure_class() {
+            return None;
+        }
         let module = unsafe { GetModuleHandleW(None).unwrap_or_default() };
         let hwnd = unsafe {
-            CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST, CLASS_NAME, w!(""), WS_POPUP,
-                0, 0, 200, 32, None, None, Some(HINSTANCE(module.0)), None).ok()?
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                CLASS_NAME,
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                200,
+                32,
+                None,
+                None,
+                Some(HINSTANCE(module.0)),
+                None,
+            )
+            .ok()?
         };
-        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::into_raw(Arc::clone(&self.ui)) as isize); }
+        unsafe {
+            SetWindowLongPtrW(
+                hwnd,
+                GWLP_USERDATA,
+                Arc::into_raw(Arc::clone(&self.ui)) as isize,
+            );
+        }
         self.hwnd = hwnd.0 as isize;
         Some(hwnd)
     }
@@ -457,45 +672,39 @@ impl CandidateWindow {
         self.show_grouped(code, items, selected, anchor, Vec::new());
     }
 
-    pub fn show_grouped(&mut self, code: &str, items: &[String], selected: usize, anchor: Option<RECT>, group_starts: Vec<bool>) {
-        let Some(hwnd) = self.ensure() else { return; };
+    pub fn show_grouped(
+        &mut self,
+        code: &str,
+        items: &[String],
+        selected: usize,
+        anchor: Option<RECT>,
+        group_starts: Vec<bool>,
+    ) {
+        let Some(hwnd) = self.ensure() else {
+            return;
+        };
         let anchor = anchor.unwrap_or(rect(200, 180, 200, 198));
-        let work = work_area(&anchor);
-        let (max_width, max_height) = work.map_or((1100, 700), |rc| (rc.right - rc.left, rc.bottom - rc.top));
-        let (width, height) = {
+        {
             let mut ui = self.ui.lock().unwrap_or_else(|e| e.into_inner());
-            if ui.code != code { ui.wheel = 0; }
+            ui.anchor = anchor;
+            if ui.code != code {
+                ui.wheel = 0;
+            }
             ui.code = code.to_string();
             ui.items = items.to_vec();
             ui.group_starts = group_starts;
             ui.selected = selected;
             ui.visible = true;
             ui.dark = ui_theme::is_dark();
-            ui.invalidate_actions();
-            unsafe {
-                let hdc = GetDC(Some(hwnd));
-                let old = select_candidate_font(hdc);
-                let row = (measure(hdc, "候选Ag").cy + 12).max(28);
-                let widths: Vec<_> = items.iter().map(|s| measure(hdc, s).cx + 16).collect();
-                ui.layout = layout(measure(hdc, code).cx + 16, &widths, row, max_width, max_height, ui.expanded);
-                restore_font(hdc, old);
-                ReleaseDC(Some(hwnd), hdc);
-            }
-            (ui.layout.width, ui.layout.height)
-        };
-        let (x, y, above) = place(anchor, width, height, work, self.above);
-        self.above = above;
+        }
         unsafe {
-            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            round_region(hwnd, width, height);
-            let _ = InvalidateRect(Some(hwnd), None, false);
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            reflow(hwnd, &self.ui);
         }
     }
 
     pub fn forget_side(&mut self) {
-        self.above = false;
         let mut ui = self.ui.lock().unwrap_or_else(|e| e.into_inner());
+        ui.above = false;
         ui.expanded = false;
         ui.invalidate_actions();
     }
@@ -507,7 +716,11 @@ impl CandidateWindow {
             ui.wheel = 0;
             ui.invalidate_actions();
         }
-        if self.hwnd != 0 { unsafe { let _ = ShowWindow(HWND(self.hwnd as *mut c_void), SW_HIDE); } }
+        if self.hwnd != 0 {
+            unsafe {
+                let _ = ShowWindow(HWND(self.hwnd as *mut c_void), SW_HIDE);
+            }
+        }
     }
 
     pub fn destroy(&mut self) {
@@ -515,50 +728,191 @@ impl CandidateWindow {
         if self.hwnd != 0 {
             let hwnd = HWND(self.hwnd as *mut c_void);
             self.hwnd = 0;
-            unsafe { let _ = DestroyWindow(hwnd); }
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
         }
     }
 }
 
-impl Default for CandidateWindow { fn default() -> Self { Self::new() } }
-impl Drop for CandidateWindow { fn drop(&mut self) { self.destroy(); } }
+impl Default for CandidateWindow {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl Drop for CandidateWindow {
+    fn drop(&mut self) {
+        self.destroy();
+    }
+}
+
+unsafe fn measure_popup(hdc: HDC, ui: &CandUi, dpi: u32, bounds: (i32, i32)) -> Layout {
+    let old = select_candidate_font(hdc, dpi);
+    let row = (measure(hdc, "候选Ag").cy + px(12, dpi)).max(px(28, dpi));
+    let width = |s: &str| measure(hdc, s).cx + px(16, dpi);
+    let widths: Vec<_> = ui.items.iter().map(|s| width(s)).collect();
+    let result = layout(
+        width(&ui.code),
+        &widths,
+        row,
+        bounds.0,
+        bounds.1,
+        ui.expanded,
+    );
+    restore_font(hdc, old);
+    result
+}
+
+unsafe fn reflow(hwnd: HWND, state: &Mutex<CandUi>) {
+    let (x, y, width, height) = {
+        let mut ui = state.lock().unwrap_or_else(|e| e.into_inner());
+        if !ui.visible {
+            return;
+        }
+        let work = work_area(&ui.anchor);
+        let bounds = work.map_or((1100, 700), |rc| (rc.right - rc.left, rc.bottom - rc.top));
+        ui.invalidate_actions();
+        ui.dpi = GetDpiForWindow(hwnd).max(96);
+        let hdc = GetDC(Some(hwnd));
+        ui.layout = measure_popup(hdc, &ui, ui.dpi, bounds);
+        ReleaseDC(Some(hwnd), hdc);
+        let (width, height) = (ui.layout.width, ui.layout.height);
+        let (x, y, above) = place(ui.anchor, width, height, work, ui.above);
+        ui.above = above;
+        (x, y, width, height)
+    };
+    // Window management can re-enter the popup; never hold the UI lock here.
+    let _ = SetWindowPos(
+        hwnd,
+        Some(HWND_TOPMOST),
+        x,
+        y,
+        width,
+        height,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+    );
+    round_region(hwnd, width, height);
+    let _ = InvalidateRect(Some(hwnd), None, false);
+    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+}
 
 fn work_area(anchor: &RECT) -> Option<RECT> {
     unsafe {
         let monitor = MonitorFromRect(anchor, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        GetMonitorInfoW(monitor, &mut info).as_bool().then_some(info.rcWork)
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        GetMonitorInfoW(monitor, &mut info)
+            .as_bool()
+            .then_some(info.rcWork)
     }
 }
 
-fn place(anchor: RECT, width: i32, height: i32, work: Option<RECT>, keep_above: bool) -> (i32, i32, bool) {
+fn place(
+    anchor: RECT,
+    width: i32,
+    height: i32,
+    work: Option<RECT>,
+    keep_above: bool,
+) -> (i32, i32, bool) {
     let below = anchor.bottom + GAP;
-    let Some(work) = work else { return (anchor.left, below, false); };
+    let Some(work) = work else {
+        return (anchor.left, below, false);
+    };
     let above = anchor.top - GAP - height;
     let fits_above = above >= work.top;
     let go_above = fits_above && (keep_above || below + height > work.bottom);
     let x = anchor.left.min(work.right - width).max(work.left);
-    let y = (if go_above { above } else { below }).min(work.bottom - height).max(work.top);
+    let y = (if go_above { above } else { below })
+        .min(work.bottom - height)
+        .max(work.top);
     (x, y, go_above)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    const WORK: RECT = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
-    fn caret(left: i32, top: i32) -> RECT { rect(left, top, left + 40, top + 20) }
+    const WORK: RECT = RECT {
+        left: 0,
+        top: 0,
+        right: 1920,
+        bottom: 1040,
+    };
+    fn caret(left: i32, top: i32) -> RECT {
+        rect(left, top, left + 40, top + 20)
+    }
 
     #[test]
     fn placement_preserves_side_and_clamps_every_edge() {
-        assert_eq!(place(caret(100, 300), 200, 150, Some(WORK), false), (100, 322, false));
-        assert_eq!(place(caret(100, 1000), 200, 150, Some(WORK), false), (100, 848, true));
-        assert_eq!(place(caret(100, 900), 200, 60, Some(WORK), true), (100, 838, true));
-        assert_eq!(place(caret(100, 900), 200, 60, Some(WORK), false), (100, 922, false));
-        assert_eq!(place(caret(100, 50), 200, 150, Some(WORK), true), (100, 72, false));
-        assert_eq!(place(caret(1850, 300), 200, 150, Some(WORK), false), (1720, 322, false));
+        assert_eq!(
+            place(caret(100, 300), 200, 150, Some(WORK), false),
+            (100, 322, false)
+        );
+        assert_eq!(
+            place(caret(100, 1000), 200, 150, Some(WORK), false),
+            (100, 848, true)
+        );
+        assert_eq!(
+            place(caret(100, 900), 200, 60, Some(WORK), true),
+            (100, 838, true)
+        );
+        assert_eq!(
+            place(caret(100, 900), 200, 60, Some(WORK), false),
+            (100, 922, false)
+        );
+        assert_eq!(
+            place(caret(100, 50), 200, 150, Some(WORK), true),
+            (100, 72, false)
+        );
+        assert_eq!(
+            place(caret(1850, 300), 200, 150, Some(WORK), false),
+            (1720, 322, false)
+        );
         // New edge-avoidance contract: clamp when neither side fits.
-        assert_eq!(place(caret(100, 100), 200, 150, Some(rect(0, 0, 1920, 200)), false), (100, 50, false));
-        assert_eq!(place(caret(-1900, -40), 400, 100, Some(rect(-1920, -200, 0, 800)), false), (-1900, -18, false));
+        assert_eq!(
+            place(
+                caret(100, 100),
+                200,
+                150,
+                Some(rect(0, 0, 1920, 200)),
+                false
+            ),
+            (100, 50, false)
+        );
+        assert_eq!(
+            place(
+                caret(-1900, -40),
+                400,
+                100,
+                Some(rect(-1920, -200, 0, 800)),
+                false
+            ),
+            (-1900, -18, false)
+        );
+    }
+
+    #[test]
+    fn game_display_round_trip_restores_popup_metrics_and_hits() {
+        let ui = CandUi {
+            code: "aa".into(),
+            items: vec!["1. 工作".into(), "2. 工伤".into()],
+            ..Default::default()
+        };
+        let [desktop, game, restored] = unsafe {
+            let hdc = GetDC(None);
+            let frames = [192, 96, 192].map(|dpi| measure_popup(hdc, &ui, dpi, (3840, 2160)));
+            ReleaseDC(None, hdc);
+            frames
+        };
+        assert!(desktop.height > game.height && desktop.width > game.width);
+        assert_eq!(restored.items, desktop.items);
+        assert_eq!(restored.buttons, desktop.buttons);
+        let item = restored.items[1];
+        assert_eq!(
+            restored.hit(item.right - 1, item.bottom - 1),
+            Some(CandidateAction::Select(1))
+        );
     }
 
     #[test]
@@ -602,7 +956,10 @@ mod tests {
                     assert!(rc.right > rc.left);
                     assert_eq!(l.hit(rc.left, rc.top), Some(CandidateAction::Select(i)));
                 }
-                assert!(l.buttons.iter().all(|(rc, _)| rc.left >= 1 && rc.right <= width - 1));
+                assert!(l
+                    .buttons
+                    .iter()
+                    .all(|(rc, _)| rc.left >= 1 && rc.right <= width - 1));
             }
         }
     }
@@ -612,7 +969,10 @@ mod tests {
         let l = layout(100, &[120; 36], 28, 600, 200, true);
         assert!(l.items.len() > 9);
         assert!(l.height <= 200);
-        assert!(l.items.iter().all(|rc| rc.top >= 29 && rc.right <= l.width - 1));
+        assert!(l
+            .items
+            .iter()
+            .all(|rc| rc.top >= 29 && rc.right <= l.width - 1));
         for (i, rc) in l.items.iter().enumerate() {
             assert_eq!(l.hit(rc.left, rc.top), Some(CandidateAction::Select(i)));
         }
@@ -684,7 +1044,10 @@ mod tests {
         // The first candidate is the primary choice even before any hover.
         assert_eq!(ui.selected, 0);
         let (x, y) = spot(second);
-        assert_eq!(unsafe { frame_pixel(&ui, x, y) }, ui_theme::palette_for(false).surface.colorref());
+        assert_eq!(
+            unsafe { frame_pixel(&ui, x, y) },
+            ui_theme::palette_for(false).surface.colorref()
+        );
         ui.hover = Some(CandidateAction::Select(1));
         assert_eq!(
             unsafe { frame_pixel(&ui, x, y) },
@@ -694,11 +1057,20 @@ mod tests {
         // A dark appearance keeps the same hierarchy with its own tokens.
         ui.dark = true;
         let (x, y) = spot(first);
-        assert_eq!(unsafe { frame_pixel(&ui, x, y) }, ui_theme::palette_for(true).accent_soft.colorref());
+        assert_eq!(
+            unsafe { frame_pixel(&ui, x, y) },
+            ui_theme::palette_for(true).accent_soft.colorref()
+        );
         // The selected pill never grows over its neighbour's hit area.
         let l = layout(40, &[60, 60], row, 800, 600, false);
-        assert_eq!(l.hit(first.left, first.top), Some(CandidateAction::Select(0)));
-        assert_eq!(l.hit(second.left, second.top), Some(CandidateAction::Select(1)));
+        assert_eq!(
+            l.hit(first.left, first.top),
+            Some(CandidateAction::Select(0))
+        );
+        assert_eq!(
+            l.hit(second.left, second.top),
+            Some(CandidateAction::Select(1))
+        );
     }
 
     #[test]
@@ -712,20 +1084,38 @@ mod tests {
             assert!(ui.upgrade().unwrap().try_lock().is_ok());
             result.lock().unwrap().push((generation, action));
         }));
-        window.show("ni", &["1. 你(wq)".into(), "2. 尼".into()], 0, Some(caret(100, 100)));
+        window.show(
+            "ni",
+            &["1. 你(wq)".into(), "2. 尼".into()],
+            0,
+            Some(caret(100, 100)),
+        );
         assert_ne!(window.hwnd, 0);
         let hwnd = HWND(window.hwnd as *mut c_void);
-        let (generation, rc) = { let ui = window.ui.lock().unwrap(); (ui.generation, ui.layout.items[1]) };
+        let (generation, rc) = {
+            let ui = window.ui.lock().unwrap();
+            (ui.generation, ui.layout.items[1])
+        };
         let pos = LPARAM((((rc.top + 2) as u32) << 16 | (rc.left + 2) as u32) as isize);
         unsafe {
-            assert_eq!(SendMessageW(hwnd, WM_MOUSEACTIVATE, None, None).0, MA_NOACTIVATE as isize);
+            assert_eq!(
+                SendMessageW(hwnd, WM_MOUSEACTIVATE, None, None).0,
+                MA_NOACTIVATE as isize
+            );
             SendMessageW(hwnd, WM_LBUTTONDOWN, None, Some(pos));
             SendMessageW(hwnd, WM_LBUTTONUP, None, Some(pos));
         }
-        assert_eq!(*calls.lock().unwrap(), [(generation, CandidateAction::Select(1))]);
-        unsafe { SendMessageW(hwnd, WM_LBUTTONDOWN, None, Some(pos)); }
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [(generation, CandidateAction::Select(1))]
+        );
+        unsafe {
+            SendMessageW(hwnd, WM_LBUTTONDOWN, None, Some(pos));
+        }
         window.show("new", &["1. 新".into()], 0, None);
-        unsafe { SendMessageW(hwnd, WM_LBUTTONUP, None, Some(pos)); }
+        unsafe {
+            SendMessageW(hwnd, WM_LBUTTONUP, None, Some(pos));
+        }
         assert_eq!(calls.lock().unwrap().len(), 1);
         let buttons = window.ui.lock().unwrap().layout.buttons.clone();
         for (rc, action) in buttons {
@@ -746,7 +1136,10 @@ mod tests {
             assert_eq!(calls.lock().unwrap().len(), count);
             SendMessageW(hwnd, WM_MOUSEWHEEL, Some(WPARAM(60 << 16)), None);
         }
-        assert_eq!(calls.lock().unwrap().last().unwrap().1, CandidateAction::Page(-1));
+        assert_eq!(
+            calls.lock().unwrap().last().unwrap().1,
+            CandidateAction::Page(-1)
+        );
         // Page redraws preserve sub-detent remainders; new queries reset them.
         window.ui.lock().unwrap().wheel = 30;
         window.show("new", &["1. 新".into()], 0, None);

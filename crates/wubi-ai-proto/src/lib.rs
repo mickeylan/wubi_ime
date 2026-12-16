@@ -7,6 +7,8 @@
 
 use std::io::{self, Read, Write};
 
+pub mod commands;
+
 #[cfg(windows)]
 pub mod win;
 
@@ -20,6 +22,8 @@ pub const MAX_TEXT: usize = 32 * 1024;
 const KIND_PING: u8 = 1;
 const KIND_TRANSLATE: u8 = 2;
 const KIND_RELEASE: u8 = 3;
+const KIND_EXECUTE: u8 = 4;
+const KIND_CANCEL: u8 = 5;
 const KIND_PONG: u8 = 0x81;
 const KIND_TEXT: u8 = 0x82;
 const KIND_ERROR: u8 = 0x83;
@@ -41,7 +45,21 @@ pub enum Target {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
     Ping,
-    Translate { id: u32, target: Target, text: String },
+    Translate {
+        id: u32,
+        target: Target,
+        text: String,
+    },
+    /// Execute the catalog entry identified by `command` against source text.
+    Execute {
+        id: u32,
+        command: String,
+        text: String,
+    },
+    /// Cancel the in-flight request with this ID. Acknowledged with `Released`.
+    Cancel {
+        id: u32,
+    },
     /// Free the loaded model now and do not preload it again until the next
     /// translation. Only the settings app sends this.
     Release,
@@ -113,18 +131,32 @@ pub fn write_request(w: &mut impl Write, req: &Request) -> Result<(), ProtoError
     let mut p = header(match req {
         Request::Ping => KIND_PING,
         Request::Translate { .. } => KIND_TRANSLATE,
+        Request::Execute { .. } => KIND_EXECUTE,
+        Request::Cancel { .. } => KIND_CANCEL,
         Request::Release => KIND_RELEASE,
     });
-    if let Request::Translate { id, target, text } = req {
-        if text.len() > MAX_TEXT {
-            return Err(ProtoError::TooLarge(text.len()));
+    match req {
+        Request::Translate { id, target, text } => {
+            validate_text(text)?;
+            p.extend_from_slice(&id.to_le_bytes());
+            put_str(
+                &mut p,
+                match target {
+                    Target::Auto => "",
+                    Target::Lang(lang) => lang,
+                },
+            );
+            put_str(&mut p, text);
         }
-        p.extend_from_slice(&id.to_le_bytes());
-        put_str(&mut p, match target {
-            Target::Auto => "",
-            Target::Lang(lang) => lang,
-        });
-        put_str(&mut p, text);
+        Request::Execute { id, command, text } => {
+            validate_command(command)?;
+            validate_text(text)?;
+            p.extend_from_slice(&id.to_le_bytes());
+            put_str(&mut p, command);
+            put_str(&mut p, text);
+        }
+        Request::Cancel { id } => p.extend_from_slice(&id.to_le_bytes()),
+        Request::Ping | Request::Release => {}
     }
     write_frame(w, &p)
 }
@@ -139,12 +171,23 @@ pub fn read_request(r: &mut impl Read) -> Result<Request, ProtoError> {
             let id = c.u32()?;
             let lang = c.str()?;
             let text = c.str()?;
-            if text.len() > MAX_TEXT {
-                return Err(ProtoError::TooLarge(text.len()));
-            }
-            let target = if lang.is_empty() { Target::Auto } else { Target::Lang(lang) };
+            validate_text(&text)?;
+            let target = if lang.is_empty() {
+                Target::Auto
+            } else {
+                Target::Lang(lang)
+            };
             Request::Translate { id, target, text }
         }
+        KIND_EXECUTE => {
+            let id = c.u32()?;
+            let command = c.str()?;
+            let text = c.str()?;
+            validate_command(&command)?;
+            validate_text(&text)?;
+            Request::Execute { id, command, text }
+        }
+        KIND_CANCEL => Request::Cancel { id: c.u32()? },
         _ => return Err(ProtoError::Malformed("unknown request kind")),
     };
     c.finish()?;
@@ -183,18 +226,51 @@ pub fn read_response(r: &mut impl Read) -> Result<Response, ProtoError> {
     let payload = read_frame(r)?;
     let mut c = Cursor::open(&payload)?;
     let resp = match c.kind {
-        KIND_PONG => Response::Pong { model_ready: c.u8()? != 0 },
-        KIND_TEXT => Response::Text { id: c.u32()?, text: c.str()? },
+        KIND_PONG => Response::Pong {
+            model_ready: c.u8()? != 0,
+        },
+        KIND_TEXT => Response::Text {
+            id: c.u32()?,
+            text: c.str()?,
+        },
         KIND_ERROR => {
             let id = c.u32()?;
-            let code = ErrorCode::from_u8(c.u8()?).ok_or(ProtoError::Malformed("unknown error code"))?;
+            let code =
+                ErrorCode::from_u8(c.u8()?).ok_or(ProtoError::Malformed("unknown error code"))?;
             Response::Error { id, code }
         }
-        KIND_RELEASED => Response::Released { model_ready: c.u8()? != 0 },
+        KIND_RELEASED => Response::Released {
+            model_ready: c.u8()? != 0,
+        },
         _ => return Err(ProtoError::Malformed("unknown response kind")),
     };
     c.finish()?;
     Ok(resp)
+}
+
+fn validate_text(text: &str) -> Result<(), ProtoError> {
+    if text.len() > MAX_TEXT {
+        Err(ProtoError::TooLarge(text.len()))
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_command(command: &str) -> Result<(), ProtoError> {
+    if command.len() > commands::MAX_ID_BYTES {
+        return Err(ProtoError::TooLarge(command.len()));
+    }
+    if !command
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_lowercase)
+        || !command
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+    {
+        return Err(ProtoError::Malformed("invalid command ID"));
+    }
+    Ok(())
 }
 
 fn header(kind: u8) -> Vec<u8> {
@@ -285,7 +361,8 @@ impl<'a> Cursor<'a> {
 pub fn is_mostly_chinese(text: &str) -> bool {
     let (mut han, mut latin) = (0usize, 0usize);
     for ch in text.chars() {
-        if matches!(ch, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{2FA1F}') {
+        if matches!(ch, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{2FA1F}')
+        {
             han += 1;
         } else if ch.is_ascii_alphabetic() {
             latin += 1;
@@ -314,13 +391,37 @@ mod tests {
     fn requests_and_responses_round_trip() {
         round_trip_request(Request::Ping);
         round_trip_request(Request::Release);
-        round_trip_request(Request::Translate { id: 7, target: Target::Auto, text: "你好，世界".into() });
-        round_trip_request(Request::Translate { id: u32::MAX, target: Target::Lang("英语".into()), text: String::new() });
+        round_trip_request(Request::Cancel { id: 9 });
+        round_trip_request(Request::Execute {
+            id: 8,
+            command: "builtin.polish".into(),
+            text: "润色我".into(),
+        });
+        round_trip_request(Request::Translate {
+            id: 7,
+            target: Target::Auto,
+            text: "你好，世界".into(),
+        });
+        round_trip_request(Request::Translate {
+            id: u32::MAX,
+            target: Target::Lang("英语".into()),
+            text: String::new(),
+        });
         round_trip_response(Response::Pong { model_ready: true });
         round_trip_response(Response::Pong { model_ready: false });
         round_trip_response(Response::Released { model_ready: false });
-        round_trip_response(Response::Text { id: 7, text: "Hello, world 🌏".into() });
-        for code in [ErrorCode::NoModel, ErrorCode::Busy, ErrorCode::TooLong, ErrorCode::Failed, ErrorCode::BadRequest, ErrorCode::Loading] {
+        round_trip_response(Response::Text {
+            id: 7,
+            text: "Hello, world 🌏".into(),
+        });
+        for code in [
+            ErrorCode::NoModel,
+            ErrorCode::Busy,
+            ErrorCode::TooLong,
+            ErrorCode::Failed,
+            ErrorCode::BadRequest,
+            ErrorCode::Loading,
+        ] {
             round_trip_response(Response::Error { id: 3, code });
         }
     }
@@ -328,11 +429,37 @@ mod tests {
     #[test]
     fn consecutive_frames_read_in_order() {
         let mut buf = Vec::new();
-        write_response(&mut buf, &Response::Text { id: 1, text: "a".into() }).unwrap();
-        write_response(&mut buf, &Response::Error { id: 2, code: ErrorCode::NoModel }).unwrap();
+        write_response(
+            &mut buf,
+            &Response::Text {
+                id: 1,
+                text: "a".into(),
+            },
+        )
+        .unwrap();
+        write_response(
+            &mut buf,
+            &Response::Error {
+                id: 2,
+                code: ErrorCode::NoModel,
+            },
+        )
+        .unwrap();
         let mut r = buf.as_slice();
-        assert_eq!(read_response(&mut r).unwrap(), Response::Text { id: 1, text: "a".into() });
-        assert_eq!(read_response(&mut r).unwrap(), Response::Error { id: 2, code: ErrorCode::NoModel });
+        assert_eq!(
+            read_response(&mut r).unwrap(),
+            Response::Text {
+                id: 1,
+                text: "a".into()
+            }
+        );
+        assert_eq!(
+            read_response(&mut r).unwrap(),
+            Response::Error {
+                id: 2,
+                code: ErrorCode::NoModel
+            }
+        );
         assert!(matches!(read_response(&mut r), Err(ProtoError::Io(_))));
     }
 
@@ -344,7 +471,12 @@ mod tests {
 
     #[test]
     fn bad_input_is_rejected() {
-        let malformed = |bytes: Vec<u8>| matches!(read_request(&mut bytes.as_slice()), Err(ProtoError::Malformed(_)));
+        let malformed = |bytes: Vec<u8>| {
+            matches!(
+                read_request(&mut bytes.as_slice()),
+                Err(ProtoError::Malformed(_))
+            )
+        };
         assert!(malformed(frame(b"XX\x01\x01")), "magic");
         assert!(malformed(frame(b"WA\x02\x01")), "version");
         assert!(malformed(frame(b"WA\x01\x09")), "kind");
@@ -368,26 +500,63 @@ mod tests {
         let mut p = b"WA\x01\x83".to_vec();
         p.extend_from_slice(&1u32.to_le_bytes());
         p.push(99);
-        assert!(matches!(read_response(&mut frame(&p).as_slice()), Err(ProtoError::Malformed(_))));
+        assert!(matches!(
+            read_response(&mut frame(&p).as_slice()),
+            Err(ProtoError::Malformed(_))
+        ));
     }
 
     #[test]
     fn oversized_frames_and_texts_are_refused() {
         let huge = ((MAX_FRAME + 1) as u32).to_le_bytes();
-        assert!(matches!(read_request(&mut huge.as_slice()), Err(ProtoError::TooLarge(_))));
+        assert!(matches!(
+            read_request(&mut huge.as_slice()),
+            Err(ProtoError::TooLarge(_))
+        ));
         let text = "a".repeat(MAX_TEXT + 1);
-        let req = Request::Translate { id: 1, target: Target::Auto, text };
-        assert!(matches!(write_request(&mut Vec::new(), &req), Err(ProtoError::TooLarge(_))));
+        let req = Request::Translate {
+            id: 1,
+            target: Target::Auto,
+            text,
+        };
+        assert!(matches!(
+            write_request(&mut Vec::new(), &req),
+            Err(ProtoError::TooLarge(_))
+        ));
         let text = "字".repeat(MAX_TEXT / 3);
-        round_trip_request(Request::Translate { id: 1, target: Target::Auto, text });
+        round_trip_request(Request::Translate {
+            id: 1,
+            target: Target::Auto,
+            text,
+        });
+        let execute = Request::Execute {
+            id: 1,
+            command: "Bad ID".into(),
+            text: "text".into(),
+        };
+        assert!(matches!(
+            write_request(&mut Vec::new(), &execute),
+            Err(ProtoError::Malformed(_))
+        ));
     }
 
     #[test]
     fn truncated_stream_is_an_io_error() {
         let mut buf = Vec::new();
-        write_request(&mut buf, &Request::Translate { id: 1, target: Target::Auto, text: "hello".into() }).unwrap();
+        write_request(
+            &mut buf,
+            &Request::Translate {
+                id: 1,
+                target: Target::Auto,
+                text: "hello".into(),
+            },
+        )
+        .unwrap();
         buf.pop();
-        assert!(matches!(read_request(&mut buf.as_slice()), Err(ProtoError::Io(_))));
+        assert!(matches!(
+            read_request(&mut buf.as_slice()),
+            Err(ProtoError::Io(_))
+        ));
     }
 
     #[test]
@@ -401,6 +570,9 @@ mod tests {
 
     #[test]
     fn pipe_name_is_per_user() {
-        assert_eq!(pipe_name("S-1-5-21-1-2-3-1001"), r"\\.\pipe\WubiIME.AI.S-1-5-21-1-2-3-1001");
+        assert_eq!(
+            pipe_name("S-1-5-21-1-2-3-1001"),
+            r"\\.\pipe\WubiIME.AI.S-1-5-21-1-2-3-1001"
+        );
     }
 }

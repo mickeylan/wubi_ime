@@ -17,8 +17,13 @@ mod ai_panel;
 mod browser;
 #[path = "../../wubi-tsf/src/fullscreen.rs"]
 mod fullscreen;
+mod general;
 mod gpu;
 mod llama;
+mod ocr;
+mod screen_job;
+mod screenshot;
+mod screenshot_table;
 mod server;
 mod settings;
 mod translate;
@@ -29,11 +34,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
-use wubi_ai_proto::{win, Request, Response, Target};
+use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+use wubi_ai_proto::{Request, Response, Target, win};
 
 enum Mode {
     Serve,
+    Screen(String),
     Translate(String),
     Ask(String),
     Ping,
@@ -49,7 +55,10 @@ struct Args {
 }
 
 fn exe_dir() -> PathBuf {
-    std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default()
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_default()
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -67,6 +76,7 @@ fn parse_args() -> Result<Args, String> {
         match arg.as_str() {
             "--translate" => args.mode = Mode::Translate(value("--translate")?),
             "--ask" => args.mode = Mode::Ask(value("--ask")?),
+            "--screen" => args.mode = Mode::Screen(value("--screen")?),
             "--ping" => args.mode = Mode::Ping,
             "--to" => args.target = Target::Lang(value("--to")?),
             "--model" => args.model = Some(value("--model")?.into()),
@@ -86,12 +96,22 @@ fn main() -> ExitCode {
     let args = match parse_args() {
         Ok(args) => args,
         Err(e) => {
-            eprintln!("{e}\nusage: wubi-ai [--translate <text> | --ask <text> | --ping] [--to <语言>] [--model <gguf>] [--dll-dir <dir>] [--cpu] [--verbose]");
+            eprintln!(
+                "{e}\nusage: wubi-ai [--translate <text> | --ask <text> | --ping | --screen ocr|translate|table] [--to <语言>] [--model <gguf>] [--dll-dir <dir>] [--cpu] [--verbose]"
+            );
             return ExitCode::from(2);
         }
     };
     llama::set_verbose(args.verbose);
     match &args.mode {
+        Mode::Screen(task) => match screenshot::run(task, args.dll_dir.clone()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR};
+                unsafe { MessageBoxW(None, &windows::core::HSTRING::from(e), windows::core::w!("牧龙截图"), MB_ICONERROR); }
+                ExitCode::from(1)
+            }
+        },
         Mode::Serve => match server::serve(args.dll_dir.clone()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -100,7 +120,11 @@ fn main() -> ExitCode {
             }
         },
         Mode::Translate(text) => translate_locally(&args, text),
-        Mode::Ask(text) => ask(Request::Translate { id: 1, target: args.target.clone(), text: text.clone() }),
+        Mode::Ask(text) => ask(Request::Translate {
+            id: 1,
+            target: args.target.clone(),
+            text: text.clone(),
+        }),
         Mode::Ping => ask(Request::Ping),
     }
 }
@@ -147,7 +171,11 @@ fn translate_locally(args: &Args, text: &str) -> ExitCode {
     }
     let model = args.model.clone().unwrap_or_else(settings::model_path);
     // `--cpu` wins; otherwise the saved CPU-only option decides.
-    let gpu_layers = if args.gpu_layers >= 0 { args.gpu_layers } else { server::gpu_layers(settings::cpu_only()) };
+    let gpu_layers = if args.gpu_layers >= 0 {
+        args.gpu_layers
+    } else {
+        server::gpu_layers(settings::cpu_only())
+    };
     let mut translator = match translate::Translator::load(api, &model, gpu_layers) {
         Ok(t) => t,
         Err(e) => {
@@ -160,7 +188,12 @@ fn translate_locally(args: &Args, text: &str) -> ExitCode {
     // Run twice: the first call includes one-off GPU warm-up.
     for round in 0..2 {
         let begin = Instant::now();
-        match translator.translate(&args.target, text, begin + Duration::from_secs(120)) {
+        match translator.translate(
+            &args.target,
+            text,
+            begin + Duration::from_secs(120),
+            &std::sync::atomic::AtomicBool::new(false),
+        ) {
             Ok(out) => {
                 eprintln!("round {round}: {} ms", begin.elapsed().as_millis());
                 if round == 1 {

@@ -16,26 +16,25 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
-use windows::core::{Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GlobalFree, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::{
     SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
     SafeArrayUnaccessData,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
@@ -46,11 +45,12 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
-    GetMessageW, GetWindowThreadProcessId, KillTimer, PostMessageW, RegisterClassExW, SetTimer,
-    TranslateMessage, HWND_MESSAGE, MB_ICONWARNING, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
-    WM_TIMER, WNDCLASSEXW,
+    GetMessageW, GetWindowThreadProcessId, HWND_MESSAGE, KillTimer, MB_ICONWARNING, MSG,
+    PostMessageW, RegisterClassExW, SetTimer, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_APP, WM_TIMER, WNDCLASSEXW,
 };
-use wubi_ai_proto::{ErrorCode, Request, Response, Target, MAX_TEXT};
+use windows::core::{Interface, PCWSTR, PWSTR};
+use wubi_ai_proto::{ErrorCode, MAX_TEXT, Request, Response, Target};
 
 #[cfg(not(test))]
 const CLASS_NAME: PCWSTR = windows::core::w!("WubiReplicaBrowserWatch");
@@ -140,16 +140,37 @@ fn text_allowed(text: &str) -> bool {
 /// Whether an executable image basename is one of the browsers we watch.
 fn is_browser_exe(path: &str) -> bool {
     let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
-    BROWSER_EXES.iter().any(|known| name.eq_ignore_ascii_case(known))
+    BROWSER_EXES
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known))
+}
+
+/// Reloaded for every newly detected selection so settings changes are visible
+/// without restarting the long-lived browser watcher. Invalid catalogs fail
+/// closed to translation-only rather than exposing stale instructions.
+fn enabled_commands() -> Vec<(String, String)> {
+    wubi_ai_proto::commands::load_catalog()
+        .map(|catalog| {
+            catalog
+                .commands()
+                .iter()
+                .filter(|command| command.enabled())
+                .map(|command| (command.id().to_owned(), command.name().to_owned()))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 struct Job {
+    id: u32,
+    command: Option<String>,
     receiver: mpsc::Receiver<std::result::Result<String, ErrorCode>>,
 }
 
 struct Answer {
     text: String,
     anchor: RECT,
+    command: Option<String>,
 }
 
 struct Watcher {
@@ -159,6 +180,7 @@ struct Watcher {
     selection: Option<BrowserSelection>,
     answer: Option<Answer>,
     job: Option<Job>,
+    commands: Vec<(String, String)>,
 }
 
 impl Watcher {
@@ -200,7 +222,9 @@ impl Watcher {
         });
         self.selection = Some(found.clone());
         if !unchanged {
-            self.panel.show_button(found.anchor);
+            self.commands = enabled_commands();
+            let names: Vec<String> = self.commands.iter().map(|command| command.1.clone()).collect();
+            self.panel.show_tools(&names, found.anchor);
         }
     }
 
@@ -214,30 +238,44 @@ impl Watcher {
             return None;
         }
         let pattern: IUIAutomationTextPattern =
-            unsafe { document.GetCurrentPattern(UIA_TextPatternId) }.ok()?.cast().ok()?;
+            unsafe { document.GetCurrentPattern(UIA_TextPatternId) }
+                .ok()?
+                .cast()
+                .ok()?;
         let ranges = unsafe { pattern.GetSelection() }.ok()?;
         let count = unsafe { ranges.Length() }.ok()?;
         for index in 0..count.min(4) {
             let range = unsafe { ranges.GetElement(index) }.ok()?;
             let non_empty = unsafe {
-                range.CompareEndpoints(TextPatternRangeEndpoint_Start, &range, TextPatternRangeEndpoint_End)
+                range.CompareEndpoints(
+                    TextPatternRangeEndpoint_Start,
+                    &range,
+                    TextPatternRangeEndpoint_End,
+                )
             }
             .ok()?;
             if non_empty >= 0 {
                 continue;
             }
             let anchor = unsafe { range_rect(&range) }?;
-            return Some(BrowserSelection { window, document, range, anchor });
+            return Some(BrowserSelection {
+                window,
+                document,
+                range,
+                anchor,
+            });
         }
         None
     }
 
-    fn translate_current(&mut self) {
+    fn execute_current(&mut self, command: Option<String>) {
         if !settings::enabled() {
             self.dismiss();
             return;
         }
-        let Some(selection) = self.selection.clone() else { return; };
+        let Some(selection) = self.selection.clone() else {
+            return;
+        };
         if !still_selected(&self.uia, &selection) {
             self.dismiss();
             return;
@@ -256,11 +294,22 @@ impl Watcher {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let (tx, receiver) = mpsc::channel();
         self.answer = None;
-        self.job = Some(Job { receiver });
+        self.job = Some(Job {
+            id,
+            command: command.clone(),
+            receiver,
+        });
         self.panel.show_busy(selection.anchor);
         let hwnd_raw = self.hwnd.0 as isize;
         std::thread::spawn(move || {
-            let request = Request::Translate { id, target: Target::Auto, text };
+            let request = match command {
+                Some(command) => Request::Execute { id, command, text },
+                None => Request::Translate {
+                    id,
+                    target: Target::Auto,
+                    text,
+                },
+            };
             let result = match wubi_ai_proto::win::call(request, CALL_TIMEOUT) {
                 Ok(Response::Text { text, .. }) => Ok(text),
                 Ok(Response::Error { code, .. }) => Err(code),
@@ -283,8 +332,13 @@ impl Watcher {
     }
 
     fn drain_done(&mut self) {
-        let Some(job) = self.job.as_ref() else { return; };
-        let Ok(result) = job.receiver.try_recv() else { return; };
+        let Some(job) = self.job.as_ref() else {
+            return;
+        };
+        let Ok(result) = job.receiver.try_recv() else {
+            return;
+        };
+        let command = job.command.clone();
         self.job = None;
         let Some(selection) = self.selection.clone() else {
             self.dismiss();
@@ -296,14 +350,34 @@ impl Watcher {
         }
         match result {
             Ok(text) if text_allowed(&text) => {
-                self.answer = Some(Answer { text: text.clone(), anchor: selection.anchor });
-                self.panel.show_copy_result(&text, "", selection.anchor);
+                self.answer = Some(Answer {
+                    text: text.clone(),
+                    anchor: selection.anchor,
+                    command,
+                });
+                self.panel.show_result(&text, "", selection.anchor);
             }
             _ => {
                 beep();
                 self.dismiss();
             }
         }
+    }
+
+    fn regenerate(&mut self) {
+        let Some(answer) = self.answer.as_ref() else {
+            return;
+        };
+        self.execute_current(answer.command.clone());
+    }
+
+    fn stop(&mut self) {
+        if let Some(job) = self.job.take() {
+            std::thread::spawn(move || {
+                let _ = wubi_ai_proto::win::call(Request::Cancel { id: job.id }, CALL_TIMEOUT);
+            });
+        }
+        self.dismiss();
     }
 
     fn copy_answer(&mut self) {
@@ -314,15 +388,23 @@ impl Watcher {
         else {
             return;
         };
-        let note = if copy_text(&text, self.hwnd) { "已复制" } else { "复制失败" };
-        self.panel.show_copy_result(&text, note, anchor);
+        let note = if copy_text(&text, self.hwnd) {
+            "已复制"
+        } else {
+            "复制失败"
+        };
+        self.panel.show_result(&text, note, anchor);
     }
 
     fn dismiss(&mut self) {
         self.panel.hide();
         self.selection = None;
         self.answer = None;
-        self.job = None;
+        if let Some(job) = self.job.take() {
+            std::thread::spawn(move || {
+                let _ = wubi_ai_proto::win::call(Request::Cancel { id: job.id }, CALL_TIMEOUT);
+            });
+        }
     }
 }
 
@@ -386,7 +468,15 @@ fn run() {
         );
     }));
     WATCHER.with_borrow_mut(|slot| {
-        *slot = Some(Watcher { uia, hwnd, panel, selection: None, answer: None, job: None });
+        *slot = Some(Watcher {
+            uia,
+            hwnd,
+            panel,
+            selection: None,
+            answer: None,
+            job: None,
+            commands: enabled_commands(),
+        });
     });
     unsafe {
         SetTimer(Some(hwnd), PROBE_TIMER, PROBE_MS, None);
@@ -413,8 +503,10 @@ fn action_code(action: Action) -> usize {
     match action {
         Action::Translate => 1,
         Action::Copy => 2,
-        Action::Replace => 3,
-        Action::Close => 4,
+        Action::Regenerate => 3,
+        Action::Stop => 4,
+        Action::Close => 5,
+        Action::Execute(index) => 0x100 + index as usize,
     }
 }
 
@@ -422,21 +514,31 @@ fn action_from(code: usize) -> Option<Action> {
     Some(match code {
         1 => Action::Translate,
         2 => Action::Copy,
-        3 => Action::Replace,
-        4 => Action::Close,
+        3 => Action::Regenerate,
+        4 => Action::Stop,
+        5 => Action::Close,
+        0x100..=0x1ff => Action::Execute((code - 0x100) as u8),
         _ => return None,
     })
 }
 
 fn on_action(action: Action) {
     WATCHER.with_borrow_mut(|slot| {
-        let Some(watcher) = slot.as_mut() else { return; };
+        let Some(watcher) = slot.as_mut() else {
+            return;
+        };
         match action {
-            Action::Translate => watcher.translate_current(),
+            Action::Translate => watcher.execute_current(None),
+            Action::Execute(index) => {
+                let command = watcher.commands.get(index as usize).map(|command| command.0.clone());
+                if let Some(command) = command {
+                    watcher.execute_current(Some(command));
+                }
+            }
             Action::Copy => watcher.copy_answer(),
+            Action::Regenerate => watcher.regenerate(),
+            Action::Stop => watcher.stop(),
             Action::Close => watcher.dismiss(),
-            // A browser page is read-only: there is nothing to replace.
-            Action::Replace => {}
         }
     });
 }
@@ -522,7 +624,12 @@ fn process_image(pid: u32) -> Option<String> {
     let mut buf = [0u16; 1024];
     let mut len = buf.len() as u32;
     let result = unsafe {
-        QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
     };
     unsafe {
         let _ = CloseHandle(handle);
@@ -558,7 +665,9 @@ fn find_document(
 fn document_facts(element: &IUIAutomationElement) -> Option<DocumentFacts> {
     Some(DocumentFacts {
         control_type: unsafe { element.CurrentControlType() }.ok()?.0,
-        is_password: unsafe { element.CurrentIsPassword() }.ok().map(|v| v.as_bool()),
+        is_password: unsafe { element.CurrentIsPassword() }
+            .ok()
+            .map(|v| v.as_bool()),
     })
 }
 
@@ -569,7 +678,9 @@ fn focused_facts(uia: &IUIAutomation, pid: u32) -> Option<FocusFacts> {
     Some(FocusFacts {
         same_process: unsafe { focused.CurrentProcessId() }.ok() == Some(pid as i32),
         control_type: unsafe { focused.CurrentControlType() }.ok()?.0,
-        is_password: unsafe { focused.CurrentIsPassword() }.ok().map(|v| v.as_bool()),
+        is_password: unsafe { focused.CurrentIsPassword() }
+            .ok()
+            .map(|v| v.as_bool()),
     })
 }
 
@@ -586,17 +697,27 @@ fn still_selected(uia: &IUIAutomation, selection: &BrowserSelection) -> bool {
     if unsafe { GetForegroundWindow() } != selection.window {
         return false;
     }
-    let Some((window, pid)) = foreground_browser() else { return false; };
+    let Some((window, pid)) = foreground_browser() else {
+        return false;
+    };
     if window != selection.window {
         return false;
     }
-    let Ok(root) = (unsafe { uia.ElementFromHandle(window) }) else { return false; };
-    let Some(document) = find_document(uia, &root, pid) else { return false; };
-    let Some(facts) = document_facts(&document) else { return false; };
+    let Ok(root) = (unsafe { uia.ElementFromHandle(window) }) else {
+        return false;
+    };
+    let Some(document) = find_document(uia, &root, pid) else {
+        return false;
+    };
+    let Some(facts) = document_facts(&document) else {
+        return false;
+    };
     if !document_allowed(facts) {
         return false;
     }
-    let Some(focus) = focused_facts(uia, pid) else { return false; };
+    let Some(focus) = focused_facts(uia, pid) else {
+        return false;
+    };
     let focus_ok = focus_allowed(focus);
     let same = same_document(uia, &document, &selection.document);
     if !same {
@@ -608,15 +729,33 @@ fn still_selected(uia: &IUIAutomation, selection: &BrowserSelection) -> bool {
     else {
         return false;
     };
-    let Ok(ranges) = (unsafe { pattern.GetSelection() }) else { return false; };
-    let Ok(count) = (unsafe { ranges.Length() }) else { return false; };
+    let Ok(ranges) = (unsafe { pattern.GetSelection() }) else {
+        return false;
+    };
+    let Ok(count) = (unsafe { ranges.Length() }) else {
+        return false;
+    };
     if count < 1 {
         return false;
     }
-    let Ok(range) = (unsafe { ranges.GetElement(0) }) else { return false; };
+    let Ok(range) = (unsafe { ranges.GetElement(0) }) else {
+        return false;
+    };
     let (Ok(start), Ok(end)) = (
-        unsafe { range.CompareEndpoints(TextPatternRangeEndpoint_Start, &selection.range, TextPatternRangeEndpoint_Start) },
-        unsafe { range.CompareEndpoints(TextPatternRangeEndpoint_End, &selection.range, TextPatternRangeEndpoint_End) },
+        unsafe {
+            range.CompareEndpoints(
+                TextPatternRangeEndpoint_Start,
+                &selection.range,
+                TextPatternRangeEndpoint_Start,
+            )
+        },
+        unsafe {
+            range.CompareEndpoints(
+                TextPatternRangeEndpoint_End,
+                &selection.range,
+                TextPatternRangeEndpoint_End,
+            )
+        },
     ) else {
         return false;
     };
@@ -652,8 +791,16 @@ unsafe fn range_rect(range: &IUIAutomationTextRange) -> Option<RECT> {
 
 /// UIA returns quadruples of (x, y, width, height) in screen pixels.
 fn first_rect(values: &[f64]) -> Option<RECT> {
-    let (x, y, width, height) = (values.first()?, values.get(1)?, values.get(2)?, values.get(3)?);
-    if ![x, y, width, height].iter().all(|value| value.is_finite()) || *width <= 0.0 || *height <= 0.0 {
+    let (x, y, width, height) = (
+        values.first()?,
+        values.get(1)?,
+        values.get(2)?,
+        values.get(3)?,
+    );
+    if ![x, y, width, height].iter().all(|value| value.is_finite())
+        || *width <= 0.0
+        || *height <= 0.0
+    {
         return None;
     }
     Some(RECT {
@@ -704,9 +851,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn new_panel_actions_round_trip_without_a_replace_action() {
+        for action in [
+            Action::Translate,
+            Action::Execute(0),
+            Action::Execute(127),
+            Action::Copy,
+            Action::Regenerate,
+            Action::Stop,
+            Action::Close,
+        ] {
+            assert_eq!(action_from(action_code(action)), Some(action));
+        }
+        assert_eq!(action_from(0), None);
+        assert_eq!(action_from(0x200), None);
+    }
+
+    #[test]
     fn only_known_browser_images_are_watched() {
-        assert!(is_browser_exe(r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
-        assert!(is_browser_exe(r"C:\Program Files (x86)\Microsoft\Edge\Application\MSEDGE.EXE"));
+        assert!(is_browser_exe(
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+        ));
+        assert!(is_browser_exe(
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\MSEDGE.EXE"
+        ));
         assert!(is_browser_exe("/usr/share/firefox.exe"));
         assert!(!is_browser_exe(r"C:\Windows\System32\notepad.exe"));
         assert!(!is_browser_exe(""));
@@ -726,7 +894,10 @@ mod tests {
         assert!(document_allowed(facts(document, Some(false))));
         assert!(!document_allowed(facts(document, Some(true))));
         assert!(!document_allowed(facts(document, None)));
-        assert!(!document_allowed(facts(UIA_DocumentControlTypeId.0 + 1, Some(false))));
+        assert!(!document_allowed(facts(
+            UIA_DocumentControlTypeId.0 + 1,
+            Some(false)
+        )));
     }
 
     fn focus(control_type: i32, password: Option<bool>) -> FocusFacts {
@@ -739,11 +910,17 @@ mod tests {
 
     #[test]
     fn focus_must_stay_outside_editable_and_password_controls() {
-        assert!(focus_allowed(focus(UIA_DocumentControlTypeId.0, Some(false))));
+        assert!(focus_allowed(focus(
+            UIA_DocumentControlTypeId.0,
+            Some(false)
+        )));
         assert!(focus_allowed(focus(UIA_DocumentControlTypeId.0, None)));
         assert!(!focus_allowed(focus(UIA_EditControlTypeId.0, Some(false))));
         assert!(!focus_allowed(focus(UIA_EditControlTypeId.0, Some(true))));
-        assert!(!focus_allowed(focus(UIA_DocumentControlTypeId.0, Some(true))));
+        assert!(!focus_allowed(focus(
+            UIA_DocumentControlTypeId.0,
+            Some(true)
+        )));
         let mut other_process = focus(UIA_DocumentControlTypeId.0, Some(false));
         other_process.same_process = false;
         assert!(!focus_allowed(other_process));
@@ -777,12 +954,22 @@ mod tests {
     fn bounding_rectangles_use_the_first_finite_positive_rectangle() {
         assert_eq!(
             first_rect(&[10.0, 20.0, 30.0, 40.0]),
-            Some(RECT { left: 10, top: 20, right: 40, bottom: 60 })
+            Some(RECT {
+                left: 10,
+                top: 20,
+                right: 40,
+                bottom: 60
+            })
         );
         // Additional rectangles from a wrapped selection are ignored.
         assert_eq!(
             first_rect(&[1.0, 2.0, 3.0, 4.0, 100.0, 200.0, 300.0, 400.0]),
-            Some(RECT { left: 1, top: 2, right: 4, bottom: 6 })
+            Some(RECT {
+                left: 1,
+                top: 2,
+                right: 4,
+                bottom: 6
+            })
         );
         assert_eq!(first_rect(&[]), None);
         assert_eq!(first_rect(&[1.0, 2.0, 0.0, 4.0]), None);

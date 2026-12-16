@@ -5,32 +5,32 @@
 use crate::ui_theme;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
-use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
-    CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
-    GetDC, GetMonitorInfoW, GetStockObject, IntersectClipRect, InvalidateRect, MonitorFromRect,
-    ReleaseDC, RestoreDC, RoundRect, SaveDC, ScreenToClient, SelectObject, SetBkMode, SetTextColor,
-    SetWindowRgn, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_GUI_FONT,
-    DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-    DT_WORDBREAK, FW_NORMAL, HBRUSH, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    NULL_BRUSH, NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap,
+    CreateCompatibleDC, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush,
+    DEFAULT_CHARSET, DEFAULT_GUI_FONT, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_LEFT,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW,
+    EndPaint, FW_NORMAL, FillRect, GetDC, GetMonitorInfoW, GetStockObject, HBRUSH, HDC, HGDIOBJ,
+    IntersectClipRect, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
+    NULL_BRUSH, NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, ReleaseDC, RestoreDC,
+    RoundRect, SRCCOPY, SaveDC, ScreenToClient, SelectObject, SetBkMode, SetTextColor,
+    SetWindowRgn, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW,
-    LoadCursorW, RegisterClassExW, SetCursor, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, GWLP_USERDATA, HWND_TOPMOST, IDC_HAND, MA_NOACTIVATE, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WHEEL_DELTA, WM_CAPTURECHANGED, WM_ERASEBKGND,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
-    WM_PAINT,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
+    GetWindowLongPtrW, HWND_TOPMOST, IDC_HAND, LoadCursorW, MA_NOACTIVATE, RegisterClassExW,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, WHEEL_DELTA, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT,
     WM_SETCURSOR, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
+use windows::core::{PCWSTR, w};
 
 const CLASS_NAME: PCWSTR = w!("WubiReplicaAiPanel");
 const GAP: i32 = 6;
@@ -78,15 +78,22 @@ pub enum Mode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Translate,
+    Execute(u8),
     Copy,
-    Replace,
+    Regenerate,
+    Stop,
     Close,
 }
 
 pub type Handler = Arc<dyn Fn(Action)>;
 
 fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
-    RECT { left, top, right, bottom }
+    RECT {
+        left,
+        top,
+        right,
+        bottom,
+    }
 }
 
 fn contains(rc: &RECT, x: i32, y: i32) -> bool {
@@ -137,8 +144,17 @@ fn thumb_rect(track: RECT, content: i32, view: i32, offset: i32, scale: f32) -> 
     let thumb_h = proportional.clamp(min, track_h);
     let travel = track_h - thumb_h;
     let max = max_offset(content, view);
-    let top = if max > 0 { (travel as i64 * offset.clamp(0, max) as i64 / max as i64) as i32 } else { 0 };
-    rect(track.left, track.top + top, track.right, track.top + top + thumb_h)
+    let top = if max > 0 {
+        (travel as i64 * offset.clamp(0, max) as i64 / max as i64) as i32
+    } else {
+        0
+    };
+    rect(
+        track.left,
+        track.top + top,
+        track.right,
+        track.top + top + thumb_h,
+    )
 }
 
 /// Body offset for a thumb dragged to `pos` pixels below the top of the track.
@@ -162,8 +178,10 @@ fn label(mode: Mode, action: Action) -> &'static str {
     match (mode, action) {
         (Mode::Button, Action::Translate) => "翻译",
         (_, Action::Translate) => "翻译",
+        (_, Action::Execute(_)) => "指令",
         (_, Action::Copy) => "复制",
-        (_, Action::Replace) => "替换",
+        (_, Action::Regenerate) => "重新生成",
+        (_, Action::Stop) => "停止",
         (_, Action::Close) => "关闭",
     }
 }
@@ -218,9 +236,9 @@ fn layout_at(mode: Mode, content_height: i32, offset: i32, scale: f32) -> Layout
             let row_top = text_rect.bottom + pad;
             let row_bottom = row_top + button;
             let actions: &[Action] = match mode {
-                Mode::Busy => &[Action::Close],
+                Mode::Busy => &[Action::Stop, Action::Close],
                 Mode::CopyResult => &[Action::Copy, Action::Close],
-                _ => &[Action::Copy, Action::Replace, Action::Close],
+                _ => &[Action::Copy, Action::Regenerate, Action::Close],
             };
             let gap = px(6, scale);
             let count = actions.len() as i32;
@@ -266,7 +284,11 @@ fn place(anchor: RECT, width: i32, height: i32, work: Option<RECT>) -> (i32, i32
     let above = anchor.top - GAP - height;
     let fits_below = below + height <= work.bottom;
     let fits_above = above >= work.top;
-    let y = if fits_below || !fits_above { below } else { above };
+    let y = if fits_below || !fits_above {
+        below
+    } else {
+        above
+    };
     let x = anchor.left.min(work.right - width).max(work.left);
     let y = y.min(work.bottom - height).max(work.top);
     (x, y)
@@ -279,10 +301,11 @@ fn work_area(anchor: RECT) -> Option<RECT> {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        GetMonitorInfoW(monitor, &mut info).as_bool().then_some(info.rcWork)
+        GetMonitorInfoW(monitor, &mut info)
+            .as_bool()
+            .then_some(info.rcWork)
     }
 }
-
 
 fn screen_scale() -> f32 {
     use windows::Win32::Graphics::Gdi::{GetDeviceCaps, LOGPIXELSY};
@@ -290,11 +313,7 @@ fn screen_scale() -> f32 {
         let hdc = GetDC(None);
         let dpi = GetDeviceCaps(Some(hdc), LOGPIXELSY);
         ReleaseDC(None, hdc);
-        if dpi > 0 {
-            dpi as f32 / 96.0
-        } else {
-            1.0
-        }
+        if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 }
     }
 }
 
@@ -318,6 +337,7 @@ struct Ui {
     pressed: Option<(u64, Action)>,
     generation: u64,
     handler: Option<Handler>,
+    command_names: Vec<String>,
 }
 
 impl Ui {
@@ -341,8 +361,12 @@ impl Ui {
 
     /// Drag the thumb so its grabbed point follows the cursor at `y`.
     fn drag_to(&mut self, y: i32) {
-        let Some(grab) = self.drag else { return; };
-        let Some(bar) = self.layout.scroll else { return; };
+        let Some(grab) = self.drag else {
+            return;
+        };
+        let Some(bar) = self.layout.scroll else {
+            return;
+        };
         let track_h = bar.track.bottom - bar.track.top;
         let thumb_h = bar.thumb.bottom - bar.thumb.top;
         let pos = (y - grab - bar.track.top).clamp(0, (track_h - thumb_h).max(0));
@@ -388,6 +412,7 @@ impl Default for Ui {
             pressed: None,
             generation: 0,
             handler: None,
+            command_names: Vec::new(),
         }
     }
 }
@@ -460,9 +485,19 @@ unsafe fn text_height(value: &str, width: i32, scale: f32) -> i32 {
     }
     let hdc = GetDC(None);
     let font = select_font(hdc, scale);
-    let mut rc = RECT { left: 0, top: 0, right: width.max(1), bottom: 0 };
+    let mut rc = RECT {
+        left: 0,
+        top: 0,
+        right: width.max(1),
+        bottom: 0,
+    };
     let mut wide: Vec<u16> = value.encode_utf16().collect();
-    DrawTextW(hdc, &mut wide, &mut rc, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+    DrawTextW(
+        hdc,
+        &mut wide,
+        &mut rc,
+        DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
+    );
     restore_font(hdc, font);
     ReleaseDC(None, hdc);
     (rc.bottom - rc.top).max(1)
@@ -472,7 +507,15 @@ unsafe fn round_fill(hdc: HDC, rc: RECT, radius: i32, color: u32) {
     let brush = CreateSolidBrush(COLORREF(color));
     let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
     let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
-    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius.max(1), radius.max(1));
+    let _ = RoundRect(
+        hdc,
+        rc.left,
+        rc.top,
+        rc.right,
+        rc.bottom,
+        radius.max(1),
+        radius.max(1),
+    );
     SelectObject(hdc, old_pen);
     SelectObject(hdc, old_brush);
     let _ = DeleteObject(HGDIOBJ(brush.0));
@@ -482,7 +525,15 @@ unsafe fn round_outline(hdc: HDC, rc: RECT, radius: i32, color: u32) {
     let pen = CreatePen(PS_SOLID, 1, COLORREF(color));
     let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
     let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
-    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius.max(1), radius.max(1));
+    let _ = RoundRect(
+        hdc,
+        rc.left,
+        rc.top,
+        rc.right,
+        rc.bottom,
+        radius.max(1),
+        radius.max(1),
+    );
     SelectObject(hdc, old_brush);
     SelectObject(hdc, old_pen);
     let _ = DeleteObject(HGDIOBJ(pen.0));
@@ -507,11 +558,18 @@ unsafe fn paint_frame(hdc: HDC, rc: RECT, ui: &Ui) {
             // The selection button is the primary action: a jade pill that
             // stays legible on any page behind it.
             for (rc, action) in &ui.layout.buttons {
-                let fill_color = if ui.hover == Some(*action) { p.accent_hover } else { p.accent };
+                let fill_color = if ui.hover == Some(*action) {
+                    p.accent_hover
+                } else {
+                    p.accent
+                };
                 round_fill(hdc, *rc, radius, fill_color.colorref());
                 text(
                     hdc,
-                    label(ui.mode, *action),
+                    match action {
+                        Action::Execute(index) => ui.command_names.get(*index as usize).map(String::as_str).unwrap_or("指令"),
+                        _ => label(ui.mode, *action),
+                    },
                     *rc,
                     0x00FF_FFFF,
                     DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_CENTER,
@@ -528,19 +586,38 @@ unsafe fn paint_frame(hdc: HDC, rc: RECT, ui: &Ui) {
             full.bottom = full.top + ui.layout.content.max(1);
             let saved = SaveDC(hdc);
             let _ = IntersectClipRect(hdc, body.left, body.top, body.right, body.bottom);
-            text(hdc, &ui.text, full, p.text.colorref(), DT_WORDBREAK | DT_NOPREFIX);
+            text(
+                hdc,
+                &ui.text,
+                full,
+                p.text.colorref(),
+                DT_WORDBREAK | DT_NOPREFIX,
+            );
             if saved != 0 {
                 let _ = RestoreDC(hdc, saved);
             }
             if let Some(bar) = ui.layout.scroll {
                 // The light appearance keeps the documented neutral scrollbar.
                 let (track, line, thumb) = if ui.dark {
-                    (p.surface_alt.colorref(), p.border.colorref(), p.border_strong.colorref())
+                    (
+                        p.surface_alt.colorref(),
+                        p.border.colorref(),
+                        p.border_strong.colorref(),
+                    )
                 } else {
                     (LIGHT_TRACK, LIGHT_TRACK_EDGE, LIGHT_THUMB)
                 };
                 fill(hdc, &bar.track, track);
-                fill(hdc, &rect(bar.track.left, bar.track.top, bar.track.left + 1, bar.track.bottom), line);
+                fill(
+                    hdc,
+                    &rect(
+                        bar.track.left,
+                        bar.track.top,
+                        bar.track.left + 1,
+                        bar.track.bottom,
+                    ),
+                    line,
+                );
                 round_fill(hdc, bar.thumb, px(SCROLLBAR_WIDTH, ui.scale) / 2, thumb);
             }
             if !ui.note.is_empty() && ui.layout.note.right > ui.layout.note.left {
@@ -666,7 +743,12 @@ unsafe fn repaint(hwnd: HWND, redraw: &Redraw) {
     }
 }
 
-unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe extern "system" fn panel_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         // The buffered paint covers every pixel it invalidates, so erasing the
@@ -678,8 +760,8 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
         }
         WM_SETCURSOR => {
             let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Mutex<Ui>;
-            let over_button = !raw.is_null()
-                && (*raw).lock().map(|ui| ui.hover.is_some()).unwrap_or(false);
+            let over_button =
+                !raw.is_null() && (*raw).lock().map(|ui| ui.hover.is_some()).unwrap_or(false);
             if over_button {
                 let _ = SetCursor(Some(LoadCursorW(None, IDC_HAND).unwrap_or_default()));
                 return LRESULT(1);
@@ -695,14 +777,17 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             // over it; elsewhere it must keep scrolling the document.
             let mut at = point_of(lparam);
             let mut client = RECT::default();
-            if !ScreenToClient(hwnd, &mut at).as_bool() || GetClientRect(hwnd, &mut client).is_err()
+            if !ScreenToClient(hwnd, &mut at).as_bool()
+                || GetClientRect(hwnd, &mut client).is_err()
                 || !contains(&client, at.x, at.y)
             {
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
             let delta = ((wparam.0 >> 16) & 0xffff) as u16 as i16 as i32;
             let handled = {
-                let Ok(mut ui) = (*raw).lock() else { return LRESULT(0); };
+                let Ok(mut ui) = (*raw).lock() else {
+                    return LRESULT(0);
+                };
                 if !ui.visible {
                     return DefWindowProcW(hwnd, msg, wparam, lparam);
                 }
@@ -728,7 +813,9 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             // Never call the translation pipeline with this mutex held, and
             // never take or release capture while holding it.
             let (callback, capture, release, redraw) = {
-                let Ok(mut ui) = (*raw).lock() else { return LRESULT(0); };
+                let Ok(mut ui) = (*raw).lock() else {
+                    return LRESULT(0);
+                };
                 if !ui.visible && msg != WM_CAPTURECHANGED {
                     return LRESULT(0);
                 }
@@ -833,7 +920,14 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
 
 /// Rounded window region, consistent with the frame outline.
 unsafe fn round_region(hwnd: HWND, width: i32, height: i32, radius: i32) {
-    let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius.max(1) * 2, radius.max(1) * 2);
+    let region = CreateRoundRectRgn(
+        0,
+        0,
+        width + 1,
+        height + 1,
+        radius.max(1) * 2,
+        radius.max(1) * 2,
+    );
     if !region.is_invalid() {
         let _ = SetWindowRgn(hwnd, Some(region), true);
     }
@@ -847,7 +941,10 @@ pub struct Panel {
 
 impl Panel {
     pub fn new() -> Self {
-        Self { hwnd: 0, ui: Arc::new(Mutex::new(Ui::default())) }
+        Self {
+            hwnd: 0,
+            ui: Arc::new(Mutex::new(Ui::default())),
+        }
     }
 
     pub fn set_handler(&mut self, handler: Handler) {
@@ -885,14 +982,20 @@ impl Panel {
         }
         .ok()?;
         unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::into_raw(Arc::clone(&self.ui)) as isize);
+            SetWindowLongPtrW(
+                hwnd,
+                GWLP_USERDATA,
+                Arc::into_raw(Arc::clone(&self.ui)) as isize,
+            );
         }
         self.hwnd = hwnd.0 as isize;
         Some(hwnd)
     }
 
     fn show(&mut self, mode: Mode, text: &str, note: &str, anchor: RECT) {
-        let Some(hwnd) = self.ensure() else { return; };
+        let Some(hwnd) = self.ensure() else {
+            return;
+        };
         // Popup shows are not a key or paint path; this reads the saved
         // appearance at most once every couple of seconds.
         ui_theme::refresh_if_stale();
@@ -904,7 +1007,9 @@ impl Panel {
         let (width, height) = (layout.width, layout.height);
         let (x, y) = place(anchor, width, height, work_area(anchor));
         {
-            let Ok(mut ui) = self.ui.lock() else { return; };
+            let Ok(mut ui) = self.ui.lock() else {
+                return;
+            };
             // A status note for the same translation keeps the body where the
             // user scrolled it; a new translation starts at the top.
             let keep = ui.visible
@@ -920,7 +1025,8 @@ impl Panel {
             ui.text = text.to_owned();
             ui.note = note.to_owned();
             ui.scale = scale;
-            ui.dark = ui_theme::is_dark();
+            // The AI tool surface deliberately stays light and predictable.
+            ui.dark = false;
             ui.anchor = anchor;
             ui.content = content;
             ui.offset = offset;
@@ -947,11 +1053,44 @@ impl Panel {
     }
 
     pub fn show_button(&mut self, anchor: RECT) {
+        self.show_tools(&[], anchor);
+    }
+
+    /// Show translation plus every enabled catalog command in one light tool grid.
+    pub fn show_tools(&mut self, commands: &[String], anchor: RECT) {
         self.show(Mode::Button, "", "", anchor);
+        let scale = screen_scale();
+        let button = px(BUTTON_HEIGHT, scale);
+        let gap = px(4, scale);
+        let item = px(92, scale);
+        let count = 1 + commands.len().min(u8::MAX as usize);
+        let columns = count.min(4);
+        let rows = count.div_ceil(columns);
+        let width = columns as i32 * item + (columns as i32 - 1) * gap;
+        let height = rows as i32 * button + (rows as i32 - 1) * gap;
+        let Some(hwnd) = (self.hwnd != 0).then_some(HWND(self.hwnd as *mut c_void)) else { return; };
+        let (x, y) = place(anchor, width, height, work_area(anchor));
+        if let Ok(mut ui) = self.ui.lock() {
+            ui.command_names = commands.iter().take(u8::MAX as usize).cloned().collect();
+            ui.layout.width = width;
+            ui.layout.height = height;
+            ui.layout.buttons.clear();
+            for position in 0..count {
+                let left = (position % columns) as i32 * (item + gap);
+                let top = (position / columns) as i32 * (button + gap);
+                let action = if position == 0 { Action::Translate } else { Action::Execute((position - 1) as u8) };
+                ui.layout.buttons.push((rect(left, top, left + item, top + button), action));
+            }
+        }
+        unsafe {
+            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            round_region(hwnd, width, height, px(CORNER, scale));
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
     }
 
     pub fn show_busy(&mut self, anchor: RECT) {
-        self.show(Mode::Busy, "正在翻译…", "", anchor);
+        self.show(Mode::Busy, "正在生成…", "", anchor);
     }
 
     #[allow(dead_code)]
@@ -965,14 +1104,15 @@ impl Panel {
         self.show(Mode::CopyResult, text, note, anchor);
     }
 
-
     pub fn hide(&mut self) {
         if self.hwnd == 0 {
             return;
         }
         let hwnd = HWND(self.hwnd as *mut c_void);
         let dragging = {
-            let Ok(mut ui) = self.ui.lock() else { return; };
+            let Ok(mut ui) = self.ui.lock() else {
+                return;
+            };
             let dragging = ui.drag.take().is_some();
             clear(&mut ui);
             dragging
@@ -1052,17 +1192,22 @@ mod tests {
                         assert!(out.text.right > out.text.left);
                         assert!(out.text.bottom <= out.height);
                         assert!(out.buttons.iter().all(|(rc, _)| rc.top >= out.text.bottom));
-                        assert_eq!(out.hit(out.text.left, out.text.top), None, "text is not a button");
+                        assert_eq!(
+                            out.hit(out.text.left, out.text.top),
+                            None,
+                            "text is not a button"
+                        );
                     }
                 }
             }
-            // The result panel carries exactly the three documented actions.
+            // Results are copy-only with explicit regeneration; they never edit the host.
             let result = layout(Mode::Result, px(20, scale), scale);
             let actions: Vec<Action> = result.buttons.iter().map(|(_, action)| *action).collect();
-            assert_eq!(actions, [Action::Copy, Action::Replace, Action::Close]);
+            assert_eq!(actions, [Action::Copy, Action::Regenerate, Action::Close]);
             // A browser page result offers no write-back.
             let page = layout(Mode::CopyResult, px(20, scale), scale);
-            let page_actions: Vec<Action> = page.buttons.iter().map(|(_, action)| *action).collect();
+            let page_actions: Vec<Action> =
+                page.buttons.iter().map(|(_, action)| *action).collect();
             assert_eq!(page_actions, [Action::Copy, Action::Close]);
             assert_eq!(label(Mode::Button, Action::Translate), "翻译");
         }
@@ -1070,16 +1215,41 @@ mod tests {
 
     #[test]
     fn placement_prefers_below_then_flips_and_clamps() {
-        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
-        let anchor = RECT { left: 100, top: 200, right: 300, bottom: 220 };
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let anchor = RECT {
+            left: 100,
+            top: 200,
+            right: 300,
+            bottom: 220,
+        };
         assert_eq!(place(anchor, 200, 100, Some(work)), (100, 226));
         // Near the bottom edge the panel flips above the anchor.
-        let low = RECT { left: 100, top: 1000, right: 300, bottom: 1020 };
+        let low = RECT {
+            left: 100,
+            top: 1000,
+            right: 300,
+            bottom: 1020,
+        };
         assert_eq!(place(low, 200, 100, Some(work)), (100, 894));
         // Right edge clamps; a work area smaller than the panel still starts inside.
-        let right = RECT { left: 1850, top: 200, right: 1900, bottom: 220 };
+        let right = RECT {
+            left: 1850,
+            top: 200,
+            right: 1900,
+            bottom: 220,
+        };
         assert_eq!(place(right, 200, 100, Some(work)), (1720, 226));
-        let tiny = RECT { left: 0, top: 0, right: 80, bottom: 60 };
+        let tiny = RECT {
+            left: 0,
+            top: 0,
+            right: 80,
+            bottom: 60,
+        };
         assert_eq!(place(anchor, 200, 100, Some(tiny)), (0, 0));
         assert_eq!(place(anchor, 200, 100, None), (100, 226));
     }
@@ -1088,19 +1258,32 @@ mod tests {
     fn native_panel_never_activates_and_dispatches_one_click() {
         use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, GetFocus};
         use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
-        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GWL_EXSTYLE};
+        use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GetForegroundWindow};
 
         let mut panel = Panel::new();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&calls);
-        panel.set_handler(Arc::new(move |action| captured.lock().unwrap().push(action)));
+        panel.set_handler(Arc::new(move |action| {
+            captured.lock().unwrap().push(action)
+        }));
         let focus = unsafe { GetFocus() };
-        let anchor = RECT { left: 100, top: 100, right: 200, bottom: 120 };
+        let anchor = RECT {
+            left: 100,
+            top: 100,
+            right: 200,
+            bottom: 120,
+        };
         panel.show_button(anchor);
         let hwnd = panel.hwnd().expect("create panel");
         unsafe {
-            assert_ne!(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE.0 as isize, 0);
-            assert_eq!(SendMessageW(hwnd, WM_MOUSEACTIVATE, None, None).0, MA_NOACTIVATE as isize);
+            assert_ne!(
+                GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOACTIVATE.0 as isize,
+                0
+            );
+            assert_eq!(
+                SendMessageW(hwnd, WM_MOUSEACTIVATE, None, None).0,
+                MA_NOACTIVATE as isize
+            );
             let (rect, _) = panel.ui.lock().unwrap().layout.buttons[0];
             let center = pos((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
             // A stray release cannot click, and a down/up pair clicks once.
@@ -1109,6 +1292,13 @@ mod tests {
             SendMessageW(hwnd, WM_LBUTTONDOWN, None, Some(center));
             SendMessageW(hwnd, WM_LBUTTONUP, None, Some(center));
             assert_eq!(*calls.lock().unwrap(), [Action::Translate]);
+            panel.show_tools(&["纠错".into(), "摘要".into(), "回复".into(), "续写".into()], anchor);
+            let (last, _) = panel.ui.lock().unwrap().layout.buttons[4];
+            assert!(last.top >= rect.bottom);
+            let point = pos((last.left + last.right) / 2, (last.top + last.bottom) / 2);
+            SendMessageW(hwnd, WM_LBUTTONDOWN, None, Some(point));
+            SendMessageW(hwnd, WM_LBUTTONUP, None, Some(point));
+            assert_eq!(*calls.lock().unwrap(), [Action::Translate, Action::Execute(3)]);
             assert_eq!(panel.mode(), Some(Mode::Button));
             calls.lock().unwrap().clear();
 
@@ -1154,7 +1344,7 @@ mod tests {
     /// which is exactly what the buffered paint copies to the screen.
     unsafe fn frame_pixel(ui: &Ui, x: i32, y: i32) -> u32 {
         use windows::Win32::Graphics::Gdi::{
-            CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetPixel, CLR_INVALID,
+            CLR_INVALID, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetPixel,
         };
 
         let (width, height) = (ui.layout.width.max(1), ui.layout.height.max(1));
@@ -1181,13 +1371,24 @@ mod tests {
         let mut panel = Panel::new();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&calls);
-        panel.set_handler(Arc::new(move |action| captured.lock().unwrap().push(action)));
-        let anchor = RECT { left: 80, top: 120, right: 220, bottom: 140 };
+        panel.set_handler(Arc::new(move |action| {
+            captured.lock().unwrap().push(action)
+        }));
+        let anchor = RECT {
+            left: 80,
+            top: 120,
+            right: 220,
+            bottom: 140,
+        };
         panel.show_result("示例译文", "", anchor);
         let hwnd = panel.hwnd().expect("create panel");
         let (copy, replace, text) = {
             let ui = panel.ui.lock().unwrap();
-            (ui.layout.buttons[0].0, ui.layout.buttons[1].0, ui.layout.text)
+            (
+                ui.layout.buttons[0].0,
+                ui.layout.buttons[1].0,
+                ui.layout.text,
+            )
         };
         let center = |rc: RECT| pos((rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2);
         let mut update = RECT::default();
@@ -1211,7 +1412,12 @@ mod tests {
 
             // Leaving for the body clears the highlight locally.
             let _ = ValidateRect(Some(hwnd), None);
-            SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(pos(text.left + 4, text.top + 4)));
+            SendMessageW(
+                hwnd,
+                WM_MOUSEMOVE,
+                None,
+                Some(pos(text.left + 4, text.top + 4)),
+            );
             assert!(GetUpdateRect(hwnd, Some(&mut update), false).as_bool());
             assert_eq!(update, copy);
 
@@ -1226,7 +1432,12 @@ mod tests {
             assert!(GetUpdateRect(hwnd, Some(&mut update), false).as_bool());
             assert_eq!(
                 update,
-                RECT { left: copy.left, top: copy.top, right: replace.right, bottom: copy.bottom },
+                RECT {
+                    left: copy.left,
+                    top: copy.top,
+                    right: replace.right,
+                    bottom: copy.bottom
+                },
                 "a crossing between neighbours stays in the button row"
             );
             assert!(update.top >= text.bottom);
@@ -1255,9 +1466,14 @@ mod tests {
         };
         let bar = ui.layout.scroll.expect("a long body gets a scrollbar");
         let buttons = ui.layout.buttons.clone();
-        let (copy_x, copy_y) = (buttons[0].0.left + 4, (buttons[0].0.top + buttons[0].0.bottom) / 2);
-        let (replace_x, replace_y) =
-            (buttons[1].0.left + 4, (buttons[1].0.top + buttons[1].0.bottom) / 2);
+        let (copy_x, copy_y) = (
+            buttons[0].0.left + 4,
+            (buttons[0].0.top + buttons[0].0.bottom) / 2,
+        );
+        let (replace_x, replace_y) = (
+            buttons[1].0.left + 4,
+            (buttons[1].0.top + buttons[1].0.bottom) / 2,
+        );
         // The wrapped lines stop well before the right edge of the body.
         let (body_x, body_y) = (ui.layout.text.right - 4, ui.layout.text.top + 4);
         let (thumb_x, thumb_y) = ((bar.thumb.left + bar.thumb.right) / 2, bar.thumb.top + 2);
@@ -1269,7 +1485,10 @@ mod tests {
             0x00FF_EBD9,
             "hover paints only the button under the cursor"
         );
-        assert_eq!(unsafe { frame_pixel(&ui, replace_x, replace_y) }, 0x00F0_F0F0);
+        assert_eq!(
+            unsafe { frame_pixel(&ui, replace_x, replace_y) },
+            0x00F0_F0F0
+        );
         assert_eq!(
             unsafe { frame_pixel(&ui, body_x, body_y) },
             0x00FF_FFFF,
@@ -1373,15 +1592,20 @@ mod tests {
             assert_eq!(end_bar.offset, bar.max);
             assert_eq!(end_bar.thumb.bottom, end_bar.track.bottom);
             assert!(end_bar.thumb.top >= end_bar.track.top);
-            assert!(end_bar.thumb.bottom - end_bar.thumb.top
-                >= px(SCROLLBAR_MIN_THUMB, scale).min(end_bar.track.bottom - end_bar.track.top));
+            assert!(
+                end_bar.thumb.bottom - end_bar.thumb.top
+                    >= px(SCROLLBAR_MIN_THUMB, scale).min(end_bar.track.bottom - end_bar.track.top)
+            );
 
             // Offsets beyond either end clamp instead of overshooting.
             let past = layout_at(Mode::Result, content, bar.max * 4 + 99, scale);
             assert_eq!(past.scroll.unwrap().offset, bar.max);
             let before = layout_at(Mode::Result, content, -999, scale);
             assert_eq!(before.scroll.unwrap().offset, 0);
-            assert_eq!(before.scroll.unwrap().thumb.top, before.scroll.unwrap().track.top);
+            assert_eq!(
+                before.scroll.unwrap().thumb.top,
+                before.scroll.unwrap().track.top
+            );
             assert_eq!(end.buttons, top.buttons);
         }
     }
@@ -1392,7 +1616,10 @@ mod tests {
         let thumb_h = 64;
         let max = 1280;
         assert_eq!(offset_for_thumb(track_h, thumb_h, 0, max), 0);
-        assert_eq!(offset_for_thumb(track_h, thumb_h, track_h - thumb_h, max), max);
+        assert_eq!(
+            offset_for_thumb(track_h, thumb_h, track_h - thumb_h, max),
+            max
+        );
         assert_eq!(offset_for_thumb(track_h, thumb_h, 10_000, max), max);
         assert_eq!(offset_for_thumb(track_h, thumb_h, -10_000, max), 0);
         // A thumb as tall as its track, or an empty range, cannot move.
@@ -1418,9 +1645,16 @@ mod tests {
         let mut panel = Panel::new();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&calls);
-        panel.set_handler(Arc::new(move |action| captured.lock().unwrap().push(action)));
+        panel.set_handler(Arc::new(move |action| {
+            captured.lock().unwrap().push(action)
+        }));
         let focus = unsafe { GetFocus() };
-        let anchor = RECT { left: 60, top: 80, right: 180, bottom: 100 };
+        let anchor = RECT {
+            left: 60,
+            top: 80,
+            right: 180,
+            bottom: 100,
+        };
 
         // A short translation shows no scrollbar and ignores the wheel.
         panel.show_result("示例译文", "", anchor);
@@ -1428,7 +1662,12 @@ mod tests {
         let short_h = window_rect(hwnd).bottom - window_rect(hwnd).top;
         unsafe {
             assert!(panel.ui.lock().unwrap().layout.scroll.is_none());
-            SendMessageW(hwnd, WM_MOUSEWHEEL, Some(wheel(-(WHEEL_DELTA as i32))), Some(screen_point(hwnd, 20, 20)));
+            SendMessageW(
+                hwnd,
+                WM_MOUSEWHEEL,
+                Some(wheel(-(WHEEL_DELTA as i32))),
+                Some(screen_point(hwnd, 20, 20)),
+            );
             assert_eq!(panel.ui.lock().unwrap().offset, 0);
             assert!(calls.lock().unwrap().is_empty());
         }
@@ -1442,7 +1681,12 @@ mod tests {
             let buttons = panel.ui.lock().unwrap().layout.buttons.clone();
             let down = screen_point(hwnd, 20, 20);
             let up = screen_point(hwnd, 20, 20);
-            SendMessageW(hwnd, WM_MOUSEWHEEL, Some(wheel(-(WHEEL_DELTA as i32))), Some(down));
+            SendMessageW(
+                hwnd,
+                WM_MOUSEWHEEL,
+                Some(wheel(-(WHEEL_DELTA as i32))),
+                Some(down),
+            );
             let scrolled = panel.ui.lock().unwrap();
             assert!(scrolled.offset > 0, "the wheel scrolls a long body");
             assert_eq!(scrolled.layout.scroll.expect("bar").offset, scrolled.offset);
@@ -1452,7 +1696,12 @@ mod tests {
 
             // Wheel up returns to the top and stops there.
             for _ in 0..4 {
-                SendMessageW(hwnd, WM_MOUSEWHEEL, Some(wheel(WHEEL_DELTA as i32)), Some(up));
+                SendMessageW(
+                    hwnd,
+                    WM_MOUSEWHEEL,
+                    Some(wheel(WHEEL_DELTA as i32)),
+                    Some(up),
+                );
             }
             let top = panel.ui.lock().unwrap();
             assert_eq!(top.offset, 0);
@@ -1462,7 +1711,12 @@ mod tests {
 
             // Wheel down past the end clamps at the last line.
             for _ in 0..64 {
-                SendMessageW(hwnd, WM_MOUSEWHEEL, Some(wheel(-(WHEEL_DELTA as i32))), Some(down));
+                SendMessageW(
+                    hwnd,
+                    WM_MOUSEWHEEL,
+                    Some(wheel(-(WHEEL_DELTA as i32))),
+                    Some(down),
+                );
             }
             let end = panel.ui.lock().unwrap();
             let end_bar = end.layout.scroll.expect("bar");
@@ -1490,7 +1744,12 @@ mod tests {
             // Dragging the thumb grabs the pointer only while dragging and is
             // not a button click.
             for _ in 0..64 {
-                SendMessageW(hwnd, WM_MOUSEWHEEL, Some(wheel(WHEEL_DELTA as i32)), Some(up));
+                SendMessageW(
+                    hwnd,
+                    WM_MOUSEWHEEL,
+                    Some(wheel(WHEEL_DELTA as i32)),
+                    Some(up),
+                );
             }
             let at_top = panel.ui.lock().unwrap();
             assert_eq!(at_top.offset, 0);
@@ -1500,7 +1759,10 @@ mod tests {
                 (bar.thumb.left + bar.thumb.right) / 2,
                 (bar.thumb.top + bar.thumb.bottom) / 2,
             );
-            let past_end = pos((bar.track.left + bar.track.right) / 2, bar.track.bottom + 400);
+            let past_end = pos(
+                (bar.track.left + bar.track.right) / 2,
+                bar.track.bottom + 400,
+            );
             SendMessageW(hwnd, WM_LBUTTONDOWN, None, Some(grab));
             assert_eq!(GetCapture(), hwnd, "a thumb drag captures the mouse");
             SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(past_end));
