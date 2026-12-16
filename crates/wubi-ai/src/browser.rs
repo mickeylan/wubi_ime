@@ -13,11 +13,12 @@
 use crate::ai_panel::{Action, Mode, Panel};
 use crate::settings;
 use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 use windows::Win32::Foundation::{
-    CloseHandle, GlobalFree, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    CloseHandle, GlobalFree, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -43,11 +44,17 @@ use windows::Win32::UI::Accessibility::{
     TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
     UIA_EditControlTypeId, UIA_TextPatternId,
 };
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
-    GetMessageW, GetWindowThreadProcessId, HWND_MESSAGE, KillTimer, MB_ICONWARNING, MSG,
-    PostMessageW, RegisterClassExW, SetTimer, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_APP, WM_TIMER, WNDCLASSEXW,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
+    WS_POPUP, IMAGE_ICON, KillTimer, LR_DEFAULTSIZE, LR_LOADFROMFILE, LoadIconW, LoadImageW,
+    MB_ICONWARNING, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, RegisterClassExW,
+    RegisterWindowMessageW, SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP,
+    WM_COMMAND, WM_CONTEXTMENU, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, IDI_APPLICATION,
 };
 use windows::core::{Interface, PCWSTR, PWSTR};
 use wubi_ai_proto::{ErrorCode, MAX_TEXT, Request, Response, Target};
@@ -61,6 +68,12 @@ const PROBE_TIMER: usize = 1;
 const PROBE_MS: u32 = 400;
 const WM_BROWSER_ACTION: u32 = WM_APP + 1;
 const WM_BROWSER_DONE: u32 = WM_APP + 2;
+const WM_TRAY: u32 = WM_APP + 3;
+const TRAY_ID: u32 = 1;
+const MENU_OCR: usize = 1;
+const MENU_TRANSLATE: usize = 2;
+const MENU_TABLE: usize = 3;
+const MENU_SETTINGS: usize = 4;
 /// A translation slower than this is dropped; the server allows 60 s per job.
 const CALL_TIMEOUT: Duration = Duration::from_secs(70);
 /// CF_UNICODETEXT: the clipboard format `SetClipboardData` expects.
@@ -414,6 +427,7 @@ thread_local! {
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 static CLASS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 /// Starts the watcher on its own COM apartment. Failure simply leaves the TSF
 /// selection path unchanged.
@@ -443,12 +457,13 @@ fn run() {
             WINDOW_EX_STYLE(0),
             CLASS_NAME,
             windows::core::w!(""),
-            WINDOW_STYLE(0),
+            // Hidden top-level owner: message-only windows miss TaskbarCreated broadcasts.
+            WS_POPUP,
             0,
             0,
             0,
             0,
-            Some(HWND_MESSAGE),
+            None,
             None,
             Some(HINSTANCE(module.0)),
             None,
@@ -467,6 +482,11 @@ fn run() {
             LPARAM(0),
         );
     }));
+    TASKBAR_CREATED.store(
+        unsafe { RegisterWindowMessageW(windows::core::w!("TaskbarCreated")) },
+        Ordering::Relaxed,
+    );
+    add_tray_icon(hwnd);
     WATCHER.with_borrow_mut(|slot| {
         *slot = Some(Watcher {
             uia,
@@ -497,6 +517,7 @@ fn run() {
             watcher.panel.destroy();
         }
     });
+    delete_tray_icon(hwnd);
 }
 
 fn action_code(action: Action) -> usize {
@@ -580,7 +601,120 @@ unsafe extern "system" fn watch_proc(
             on_done();
             LRESULT(0)
         }
+        WM_TRAY if lparam.0 as u32 == WM_RBUTTONUP || lparam.0 as u32 == WM_CONTEXTMENU => {
+            show_tray_menu(hwnd);
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            launch_tray_action(wparam.0 & 0xffff);
+            LRESULT(0)
+        }
+        _ if msg == TASKBAR_CREATED.load(Ordering::Relaxed) && msg != 0 => {
+            add_tray_icon(hwnd);
+            LRESULT(0)
+        }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn tray_data(hwnd: HWND) -> (NOTIFYICONDATAW, bool) {
+    let mut data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ID,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_TRAY,
+        ..Default::default()
+    };
+    let icon_path = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(|dir| dir.join("mulong.ico")));
+    let owned = icon_path
+        .and_then(|path| {
+            let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            unsafe {
+                LoadImageW(None, PCWSTR(wide.as_ptr()), IMAGE_ICON, 0, 0, LR_LOADFROMFILE | LR_DEFAULTSIZE)
+                    .ok()
+                    .map(|handle| windows::Win32::UI::WindowsAndMessaging::HICON(handle.0))
+            }
+        });
+    data.hIcon = owned.or_else(|| unsafe { LoadIconW(None, IDI_APPLICATION).ok() })
+        .unwrap_or_default();
+    let tip: Vec<u16> = "牧龙五笔 · 右键截图或打开设置".encode_utf16().chain(Some(0)).collect();
+    let len = tip.len().min(data.szTip.len());
+    data.szTip[..len].copy_from_slice(&tip[..len]);
+    (data, owned.is_some())
+}
+
+fn add_tray_icon(hwnd: HWND) {
+    let (data, owned) = tray_data(hwnd);
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_ADD, &data);
+        if owned { let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(data.hIcon); }
+    }
+}
+
+fn delete_tray_icon(hwnd: HWND) {
+    let data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ID,
+        ..Default::default()
+    };
+    unsafe { let _ = Shell_NotifyIconW(NIM_DELETE, &data); }
+}
+
+fn tray_action(command: usize) -> Option<(&'static str, Option<&'static str>)> {
+    match command {
+        MENU_OCR => Some(("wubi-ai.exe", Some("ocr"))),
+        MENU_TRANSLATE => Some(("wubi-ai.exe", Some("translate"))),
+        MENU_TABLE => Some(("wubi-ai.exe", Some("table"))),
+        MENU_SETTINGS => Some(("wubi-settings.exe", None)),
+        _ => None,
+    }
+}
+
+fn launch_tray_action(command: usize) {
+    let Some((program, mode)) = tray_action(command) else { return };
+    let Some(dir) = std::env::current_exe().ok().and_then(|path| path.parent().map(ToOwned::to_owned)) else { return };
+    let mut child = std::process::Command::new(dir.join(program));
+    child.current_dir(dir);
+    if let Some(mode) = mode {
+        child.args(["--screen", mode]);
+    }
+    let _ = child.spawn();
+}
+
+fn show_tray_menu(hwnd: HWND) {
+    let Ok(menu) = (unsafe { CreatePopupMenu() }) else { return };
+    let entries = [
+        (MENU_OCR, "截图识字"),
+        (MENU_TRANSLATE, "截图翻译"),
+        (MENU_TABLE, "截图表格"),
+    ];
+    unsafe {
+        for (id, label) in entries {
+            let wide: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();
+            let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(wide.as_ptr()));
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let settings: Vec<u16> = "打开牧龙五笔设置".encode_utf16().chain(Some(0)).collect();
+        let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, PCWSTR(settings.as_ptr()));
+        let mut point = POINT::default();
+        if GetCursorPos(&mut point).is_ok() {
+            let _ = SetForegroundWindow(hwnd);
+            let _ = TrackPopupMenu(
+                menu,
+                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON,
+                point.x,
+                point.y,
+                None,
+                hwnd,
+                None,
+            );
+            let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        }
+        let _ = DestroyMenu(menu);
     }
 }
 
@@ -865,6 +999,15 @@ mod tests {
         }
         assert_eq!(action_from(0), None);
         assert_eq!(action_from(0x200), None);
+    }
+
+    #[test]
+    fn tray_commands_map_to_expected_sibling_processes() {
+        assert_eq!(tray_action(MENU_OCR), Some(("wubi-ai.exe", Some("ocr"))));
+        assert_eq!(tray_action(MENU_TRANSLATE), Some(("wubi-ai.exe", Some("translate"))));
+        assert_eq!(tray_action(MENU_TABLE), Some(("wubi-ai.exe", Some("table"))));
+        assert_eq!(tray_action(MENU_SETTINGS), Some(("wubi-settings.exe", None)));
+        assert_eq!(tray_action(0), None);
     }
 
     #[test]

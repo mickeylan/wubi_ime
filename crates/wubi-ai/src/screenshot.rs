@@ -37,12 +37,59 @@ struct State {
     current: POINT,
     cancel: Arc<AtomicBool>,
     edit: HWND,
+    body_font: HFONT,
     status: HWND,
     button: HWND,
     busy: bool,
     result_window: bool,
     closing: bool,
     receiver: Option<Receiver<JobResult>>,
+}
+
+const MASK: COLORREF = COLORREF(0x00e8e8e8);
+
+// The initial translucent mask accepts clicks. Once captured, make only the
+// background transparent; the frame itself is fully opaque on any desktop.
+unsafe fn draw_frame(dc: HDC, mut r: RECT, dpi: u32) {
+    let unit = ((dpi + 48) / 96).clamp(1, 4) as i32;
+    for (color, width) in [(0x000000, unit), (0xff8800, 3 * unit), (0xffffff, unit)] {
+        let brush = CreateSolidBrush(COLORREF(color));
+        for _ in 0..width {
+            if r.left >= r.right || r.top >= r.bottom { break; }
+            FrameRect(dc, &r, brush);
+            r.left += 1;
+            r.top += 1;
+            r.right -= 1;
+            r.bottom -= 1;
+        }
+        let _ = DeleteObject(brush.into());
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        if !self.body_font.is_invalid() {
+            unsafe { let _ = DeleteObject(self.body_font.into()); }
+        }
+    }
+}
+
+fn body_height(dpi: u32) -> i32 {
+    -((12 * dpi.clamp(96, 768) + 36) as i32 / 72)
+}
+
+unsafe fn update_body_font(hwnd: HWND, dpi: u32) {
+    let Some(s) = state(hwnd).filter(|s| s.result_window && !s.edit.is_invalid()) else { return };
+    let mut desc = LOGFONTW { lfHeight: body_height(dpi), lfWeight: 400, ..Default::default() };
+    for (dst, ch) in desc.lfFaceName.iter_mut().zip("Microsoft YaHei UI".encode_utf16()) {
+        *dst = ch;
+    }
+    let font = CreateFontIndirectW(&desc);
+    if font.is_invalid() { return; }
+    let old = std::mem::replace(&mut s.body_font, font);
+    let edit = s.edit;
+    SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+    if !old.is_invalid() { let _ = DeleteObject(old.into()); }
 }
 
 fn normalized(a: POINT, b: POINT) -> RECT {
@@ -246,6 +293,7 @@ unsafe fn begin_job(hwnd: HWND, rect: RECT) {
         s.receiver = Some(receiver);
         (s.task.clone(), s.dll_dir.clone(), s.cancel.clone())
     };
+    update_body_font(result, windows::Win32::UI::HiDpi::GetDpiForWindow(result));
     let target = result.0 as usize;
     std::thread::spawn(move || {
         let answer = std::panic::catch_unwind(|| image
@@ -312,7 +360,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 false
             };
             if selecting {
-                unsafe { SetCapture(hwnd) };
+                unsafe {
+                    SetCapture(hwnd);
+                    let _ = SetLayeredWindowAttributes(hwnd, MASK, 255, LWA_COLORKEY | LWA_ALPHA);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
             }
             LRESULT(0)
         }
@@ -336,11 +388,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             LRESULT(0)
         }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            if unsafe { state(hwnd) }.is_some_and(|s| !s.result_window && s.start.take().is_some()) {
+                unsafe { request_close(hwnd); }
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONUP => {
-            unsafe { let _ = ReleaseCapture(); }
             let mut r = None;
             if let Some(s) = unsafe { state(hwnd) } {
-                if let Some(a) = s.start.filter(|_| !s.result_window) {
+                if let Some(a) = s.start.take().filter(|_| !s.result_window) {
                     let b = client_point(lp);
                     let mut x = normalized(a, b);
                     x.left += s.origin.x;
@@ -351,7 +408,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             }
             if let Some(x) = r {
-                unsafe { begin_job(hwnd, x) }
+                unsafe {
+                    let _ = ReleaseCapture();
+                    begin_job(hwnd, x);
+                }
             }
             LRESULT(0)
         }
@@ -423,12 +483,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             LRESULT(0)
         }
+        WM_DPICHANGED => {
+            update_body_font(hwnd, (wp.0 & 0xffff) as u32);
+            LRESULT(0)
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let dc = unsafe { BeginPaint(hwnd, &mut ps) };
             let mut rc = RECT::default();
             unsafe { GetClientRect(hwnd, &mut rc).ok() };
-            let brush = unsafe { CreateSolidBrush(COLORREF(0x00e8e8e8)) };
+            let brush = unsafe { CreateSolidBrush(MASK) };
             unsafe {
                 FillRect(dc, &rc, brush);
                 let _ = DeleteObject(brush.into());
@@ -436,14 +500,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let selection = unsafe { state(hwnd) }.and_then(|s| s.start.map(|a| (a, s.current)));
             if let Some((a, current)) = selection {
                 let r = normalized(a, current);
-                let pen = unsafe { CreatePen(PS_SOLID, 2, COLORREF(0x00ff7800)) };
-                let old = unsafe { SelectObject(dc, pen.into()) };
-                unsafe {
-                    SelectObject(dc, GetStockObject(HOLLOW_BRUSH));
-                    let _ = Rectangle(dc, r.left, r.top, r.right, r.bottom);
-                    SelectObject(dc, old);
-                    let _ = DeleteObject(pen.into());
-                };
+                unsafe { draw_frame(dc, r, windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd)); }
             }
             unsafe { let _ = EndPaint(hwnd, &ps); }
             LRESULT(0)
@@ -521,6 +578,7 @@ pub fn run(task: &str, dll_dir: PathBuf) -> Result<(), String> {
             current: POINT::default(),
             cancel: Arc::new(AtomicBool::new(false)),
             edit: HWND::default(),
+            body_font: HFONT::default(),
             status: HWND::default(),
             button: HWND::default(),
             busy: false,
@@ -568,6 +626,34 @@ pub fn run(task: &str, dll_dir: PathBuf) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn frame_has_contrast_and_a_clear_interior() {
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            let bitmap = CreateBitmap(64, 64, 1, 32, None);
+            let old = SelectObject(dc, bitmap.into());
+            let rect = RECT {left: 0, top: 0, right: 64, bottom: 64};
+            let bg = CreateSolidBrush(MASK);
+            for scale in [1, 2] {
+                FillRect(dc, &rect, bg);
+                draw_frame(dc, rect, 96 * scale);
+                assert_eq!(GetPixel(dc, 0, 32), COLORREF(0));
+                assert_eq!(GetPixel(dc, scale as i32, 32), COLORREF(0xff8800));
+                assert_eq!(GetPixel(dc, 4 * scale as i32, 32), COLORREF(0xffffff));
+                assert_eq!(GetPixel(dc, 32, 32), MASK);
+            }
+            SelectObject(dc, old);
+            let _ = DeleteObject(bg.into());
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(dc);
+        }
+    }
+
+    #[test]
+    fn screenshot_body_scales_at_twelve_points() {
+        assert_eq!([96, 120, 144, 192].map(body_height), [-16, -20, -24, -32]);
+    }
+
     #[test]
     fn normalize_all_directions() {
         assert_eq!(
