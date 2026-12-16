@@ -6,6 +6,7 @@
 //! cell; the status window and tips never take focus.
 
 use crate::trace::trace;
+use crate::ui_theme;
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -13,18 +14,24 @@ use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
-    FillRect, GetDC, GetDeviceCaps, GetMonitorInfoW, InvalidateRect, MonitorFromPoint, ReleaseDC,
-    SelectObject, SetBkMode, SetTextColor, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
+    CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint,
+    FillRect, GetDC, GetDeviceCaps, GetMonitorInfoW, GetStockObject, InvalidateRect,
+    MonitorFromPoint, ReleaseDC, RoundRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, NULL_BRUSH, NULL_PEN, PS_SOLID, SRCCOPY,
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE,
-    DT_VCENTER, FW_NORMAL, HGDIOBJ, LOGPIXELSY, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
+    DT_VCENTER, FW_NORMAL, HDC, HGDIOBJ, LOGPIXELSY, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
     InitCommonControlsEx, ICC_WIN95_CLASSES, INITCOMMONCONTROLSEX, TOOLTIPS_CLASSW, TTF_SUBCLASS,
     TTM_ADDTOOLW, TTM_DELTOOLW, TTM_POP, TTS_ALWAYSTIP, TTS_BALLOON, TTS_NOPREFIX, TTTOOLINFOW,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, GetWindowLongPtrW,
@@ -32,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindow, SystemParametersInfoW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE,
     SM_CXDRAG, SM_CYDRAG, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    WINDOW_STYLE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WINDOW_STYLE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
     WM_SHOWWINDOW, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -49,6 +56,8 @@ const GRIP_WIDTH: i32 = 12;
 const CELL_WIDTH: i32 = 34;
 const HEIGHT: i32 = 34;
 const MARGIN: i32 = 4;
+/// Rounded corner radius at 96 DPI.
+const CORNER: i32 = 8;
 
 /// A clickable cell of the status bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,6 +179,11 @@ struct StatusUi {
     full_width_punct: bool,
     emoji: bool,
     scale: f32,
+    /// Appearance resolved by the last `show`.
+    dark: bool,
+    visible: bool,
+    /// Cell under the pointer, for the hover highlight only.
+    hover: Option<Cell>,
     on_click: Option<ClickHandler>,
     press: Option<Press>,
     // Only a successful user move sets this; no settings or cross-window lifetime.
@@ -310,6 +324,8 @@ unsafe extern "system" fn status_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        // The buffered frame covers every pixel it invalidates.
+        WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             paint(hwnd);
             LRESULT(0)
@@ -346,7 +362,40 @@ unsafe extern "system" fn status_wnd_proc(
             }
             // Also check the release point: a fast drag may have no move message.
             move_pointer(hwnd, screen);
-            if msg == WM_MOUSEMOVE { return LRESULT(0); }
+            if msg == WM_MOUSEMOVE {
+                // Hover only changes the cell under the pointer, never the drag.
+                let changed = {
+                    let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Mutex<StatusUi>;
+                    if raw.is_null() {
+                        false
+                    } else if let Ok(mut ui) = (*raw).lock() {
+                        let next = if ui.press.as_ref().is_some_and(|press| press.dragging) {
+                            None
+                        } else {
+                            hit_cell(client, ui.scale, ui.emoji)
+                        };
+                        if ui.hover == next {
+                            false
+                        } else {
+                            ui.hover = next;
+                            true
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    let mut tracking = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tracking);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                return LRESULT(0);
+            }
             let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Mutex<StatusUi>;
             let callback = if raw.is_null() { None } else {
                 let Ok(mut ui) = (*raw).lock() else { return LRESULT(0); };
@@ -364,6 +413,20 @@ unsafe extern "system" fn status_wnd_proc(
                 } else if let (Some(item), Some(handler)) = (cell.status_item(), handler) {
                     handler(item);
                 }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Mutex<StatusUi>;
+            let changed = if raw.is_null() {
+                false
+            } else if let Ok(mut ui) = (*raw).lock() {
+                ui.hover.take().is_some()
+            } else {
+                false
+            };
+            if changed {
+                let _ = InvalidateRect(Some(hwnd), None, false);
             }
             LRESULT(0)
         }
@@ -407,115 +470,228 @@ unsafe extern "system" fn status_wnd_proc(
     }
 }
 
+/// Everything the frame needs; copied out of the shared state so painting
+/// never holds the mutex across GDI work.
+#[derive(Clone, Copy)]
+struct Frame {
+    chinese: bool,
+    full_shape: bool,
+    full_width_punct: bool,
+    emoji: bool,
+    scale: f32,
+    dark: bool,
+    hover: Option<Cell>,
+    pressed: Option<Cell>,
+}
+
+unsafe fn round_fill(hdc: HDC, rc: RECT, radius: i32, color: u32) {
+    let brush = CreateSolidBrush(COLORREF(color));
+    let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
+    let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
+    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius.max(1), radius.max(1));
+    SelectObject(hdc, old_pen);
+    SelectObject(hdc, old_brush);
+    let _ = DeleteObject(HGDIOBJ(brush.0));
+}
+
+unsafe fn round_outline(hdc: HDC, rc: RECT, radius: i32, color: u32) {
+    let pen = CreatePen(PS_SOLID, 1, COLORREF(color));
+    let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+    let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius.max(1), radius.max(1));
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    let _ = DeleteObject(HGDIOBJ(pen.0));
+}
+
+/// One complete frame: a jade-washed mode cell, a hover/press pill per cell
+/// and the same grip the Microsoft bar shows. Geometry comes only from
+/// `cell_rect`, so drawing, hit testing and tooltips cannot drift apart.
+unsafe fn paint_frame(hdc: HDC, frame: &Frame) {
+    let p = ui_theme::palette_for(frame.dark);
+    let scale = frame.scale;
+    let width = scaled(GRIP_WIDTH + CELL_WIDTH * cell_count(frame.emoji), scale);
+    let height = scaled(HEIGHT, scale);
+    let surface = p.surface.colorref();
+    let brush = CreateSolidBrush(COLORREF(surface));
+    FillRect(hdc, &RECT { left: 0, top: 0, right: width, bottom: height }, brush);
+    let _ = DeleteObject(HGDIOBJ(brush.0));
+
+    let grip = CreateSolidBrush(COLORREF(p.border_strong.colorref()));
+    for offset in [4, 7] {
+        let x = scaled(offset, scale);
+        let line = RECT {
+            left: x,
+            top: scaled(8, scale),
+            right: x + scaled(1, scale).max(1),
+            bottom: height - scaled(8, scale),
+        };
+        FillRect(hdc, &line, grip);
+    }
+    let _ = DeleteObject(HGDIOBJ(grip.0));
+
+    let inset = scaled(2, scale);
+    let pill_top = scaled(3, scale);
+    let pill_bottom = height - scaled(3, scale);
+    for (index, cell) in cells(frame.emoji).iter().enumerate() {
+        let rc = cell_rect(index, scale);
+        let active = matches!(cell, Cell::Mode) && frame.chinese;
+        let pressed = frame.pressed == Some(*cell);
+        if active || pressed || frame.hover == Some(*cell) {
+            let color = if active || pressed { p.accent_soft } else { p.surface_alt };
+            round_fill(
+                hdc,
+                RECT {
+                    left: rc.left + inset,
+                    top: pill_top,
+                    right: (rc.right - inset).max(rc.left + inset + 1),
+                    bottom: pill_bottom,
+                },
+                scaled(CORNER, scale),
+                color.colorref(),
+            );
+        }
+    }
+
+    let _ = SetBkMode(hdc, TRANSPARENT);
+    let font_height = -scaled(18, scale);
+    let text_font = CreateFontW(
+        font_height,
+        0,
+        0,
+        0,
+        FW_NORMAL.0 as i32,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY,
+        0,
+        w!("Microsoft YaHei UI"),
+    );
+    let symbol_font = CreateFontW(
+        font_height,
+        0,
+        0,
+        0,
+        FW_NORMAL.0 as i32,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY,
+        0,
+        w!("Segoe UI Symbol"),
+    );
+    let mode = if frame.chinese { "中" } else { "英" };
+    let punct = if frame.full_width_punct { "°," } else { ".," };
+    // Half width shows a moon, full width a filled circle.
+    let shape = if frame.full_shape { "\u{25CF}" } else { "\u{263D}" };
+    let old_font = SelectObject(hdc, HGDIOBJ(text_font.0));
+    for (index, cell) in cells(frame.emoji).iter().enumerate() {
+        let (text, font) = match cell {
+            Cell::Mode => (mode, text_font),
+            Cell::Shape => (shape, symbol_font),
+            Cell::Punct => (punct, text_font),
+            Cell::Emoji => ("\u{263A}", symbol_font),
+            Cell::RootChart => ("根", text_font),
+        };
+        SelectObject(hdc, HGDIOBJ(font.0));
+        let color = match cell {
+            Cell::Mode if frame.chinese => p.accent_text,
+            _ => p.text,
+        };
+        SetTextColor(hdc, COLORREF(color.colorref()));
+        let mut rc = cell_rect(index, scale);
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        DrawTextW(
+            hdc,
+            &mut wide,
+            &mut rc,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+    }
+    SelectObject(hdc, old_font);
+    let _ = DeleteObject(HGDIOBJ(text_font.0));
+    let _ = DeleteObject(HGDIOBJ(symbol_font.0));
+    round_outline(
+        hdc,
+        RECT { left: 0, top: 0, right: width, bottom: height },
+        scaled(CORNER, scale),
+        p.border.colorref(),
+    );
+}
+
 unsafe fn paint(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = BeginPaint(hwnd, &mut ps);
+    let mut rc = RECT::default();
+    let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rc);
     let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Mutex<StatusUi>;
-    let state = if raw.is_null() {
+    let frame = if raw.is_null() {
         None
     } else {
-        (*raw).lock().ok().map(|ui| {
-            (
-                ui.chinese,
-                ui.full_shape,
-                ui.full_width_punct,
-                ui.emoji,
-                ui.scale,
-            )
+        (*raw).lock().ok().map(|ui| Frame {
+            chinese: ui.chinese,
+            full_shape: ui.full_shape,
+            full_width_punct: ui.full_width_punct,
+            emoji: ui.emoji,
+            scale: ui.scale,
+            dark: ui.dark,
+            hover: ui.hover,
+            pressed: ui
+                .press
+                .as_ref()
+                .filter(|press| !press.dragging)
+                .and_then(|press| press.cell),
         })
     };
-    if let Some((chinese, full_shape, full_width_punct, emoji, scale)) = state {
-        let width = scaled(GRIP_WIDTH + CELL_WIDTH * cell_count(emoji), scale);
-        let height = scaled(HEIGHT, scale);
-        let bg = CreateSolidBrush(COLORREF(0x00D3_CEC9));
-        FillRect(
-            hdc,
-            &RECT {
-                left: 0,
-                top: 0,
-                right: width,
-                bottom: height,
-            },
-            bg,
-        );
-        let _ = DeleteObject(HGDIOBJ(bg.0));
-
-        let grip = CreateSolidBrush(COLORREF(0x0094_8F8A));
-        for offset in [4, 7] {
-            let x = scaled(offset, scale);
-            let line = RECT {
-                left: x,
-                top: scaled(8, scale),
-                right: x + scaled(1, scale).max(1),
-                bottom: height - scaled(8, scale),
-            };
-            FillRect(hdc, &line, grip);
+    let empty = ps.rcPaint.right <= ps.rcPaint.left || ps.rcPaint.bottom <= ps.rcPaint.top;
+    if let Some(frame) = frame {
+        if !empty && rc.right > 0 && rc.bottom > 0 {
+            let mem = CreateCompatibleDC(Some(hdc));
+            let mut buffered = false;
+            if !mem.is_invalid() {
+                let bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
+                if !bmp.is_invalid() {
+                    let old = SelectObject(mem, HGDIOBJ(bmp.0));
+                    paint_frame(mem, &frame);
+                    let _ = BitBlt(
+                        hdc,
+                        ps.rcPaint.left,
+                        ps.rcPaint.top,
+                        ps.rcPaint.right - ps.rcPaint.left,
+                        ps.rcPaint.bottom - ps.rcPaint.top,
+                        Some(mem),
+                        ps.rcPaint.left,
+                        ps.rcPaint.top,
+                        SRCCOPY,
+                    );
+                    SelectObject(mem, old);
+                    let _ = DeleteObject(HGDIOBJ(bmp.0));
+                    buffered = true;
+                }
+                let _ = DeleteDC(mem);
+            }
+            if !buffered {
+                paint_frame(hdc, &frame);
+            }
         }
-        let _ = DeleteObject(HGDIOBJ(grip.0));
-
-        let _ = SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, COLORREF(0x0000_0000));
-        let font_height = -scaled(18, scale);
-        let text_font = CreateFontW(
-            font_height,
-            0,
-            0,
-            0,
-            FW_NORMAL.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            0,
-            w!("Microsoft YaHei UI"),
-        );
-        let symbol_font = CreateFontW(
-            font_height,
-            0,
-            0,
-            0,
-            FW_NORMAL.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            0,
-            w!("Segoe UI Symbol"),
-        );
-        let mode = if chinese { "中" } else { "英" };
-        let punct = if full_width_punct { "°," } else { ".," };
-        // Half width shows a moon, full width a filled circle.
-        let shape = if full_shape { "\u{25CF}" } else { "\u{263D}" };
-        let old_font = SelectObject(hdc, HGDIOBJ(text_font.0));
-        for (index, cell) in cells(emoji).iter().enumerate() {
-            let (text, font) = match cell {
-                Cell::Mode => (mode, text_font),
-                Cell::Shape => (shape, symbol_font),
-                Cell::Punct => (punct, text_font),
-                Cell::Emoji => ("\u{263A}", symbol_font),
-                Cell::RootChart => ("根", text_font),
-            };
-            SelectObject(hdc, HGDIOBJ(font.0));
-            let mut rc = cell_rect(index, scale);
-            let mut wide: Vec<u16> = text.encode_utf16().collect();
-            DrawTextW(
-                hdc,
-                &mut wide,
-                &mut rc,
-                DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-            );
-        }
-        SelectObject(hdc, old_font);
-        let _ = DeleteObject(HGDIOBJ(text_font.0));
-        let _ = DeleteObject(HGDIOBJ(symbol_font.0));
     }
     let _ = EndPaint(hwnd, &ps);
+}
+
+/// Rounded window region so the bar has no square grey corners on any
+/// backdrop; the frame outline follows the same radius.
+unsafe fn round_region(hwnd: HWND, width: i32, height: i32, radius: i32) {
+    let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius.max(1) * 2, radius.max(1) * 2);
+    if !region.is_invalid() {
+        let _ = SetWindowRgn(hwnd, Some(region), true);
+    }
 }
 
 /// Screen DPI divided by 96.
@@ -551,6 +727,9 @@ impl StatusWindow {
                 full_width_punct: true,
                 emoji: true,
                 scale: 1.0,
+                dark: false,
+                visible: false,
+                hover: None,
                 on_click: None,
                 press: None,
                 position: None,
@@ -687,12 +866,18 @@ impl StatusWindow {
             ui.full_width_punct = full_width_punct;
             ui.emoji = emoji;
             ui.scale = scale;
+            // The appearance is resolved on focus changes, not here.
+            ui.dark = ui_theme::is_dark();
+            ui.visible = true;
             changed
         };
         let Some(hwnd) = self.ensure() else {
             return;
         };
-        if layout_changed { unsafe { cancel_press(hwnd, true); } }
+        if layout_changed {
+            unsafe { cancel_press(hwnd, true); }
+            self.ui.lock().unwrap_or_else(|e| e.into_inner()).hover = None;
+        }
         self.update_tooltips();
         let width = scaled(GRIP_WIDTH + CELL_WIDTH * cell_count(emoji), scale);
         let height = scaled(HEIGHT, scale);
@@ -717,12 +902,14 @@ impl StatusWindow {
             ).is_ok() && position.is_some() {
                 self.ui.lock().unwrap_or_else(|e| e.into_inner()).position = Some(point);
             }
-            let _ = InvalidateRect(Some(hwnd), None, true);
+            round_region(hwnd, width, height, scaled(CORNER, scale));
+            let _ = InvalidateRect(Some(hwnd), None, false);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
     }
 
     pub fn hide(&mut self) {
+        self.ui.lock().unwrap_or_else(|e| e.into_inner()).hover = None;
         if self.hwnd != 0 {
             unsafe { cancel_press(HWND(self.hwnd as *mut c_void), true); }
         }
@@ -731,11 +918,21 @@ impl StatusWindow {
                 SendMessageW(HWND(self.tooltip as *mut c_void), TTM_POP, None, None);
             }
         }
+        {
+            let mut ui = self.ui.lock().unwrap_or_else(|e| e.into_inner());
+            ui.visible = false;
+        }
         if self.hwnd != 0 {
             unsafe {
                 let _ = ShowWindow(HWND(self.hwnd as *mut c_void), SW_HIDE);
             }
         }
+    }
+
+    /// Whether the bar is currently shown; the fullscreen guard uses it to
+    /// avoid redundant window calls.
+    pub fn is_visible(&self) -> bool {
+        self.ui.lock().unwrap_or_else(|e| e.into_inner()).visible
     }
 
     pub fn destroy(&mut self) {
@@ -955,6 +1152,59 @@ mod tests {
                 assert_eq!(cell_at(end, scale, emoji), None);
             }
         }
+    }
+
+    #[test]
+    fn mode_cell_and_hover_use_the_jade_palette() {
+        use windows::Win32::Graphics::Gdi::{CreateCompatibleBitmap, CreateCompatibleDC, GetPixel, CLR_INVALID};
+        unsafe fn pixel(frame: &Frame, x: i32, y: i32) -> u32 {
+            let (width, height) = (
+                scaled(GRIP_WIDTH + CELL_WIDTH * cell_count(frame.emoji), frame.scale),
+                scaled(HEIGHT, frame.scale),
+            );
+            let screen = GetDC(None);
+            let mem = CreateCompatibleDC(Some(screen));
+            assert!(!mem.is_invalid());
+            let bmp = CreateCompatibleBitmap(screen, width, height);
+            assert!(!bmp.is_invalid());
+            let old = SelectObject(mem, HGDIOBJ(bmp.0));
+            paint_frame(mem, frame);
+            let color = GetPixel(mem, x, y).0;
+            SelectObject(mem, old);
+            let _ = DeleteObject(HGDIOBJ(bmp.0));
+            let _ = DeleteDC(mem);
+            ReleaseDC(None, screen);
+            assert_ne!(color, CLR_INVALID);
+            color
+        }
+        let base = Frame {
+            chinese: true,
+            full_shape: false,
+            full_width_punct: true,
+            emoji: true,
+            scale: 1.0,
+            dark: false,
+            hover: None,
+            pressed: None,
+        };
+        let p = ui_theme::palette_for(false);
+        // Left part of the mode pill, above the glyph.
+        assert_eq!(unsafe { pixel(&base, 16, 6) }, p.accent_soft.colorref());
+        // English mode has no jade wash.
+        let english = Frame { chinese: false, ..base };
+        assert_eq!(unsafe { pixel(&english, 16, 6) }, p.surface.colorref());
+        // Hover paints only the cell under the pointer.
+        let hover = Frame { hover: Some(Cell::Shape), ..base };
+        assert_eq!(unsafe { pixel(&hover, 50, 6) }, p.surface_alt.colorref());
+        assert_eq!(unsafe { pixel(&hover, 16, 6) }, p.accent_soft.colorref());
+        // Pressed cells keep the jade wash, and dark mode uses its own tokens.
+        let pressed = Frame { pressed: Some(Cell::Punct), ..base };
+        assert_eq!(unsafe { pixel(&pressed, 84, 6) }, p.accent_soft.colorref());
+        let dark = Frame { dark: true, ..base };
+        assert_eq!(
+            unsafe { pixel(&dark, 16, 6) },
+            ui_theme::palette_for(true).accent_soft.colorref()
+        );
     }
 
     #[test]

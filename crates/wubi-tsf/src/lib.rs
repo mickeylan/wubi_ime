@@ -19,6 +19,7 @@ mod ai;
 mod ai_panel;
 mod candidate_window;
 mod engine;
+mod fullscreen;
 mod guids;
 mod learning_store;
 mod lexicon;
@@ -26,6 +27,7 @@ mod settings_store;
 mod state;
 mod status_window;
 mod trace;
+mod ui_theme;
 
 use engine::{ClassFactory, TextService};
 use guids::CLSID_WUBI_TIP;

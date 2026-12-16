@@ -1,12 +1,14 @@
 //! TSF text service: key sink, composition edit sessions, and candidate UI.
 
 use crate::candidate_window::{CandidateAction, EXPANDED_LIMIT};
+use crate::fullscreen;
 use crate::learning_store;
 use crate::lexicon::{dll_dir, lexicon, mix_if_ready, refresh_user_table, warm_mix};
 use crate::settings_store;
 use crate::state::{lock, SharedState, State};
 use crate::status_window::StatusItem;
 use crate::trace::trace;
+use crate::ui_theme;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use windows::core::{implement, IUnknown, Interface, Ref, Result, BOOL};
@@ -1212,8 +1214,17 @@ pub(crate) fn open_settings() {
     );
 }
 
+/// Whether the status bar belongs on screen: only for a focused thread, and
+/// never over an exclusive Direct3D full-screen app.
+fn status_visible(focused: bool, fullscreen: bool) -> bool {
+    focused && !fullscreen
+}
+
 fn refresh_status(st: &mut State) {
-    if st.thread_focus {
+    let focused = st.thread_focus;
+    // Cached: the shell is asked at most once per probe interval, and this is
+    // only a refresh of already-visible chrome, never a key or paint path.
+    if status_visible(focused, fullscreen::suppress()) {
         let chinese = st.chinese && !st.session.is_inline_ascii();
         let (full_shape, full_width_punct) = (st.full_shape, st.full_width_punct);
         let emoji = st.emoji_button;
@@ -1229,6 +1240,9 @@ fn refresh_status(st: &mut State) {
 /// returns to the application. `activating` also sets the default mode.
 fn apply_config(st: &mut State, activating: bool) {
     let config = settings_store::load();
+    // The appearance is a user choice too; read it here, off every key and
+    // paint path, so the popups pick it up with the rest of the options.
+    ui_theme::refresh();
     let settings = config.settings();
     st.session.set_settings(settings);
     st.shape_key = config.shape_key;
@@ -1659,6 +1673,14 @@ mod com_object_tests {
     use windows::Win32::UI::TextServices::ITfCompositionSink;
 
     #[test]
+    fn status_bar_yields_to_focus_and_fullscreen_games() {
+        assert!(status_visible(true, false));
+        assert!(!status_visible(true, true), "no chrome over a D3D full-screen app");
+        assert!(!status_visible(false, false));
+        assert!(!status_visible(false, true));
+    }
+
+    #[test]
     fn expanded_pointer_selection_preserves_hints_staging_and_keyboard_pages() {
         let lex = Lexicon::from_bytes(wubi_lex::build_lexicon(&[
             ("wq", 1, "你"), ("wq", 2, "您"),
@@ -2009,6 +2031,68 @@ mod com_object_tests {
                 );
             }
         }
+    }
+
+    /// Regression: an exclusive D3D full-screen game loses only the status bar.
+    /// The key sink keeps claiming chat keys, paging and page-local numbers, and
+    /// still ends the composition in one `Commit`; a bare Enter stays the game's.
+    #[test]
+    fn fullscreen_game_keeps_chat_paging_number_selection_and_bare_enter() {
+        let _keyboard = TestKeyboard::new();
+        let _game = fullscreen::SimulatedFullScreen::new(true);
+        let (mut st, lex) = paging_test_state(6);
+        st.thread_focus = true;
+        assert!(fullscreen::suppress());
+        assert!(!status_visible(st.thread_focus, fullscreen::suppress()));
+        let (header, items, _) = candidate_view(&st.session).unwrap();
+        assert_eq!(header, "a");
+        assert_eq!(items, ["1. 甲", "2. 乙", "3. 丙", "4. 丁", "5. 戊"]);
+        // Next page, then the page-local number 1 of the second page.
+        assert!(would_consume(&st, VK_NEXT));
+        assert!(matches!(
+            process_key(&mut st, &lex, VK_NEXT),
+            (true, DocOp::None)
+        ));
+        let (header, items, _) = candidate_view(&st.session).unwrap();
+        assert_eq!(header, "a");
+        assert_eq!(items, ["1. 己"]);
+        assert!(would_consume(&st, VK_0 + 1));
+        let (consumed, op) = process_key(&mut st, &lex, VK_0 + 1);
+        assert!(consumed);
+        assert!(matches!(op, DocOp::Commit { text, next: None } if text == "己"));
+        assert!(candidate_view(&st.session).is_none());
+        // Nothing is being composed, so Enter passes through to the game.
+        assert!(!would_consume(&st, VK_RETURN));
+        assert!(matches!(
+            process_key(&mut st, &lex, VK_RETURN),
+            (false, DocOp::None)
+        ));
+        assert!(st.session.buffer().is_empty());
+    }
+
+    /// Regression: leaving the game restores the status bar and normal typing,
+    /// so the same key sequence commits as it does on an ordinary desktop.
+    #[test]
+    fn leaving_fullscreen_restores_chat_input_and_status() {
+        let _keyboard = TestKeyboard::new();
+        {
+            let _game = fullscreen::SimulatedFullScreen::new(true);
+            assert!(!status_visible(true, fullscreen::suppress()));
+        }
+        let _windowed = fullscreen::SimulatedFullScreen::new(false);
+        let (mut st, lex) = paging_test_state(6);
+        st.thread_focus = true;
+        assert!(status_visible(st.thread_focus, fullscreen::suppress()));
+        assert!(would_consume(&st, VK_A));
+        assert!(matches!(process_key(&mut st, &lex, VK_A),
+            (true, DocOp::Update { text }) if text == "aa"));
+        assert_eq!(st.session.buffer(), "aa");
+        let (_, items, _) = candidate_view(&st.session).unwrap();
+        assert_eq!(items, ["1. 甲", "2. 乙", "3. 丙", "4. 丁", "5. 戊"]);
+        assert!(would_consume(&st, VK_SPACE));
+        assert!(matches!(process_key(&mut st, &lex, VK_SPACE),
+            (true, DocOp::Commit { text, next: None }) if text == "甲"));
+        assert!(!st.session.is_composing());
     }
 
     #[test]

@@ -163,6 +163,15 @@ struct Watcher {
 
 impl Watcher {
     fn probe(&mut self) {
+        // An exclusive full-screen game gets neither the automatic button nor
+        // any UI Automation probing. A result the user asked for is left
+        // alone, and the watcher resumes when the game is gone.
+        if crate::fullscreen::suppress() {
+            if matches!(self.panel.mode(), None | Some(Mode::Button)) {
+                self.dismiss();
+            }
+            return;
+        }
         if !settings::enabled() {
             self.dismiss();
             return;

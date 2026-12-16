@@ -2,18 +2,20 @@
 //! appears next to a selection and the progress/result panel. It only
 //! reports clicks to the translation pipeline.
 
+use crate::ui_theme;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
-    DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetMonitorInfoW, GetStockObject,
-    IntersectClipRect, InvalidateRect, MonitorFromRect, ReleaseDC, RestoreDC, SaveDC,
-    ScreenToClient, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEFAULT_GUI_FONT, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_LEFT,
-    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FW_NORMAL, HBRUSH, HDC, HGDIOBJ,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
+    CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
+    GetDC, GetMonitorInfoW, GetStockObject, IntersectClipRect, InvalidateRect, MonitorFromRect,
+    ReleaseDC, RestoreDC, RoundRect, SaveDC, ScreenToClient, SelectObject, SetBkMode, SetTextColor,
+    SetWindowRgn, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_GUI_FONT,
+    DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+    DT_WORDBREAK, FW_NORMAL, HBRUSH, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    NULL_BRUSH, NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -33,6 +35,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const CLASS_NAME: PCWSTR = w!("WubiReplicaAiPanel");
 const GAP: i32 = 6;
 const PAD: i32 = 8;
+/// Rounded corner radius at 96 DPI.
+const CORNER: i32 = 8;
+/// The light result row keeps these documented `COLORREF` literals; they are
+/// not RGB triples and must stay byte-exact for the pixel contract.
+const LIGHT_BUTTON: u32 = 0x00F0_F0F0;
+const LIGHT_BUTTON_HOVER: u32 = 0x00FF_EBD9;
+const LIGHT_TRACK: u32 = 0x00F2_F2F2;
+const LIGHT_TRACK_EDGE: u32 = 0x00E0_E0E0;
+const LIGHT_THUMB: u32 = 0x00B8_B8B8;
 const TEXT_WIDTH: i32 = 420;
 /// Longest result body kept on screen.
 const MAX_TEXT_HEIGHT: i32 = 320;
@@ -293,6 +304,8 @@ struct Ui {
     text: String,
     note: String,
     scale: f32,
+    /// Appearance resolved when the panel was shown.
+    dark: bool,
     anchor: RECT,
     layout: Layout,
     /// Full height of the wrapped body.
@@ -365,6 +378,7 @@ impl Default for Ui {
             text: String::new(),
             note: String::new(),
             scale: 1.0,
+            dark: false,
             anchor: RECT::default(),
             layout: Layout::default(),
             content: 0,
@@ -454,11 +468,35 @@ unsafe fn text_height(value: &str, width: i32, scale: f32) -> i32 {
     (rc.bottom - rc.top).max(1)
 }
 
+unsafe fn round_fill(hdc: HDC, rc: RECT, radius: i32, color: u32) {
+    let brush = CreateSolidBrush(COLORREF(color));
+    let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
+    let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
+    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius.max(1), radius.max(1));
+    SelectObject(hdc, old_pen);
+    SelectObject(hdc, old_brush);
+    let _ = DeleteObject(HGDIOBJ(brush.0));
+}
+
+unsafe fn round_outline(hdc: HDC, rc: RECT, radius: i32, color: u32) {
+    let pen = CreatePen(PS_SOLID, 1, COLORREF(color));
+    let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+    let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius.max(1), radius.max(1));
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    let _ = DeleteObject(HGDIOBJ(pen.0));
+}
+
 /// Draw the complete frame into `hdc`. The caller paints the whole frame into
 /// an offscreen buffer, so repainting one button never flashes the background.
 unsafe fn paint_frame(hdc: HDC, rc: RECT, ui: &Ui) {
-    fill(hdc, &rc, 0x00C8_C8C8);
-    fill(hdc, &rect(1, 1, rc.right - 1, rc.bottom - 1), 0x00FF_FFFF);
+    let p = ui_theme::palette_for(ui.dark);
+    let radius = px(CORNER, ui.scale);
+    // The canvas ring is clipped away by the rounded window region; keeping
+    // the outline inside the surface gives it a crisp edge.
+    fill(hdc, &rc, p.canvas.colorref());
+    round_fill(hdc, rc, radius, p.surface.colorref());
     if !ui.visible {
         return;
     }
@@ -466,17 +504,17 @@ unsafe fn paint_frame(hdc: HDC, rc: RECT, ui: &Ui) {
     let _ = SetBkMode(hdc, TRANSPARENT);
     match ui.mode {
         Mode::Button => {
+            // The selection button is the primary action: a jade pill that
+            // stays legible on any page behind it.
             for (rc, action) in &ui.layout.buttons {
-                fill(hdc, rc, if ui.hover == Some(*action) { 0x00FF_EBD9 } else { 0x00F5_F5F5 });
-                fill(hdc, &rect(rc.left, rc.bottom - 1, rc.right, rc.bottom), 0x00DD_DDDD);
-                let label_rect = *rc;
+                let fill_color = if ui.hover == Some(*action) { p.accent_hover } else { p.accent };
+                round_fill(hdc, *rc, radius, fill_color.colorref());
                 text(
                     hdc,
                     label(ui.mode, *action),
-                    label_rect,
-                    0x0000_0000,
-                    DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX
-                        | DT_CENTER,
+                    *rc,
+                    0x00FF_FFFF,
+                    DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_CENTER,
                 );
             }
         }
@@ -490,38 +528,55 @@ unsafe fn paint_frame(hdc: HDC, rc: RECT, ui: &Ui) {
             full.bottom = full.top + ui.layout.content.max(1);
             let saved = SaveDC(hdc);
             let _ = IntersectClipRect(hdc, body.left, body.top, body.right, body.bottom);
-            text(hdc, &ui.text, full, 0x0000_0000, DT_WORDBREAK | DT_NOPREFIX);
+            text(hdc, &ui.text, full, p.text.colorref(), DT_WORDBREAK | DT_NOPREFIX);
             if saved != 0 {
                 let _ = RestoreDC(hdc, saved);
             }
             if let Some(bar) = ui.layout.scroll {
-                fill(hdc, &bar.track, 0x00F2_F2F2);
-                fill(hdc, &rect(bar.track.left, bar.track.top, bar.track.left + 1, bar.track.bottom), 0x00E0_E0E0);
-                fill(hdc, &bar.thumb, 0x00B8_B8B8);
+                // The light appearance keeps the documented neutral scrollbar.
+                let (track, line, thumb) = if ui.dark {
+                    (p.surface_alt.colorref(), p.border.colorref(), p.border_strong.colorref())
+                } else {
+                    (LIGHT_TRACK, LIGHT_TRACK_EDGE, LIGHT_THUMB)
+                };
+                fill(hdc, &bar.track, track);
+                fill(hdc, &rect(bar.track.left, bar.track.top, bar.track.left + 1, bar.track.bottom), line);
+                round_fill(hdc, bar.thumb, px(SCROLLBAR_WIDTH, ui.scale) / 2, thumb);
             }
             if !ui.note.is_empty() && ui.layout.note.right > ui.layout.note.left {
                 text(
                     hdc,
                     &ui.note,
                     ui.layout.note,
-                    0x0080_8080,
+                    p.accent_text.colorref(),
                     DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_LEFT,
                 );
             }
             for (rc, action) in &ui.layout.buttons {
-                fill(hdc, rc, if ui.hover == Some(*action) { 0x00FF_EBD9 } else { 0x00F0_F0F0 });
-                fill(hdc, &rect(rc.left, rc.top, rc.right, rc.top + 1), 0x00CC_CCCC);
-                fill(hdc, &rect(rc.left, rc.bottom - 1, rc.right, rc.bottom), 0x00CC_CCCC);
+                let fill_color = if ui.dark {
+                    if ui.hover == Some(*action) {
+                        p.accent_soft.colorref()
+                    } else {
+                        p.surface_alt.colorref()
+                    }
+                } else if ui.hover == Some(*action) {
+                    LIGHT_BUTTON_HOVER
+                } else {
+                    LIGHT_BUTTON
+                };
+                round_fill(hdc, *rc, px(6, ui.scale), fill_color);
+                round_outline(hdc, *rc, px(6, ui.scale), p.border.colorref());
                 text(
                     hdc,
                     label(ui.mode, *action),
                     *rc,
-                    0x0000_0000,
+                    p.text.colorref(),
                     DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_CENTER,
                 );
             }
         }
     }
+    round_outline(hdc, rc, radius, p.border_strong.colorref());
     restore_font(hdc, old_font);
 }
 
@@ -776,6 +831,14 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
     }
 }
 
+/// Rounded window region, consistent with the frame outline.
+unsafe fn round_region(hwnd: HWND, width: i32, height: i32, radius: i32) {
+    let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius.max(1) * 2, radius.max(1) * 2);
+    if !region.is_invalid() {
+        let _ = SetWindowRgn(hwnd, Some(region), true);
+    }
+}
+
 /// Owned by the TSF thread, like the candidate and status windows.
 pub struct Panel {
     hwnd: isize,
@@ -830,6 +893,9 @@ impl Panel {
 
     fn show(&mut self, mode: Mode, text: &str, note: &str, anchor: RECT) {
         let Some(hwnd) = self.ensure() else { return; };
+        // Popup shows are not a key or paint path; this reads the saved
+        // appearance at most once every couple of seconds.
+        ui_theme::refresh_if_stale();
         let scale = screen_scale();
         // Measure at the width the body has when the scrollbar is visible, so
         // turning the scrollbar on never re-wraps or clips the text.
@@ -854,6 +920,7 @@ impl Panel {
             ui.text = text.to_owned();
             ui.note = note.to_owned();
             ui.scale = scale;
+            ui.dark = ui_theme::is_dark();
             ui.anchor = anchor;
             ui.content = content;
             ui.offset = offset;
@@ -873,6 +940,7 @@ impl Panel {
                 height,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
+            round_region(hwnd, width, height, px(CORNER, scale));
             let _ = InvalidateRect(Some(hwnd), None, false);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
@@ -1233,6 +1301,36 @@ mod tests {
         assert_eq!(end.offset, bar.max);
         assert_eq!(end.thumb.bottom, end.track.bottom);
         assert_eq!(ui.layout.buttons, buttons);
+    }
+
+    #[test]
+    fn translate_button_uses_the_jade_accent_in_both_appearances() {
+        let mut ui = Ui {
+            visible: true,
+            mode: Mode::Button,
+            scale: 1.0,
+            layout: layout(Mode::Button, 0, 1.0),
+            ..Ui::default()
+        };
+        let rc = ui.layout.buttons[0].0;
+        // Left of the centered label, at mid height: pure fill.
+        let (x, y) = (rc.left + 2, (rc.top + rc.bottom) / 2);
+        let light = ui_theme::palette_for(false);
+        assert_eq!(unsafe { frame_pixel(&ui, x, y) }, light.accent.colorref());
+        ui.hover = Some(Action::Translate);
+        assert_eq!(
+            unsafe { frame_pixel(&ui, x, y) },
+            light.accent_hover.colorref(),
+            "hover deepens the same accent"
+        );
+        ui.dark = true;
+        assert_eq!(
+            unsafe { frame_pixel(&ui, x, y) },
+            ui_theme::palette_for(true).accent_hover.colorref()
+        );
+        // The pill is still one whole click target.
+        let hit = ui.layout.hit((rc.left + rc.right) / 2, y);
+        assert_eq!(hit, Some(Action::Translate));
     }
 
     /// Synthetic body text: never real document content.

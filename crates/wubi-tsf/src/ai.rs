@@ -270,6 +270,15 @@ fn probe_tick() {
         return;
     };
     let mode = SINK.with_borrow(|slot| slot.as_ref().and_then(|s| s.panel.mode()));
+    // An exclusive full-screen game gets neither the automatic button nor any
+    // selection probing. A translation the user asked for is left alone, and
+    // everything resumes by itself once the game is windowed or closed.
+    if crate::fullscreen::suppress() {
+        if matches!(mode, None | Some(Mode::Button)) {
+            hide_button();
+        }
+        return;
+    }
     if matches!(mode, Some(Mode::Busy | Mode::Result)) {
         let selection = SINK.with_borrow(|slot| slot.as_ref()?.selection.clone());
         if !selection.is_some_and(|s| still_selected(&state, &s)) { cancel(); }

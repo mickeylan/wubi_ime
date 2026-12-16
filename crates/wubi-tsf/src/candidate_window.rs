@@ -6,11 +6,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen, CreateRoundRectRgn,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC,
     GetMonitorInfoW, GetStockObject, GetTextExtentPoint32W, InvalidateRect, MonitorFromRect,
-    ReleaseDC, SelectObject, SetBkMode, SetTextColor, DEFAULT_GUI_FONT, DT_CENTER,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC, HGDIOBJ,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, TRANSPARENT,
+    ReleaseDC, RoundRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, DEFAULT_GUI_FONT,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBRUSH, HDC,
+    HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST, NULL_BRUSH, NULL_PEN, PS_SOLID, SRCCOPY,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -19,14 +21,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW,
     LoadCursorW, RegisterClassExW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
     WM_PAINT, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
+use crate::ui_theme::{self, Palette};
 
 const CLASS_NAME: PCWSTR = w!("WubiReplicaCandidateWindow");
 const GAP: i32 = 2;
 const BORDER: i32 = 1;
+/// Rounded corner radius of the popup and of the selected-candidate pill.
+const CORNER: i32 = 6;
 /// Bound work done in the UI; remaining candidates remain reachable by paging.
 pub const EXPANDED_LIMIT: usize = 36;
 
@@ -125,6 +130,8 @@ struct CandUi {
     selected: usize,
     expanded: bool,
     visible: bool,
+    /// Appearance resolved when the popup was last shown.
+    dark: bool,
     generation: u64,
     hover: Option<CandidateAction>,
     pressed: Option<(u64, CandidateAction)>,
@@ -137,7 +144,7 @@ impl Default for CandUi {
     fn default() -> Self {
         Self {
             code: String::new(), items: Vec::new(), group_starts: Vec::new(), selected: 0, expanded: false,
-            visible: false, generation: 0, hover: None, pressed: None,
+            visible: false, dark: false, generation: 0, hover: None, pressed: None,
             wheel: 0, layout: Layout::default(), handler: None,
         }
     }
@@ -178,6 +185,9 @@ fn ensure_class() -> bool {
 unsafe extern "system" fn cand_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        // The buffered frame covers every pixel it invalidates, so erasing the
+        // background here would only show a flash.
+        WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => { paint(hwnd); LRESULT(0) }
         WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEWHEEL => {
             let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Mutex<CandUi>;
@@ -233,6 +243,29 @@ unsafe fn fill(hdc: HDC, rc: &RECT, color: u32) {
     let _ = DeleteObject(HGDIOBJ(brush.0));
 }
 
+/// Filled pill; used for the code header, the selected/hovered candidate and
+/// the hovered controls.
+unsafe fn pill(hdc: HDC, rc: RECT, radius: i32, color: u32) {
+    let brush = CreateSolidBrush(COLORREF(color));
+    let old_brush = SelectObject(hdc, HGDIOBJ(brush.0));
+    let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
+    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius.max(1), radius.max(1));
+    SelectObject(hdc, old_pen);
+    SelectObject(hdc, old_brush);
+    let _ = DeleteObject(HGDIOBJ(brush.0));
+}
+
+/// One-pixel rounded outline; the window region already clips the corners.
+unsafe fn outline(hdc: HDC, rc: RECT, radius: i32, color: u32) {
+    let pen = CreatePen(PS_SOLID, 1, COLORREF(color));
+    let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+    let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, radius.max(1), radius.max(1));
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    let _ = DeleteObject(HGDIOBJ(pen.0));
+}
+
 unsafe fn text(hdc: HDC, value: &str, mut rc: RECT, color: u32, centered: bool) {
     SetTextColor(hdc, COLORREF(color));
     let mut wide: Vec<u16> = value.encode_utf16().collect();
@@ -263,43 +296,99 @@ unsafe fn restore_font(hdc: HDC, (old, owned): (HGDIOBJ, Option<HGDIOBJ>)) {
     }
 }
 
+/// Composes one complete frame. The caller paints into an offscreen bitmap, so
+/// a hover or selection change never flashes the background.
+unsafe fn paint_frame(hdc: HDC, rc: RECT, ui: &CandUi) {
+    let p: &Palette = ui_theme::palette_for(ui.dark);
+    fill(hdc, &rc, p.surface.colorref());
+    let old_font = select_candidate_font(hdc);
+    let _ = SetBkMode(hdc, TRANSPARENT);
+    // The code header gets a pale jade pill, so the pinyin reading stays
+    // legible without competing with the selected candidate.
+    let mut header = ui.layout.header;
+    let radius = ((header.bottom - header.top) / 2).max(2);
+    if header.right - header.left > 2 {
+        pill(hdc, header, radius, p.accent_soft.colorref());
+        header.left += 5;
+        text(hdc, &ui.code, header, p.accent_text.colorref(), false);
+    }
+    for (index, rc) in ui.layout.items.iter().enumerate() {
+        let selected = index == ui.selected;
+        let hovered = ui.hover == Some(CandidateAction::Select(index));
+        // The first candidate is highlighted by selection, never by hover, so
+        // the primary choice always reads stronger than the pointer.
+        let label = if selected {
+            pill(hdc, rect(rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1), 4, p.accent_soft.colorref());
+            (p.accent.colorref(), p.accent_text.colorref())
+        } else {
+            if hovered {
+                pill(hdc, rect(rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1), 4, p.surface_alt.colorref());
+            }
+            (p.text_muted.colorref(), p.text.colorref())
+        };
+        if ui.group_starts.get(index) == Some(&true) {
+            fill(hdc, &rect(rc.left, rc.top + 5, rc.left + 1, rc.bottom - 5), p.border.colorref());
+        }
+        // Labels originate in the engine. Splitting only affects paint;
+        // selection always uses the layout's numeric offset, never text.
+        let (number, word) = ui.items[index].split_once(". ").unwrap_or(("", &ui.items[index]));
+        let number_width = measure(hdc, &format!("{number}. ")).cx;
+        text(hdc, &format!("{number}."), rect(rc.left + 5, rc.top, (rc.left + 5 + number_width).min(rc.right), rc.bottom), label.0, false);
+        text(hdc, word, rect((rc.left + 5 + number_width).min(rc.right), rc.top, rc.right - 5, rc.bottom), label.1, false);
+    }
+    for (index, (rc, action)) in ui.layout.buttons.iter().enumerate() {
+        let hovered = ui.hover == Some(*action);
+        if hovered {
+            pill(hdc, rect(rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1), 4, p.accent_soft.colorref());
+        }
+        let glyph = match index { 0 => "‹", 1 => "›", 2 => "☺", _ if ui.expanded => "▴", _ => "▾" };
+        let color = if hovered { p.accent_text.colorref() } else { p.text_muted.colorref() };
+        text(hdc, glyph, *rc, color, true);
+    }
+    outline(hdc, rect(rc.left, rc.top, rc.right, rc.bottom), CORNER, p.border_strong.colorref());
+    restore_font(hdc, old_font);
+}
+
+/// Double-buffered paint: compose off screen, then copy only the invalidated
+/// slice. Clicks and hovers repaint without any visible intermediate frame.
 unsafe fn paint(hwnd: HWND) {
     let mut ps = windows::Win32::Graphics::Gdi::PAINTSTRUCT::default();
     let hdc = BeginPaint(hwnd, &mut ps);
     let mut rc = RECT::default();
     let _ = GetClientRect(hwnd, &mut rc);
-    fill(hdc, &rc, 0x00C8_C8C8);
-    fill(hdc, &rect(1, 1, rc.right - 1, rc.bottom - 1), 0x00FF_FFFF);
-    let old_font = select_candidate_font(hdc);
-    let _ = SetBkMode(hdc, TRANSPARENT);
+    let empty = ps.rcPaint.right <= ps.rcPaint.left || ps.rcPaint.bottom <= ps.rcPaint.top;
     let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Mutex<CandUi>;
-    if !raw.is_null() {
+    if !empty && !raw.is_null() && rc.right > 0 && rc.bottom > 0 {
         if let Ok(ui) = (*raw).lock() {
-            let mut header = ui.layout.header;
-            header.left += 5;
-            text(hdc, &ui.code, header, 0x0060_6060, false);
-            for (index, rc) in ui.layout.items.iter().enumerate() {
-                if index == ui.selected || ui.hover == Some(CandidateAction::Select(index)) {
-                    fill(hdc, rc, 0x00FF_EBD9);
+            let mem = CreateCompatibleDC(Some(hdc));
+            let mut buffered = false;
+            if !mem.is_invalid() {
+                let bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
+                if !bmp.is_invalid() {
+                    let old = SelectObject(mem, HGDIOBJ(bmp.0));
+                    paint_frame(mem, rc, &ui);
+                    let _ = BitBlt(
+                        hdc,
+                        ps.rcPaint.left,
+                        ps.rcPaint.top,
+                        ps.rcPaint.right - ps.rcPaint.left,
+                        ps.rcPaint.bottom - ps.rcPaint.top,
+                        Some(mem),
+                        ps.rcPaint.left,
+                        ps.rcPaint.top,
+                        SRCCOPY,
+                    );
+                    SelectObject(mem, old);
+                    let _ = DeleteObject(HGDIOBJ(bmp.0));
+                    buffered = true;
                 }
-                if ui.group_starts.get(index) == Some(&true) {
-                    fill(hdc, &rect(rc.left, rc.top + 5, rc.left + 1, rc.bottom - 5), 0x00DD_DDDD);
-                }
-                // Labels originate in the engine. Splitting only affects paint;
-                // selection always uses the layout's numeric offset, never text.
-                let (number, word) = ui.items[index].split_once(". ").unwrap_or(("", &ui.items[index]));
-                let number_width = measure(hdc, &format!("{number}. ")).cx;
-                text(hdc, &format!("{number}."), rect(rc.left + 5, rc.top, (rc.left + 5 + number_width).min(rc.right), rc.bottom), 0x0080_8080, false);
-                text(hdc, word, rect((rc.left + 5 + number_width).min(rc.right), rc.top, rc.right - 5, rc.bottom), 0x0000_0000, false);
+                let _ = DeleteDC(mem);
             }
-            for (index, (rc, action)) in ui.layout.buttons.iter().enumerate() {
-                if ui.hover == Some(*action) { fill(hdc, rc, 0x00FF_EBD9); }
-                let glyph = match index { 0 => "‹", 1 => "›", 2 => "☺", _ if ui.expanded => "▴", _ => "▾" };
-                text(hdc, glyph, *rc, 0x0060_6060, true);
+            if !buffered {
+                paint_frame(hdc, rc, &ui);
             }
         }
     }
-    restore_font(hdc, old_font);
     let _ = EndPaint(hwnd, &ps);
 }
 
@@ -308,6 +397,15 @@ unsafe fn measure(hdc: HDC, value: &str) -> SIZE {
     let mut size = SIZE::default();
     let _ = GetTextExtentPoint32W(hdc, &wide, &mut size);
     size
+}
+
+/// Rounded window region: the corners are clipped away instead of being
+/// painted, so the popup sits on any backdrop without a square grey corner.
+unsafe fn round_region(hwnd: HWND, width: i32, height: i32) {
+    let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, CORNER * 2, CORNER * 2);
+    if !region.is_invalid() {
+        let _ = SetWindowRgn(hwnd, Some(region), true);
+    }
 }
 
 /// Owned only by the TSF thread; HWND is an integer to match SharedState.
@@ -372,6 +470,7 @@ impl CandidateWindow {
             ui.group_starts = group_starts;
             ui.selected = selected;
             ui.visible = true;
+            ui.dark = ui_theme::is_dark();
             ui.invalidate_actions();
             unsafe {
                 let hdc = GetDC(Some(hwnd));
@@ -388,6 +487,7 @@ impl CandidateWindow {
         self.above = above;
         unsafe {
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            round_region(hwnd, width, height);
             let _ = InvalidateRect(Some(hwnd), None, false);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
@@ -536,6 +636,69 @@ mod tests {
         assert!(window.is_expanded());
         window.forget_side();
         assert!(!window.is_expanded());
+    }
+
+    /// Render one complete frame into a memory DC and read back one pixel,
+    /// which is exactly what the buffered paint copies to the screen.
+    unsafe fn frame_pixel(ui: &CandUi, x: i32, y: i32) -> u32 {
+        use windows::Win32::Graphics::Gdi::{GetPixel, CLR_INVALID};
+        let (width, height) = (ui.layout.width.max(1), ui.layout.height.max(1));
+        let screen = GetDC(None);
+        let mem = CreateCompatibleDC(Some(screen));
+        assert!(!mem.is_invalid(), "memory DC");
+        let bmp = CreateCompatibleBitmap(screen, width, height);
+        assert!(!bmp.is_invalid(), "frame bitmap");
+        let old = SelectObject(mem, HGDIOBJ(bmp.0));
+        paint_frame(mem, rect(0, 0, width, height), ui);
+        let color = GetPixel(mem, x, y).0;
+        SelectObject(mem, old);
+        let _ = DeleteObject(HGDIOBJ(bmp.0));
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, screen);
+        assert_ne!(color, CLR_INVALID, "pixel {x},{y} outside the frame");
+        color
+    }
+
+    #[test]
+    fn first_candidate_and_hover_use_the_jade_accent_in_both_appearances() {
+        let row = 28;
+        let mut ui = CandUi {
+            visible: true,
+            code: "ni".into(),
+            items: vec!["1. 你".into(), "2. 尼".into()],
+            group_starts: vec![false, true],
+            selected: 0,
+            layout: layout(40, &[60, 60], row, 800, 600, false),
+            ..CandUi::default()
+        };
+        let first = ui.layout.items[0];
+        let second = ui.layout.items[1];
+        // Inside the pill but above the glyphs, away from the text.
+        let spot = |rc: RECT| (rc.left + 2, rc.top + 2);
+        let (x, y) = spot(first);
+        assert_eq!(
+            unsafe { frame_pixel(&ui, x, y) },
+            ui_theme::palette_for(false).accent_soft.colorref(),
+            "the selected candidate carries the jade wash"
+        );
+        // The first candidate is the primary choice even before any hover.
+        assert_eq!(ui.selected, 0);
+        let (x, y) = spot(second);
+        assert_eq!(unsafe { frame_pixel(&ui, x, y) }, ui_theme::palette_for(false).surface.colorref());
+        ui.hover = Some(CandidateAction::Select(1));
+        assert_eq!(
+            unsafe { frame_pixel(&ui, x, y) },
+            ui_theme::palette_for(false).surface_alt.colorref(),
+            "hovering only lifts the row under the pointer"
+        );
+        // A dark appearance keeps the same hierarchy with its own tokens.
+        ui.dark = true;
+        let (x, y) = spot(first);
+        assert_eq!(unsafe { frame_pixel(&ui, x, y) }, ui_theme::palette_for(true).accent_soft.colorref());
+        // The selected pill never grows over its neighbour's hit area.
+        let l = layout(40, &[60, 60], row, 800, 600, false);
+        assert_eq!(l.hit(first.left, first.top), Some(CandidateAction::Select(0)));
+        assert_eq!(l.hit(second.left, second.top), Some(CandidateAction::Select(1)));
     }
 
     #[test]

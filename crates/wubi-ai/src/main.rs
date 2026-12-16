@@ -15,11 +15,15 @@
 #[path = "../../wubi-tsf/src/ai_panel.rs"]
 mod ai_panel;
 mod browser;
+#[path = "../../wubi-tsf/src/fullscreen.rs"]
+mod fullscreen;
 mod gpu;
 mod llama;
 mod server;
 mod settings;
 mod translate;
+#[path = "../../wubi-tsf/src/ui_theme.rs"]
+mod ui_theme;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
