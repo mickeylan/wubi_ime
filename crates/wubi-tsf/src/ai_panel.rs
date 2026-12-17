@@ -567,6 +567,7 @@ unsafe fn paint_frame(hdc: HDC, rc: RECT, ui: &Ui) {
                 text(
                     hdc,
                     match action {
+                        Action::Translate if !ui.text.is_empty() => ui.text.as_str(),
                         Action::Execute(index) => ui.command_names.get(*index as usize).map(String::as_str).unwrap_or("指令"),
                         _ => label(ui.mode, *action),
                     },
@@ -1058,11 +1059,19 @@ impl Panel {
 
     /// Show translation plus every enabled catalog command in one light tool grid.
     pub fn show_tools(&mut self, commands: &[String], anchor: RECT) {
-        self.show(Mode::Button, "", "", anchor);
+        self.tool_grid(commands, anchor, "");
+    }
+
+    pub fn show_copied_translation(&mut self, anchor: RECT) {
+        self.tool_grid(&[], anchor, "翻译已复制文本");
+    }
+
+    fn tool_grid(&mut self, commands: &[String], anchor: RECT, caption: &str) {
+        self.show(Mode::Button, caption, "", anchor);
         let scale = screen_scale();
         let button = px(BUTTON_HEIGHT, scale);
         let gap = px(4, scale);
-        let item = px(92, scale);
+        let item = px(if caption.is_empty() { 92 } else { 150 }, scale);
         let count = 1 + commands.len().min(u8::MAX as usize);
         let columns = count.min(4);
         let rows = count.div_ceil(columns);

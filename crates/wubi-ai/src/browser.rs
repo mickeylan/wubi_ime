@@ -1,9 +1,9 @@
-//! Selection translation for ordinary browser pages.
+//! Selection translation for browser pages and foreground terminals.
 //!
 //! TSF only sees a browser's editable controls, not the page selection, so this
 //! watcher uses UI Automation from the AI process instead. It runs on its own
-//! COM apartment with a message loop, looks only at the foreground browser's
-//! read-only `Document`, and reads no page text until the user clicks the
+//! COM apartment with a message loop, checks the foreground document or
+//! focused terminal, and reads no selected text until the user clicks the
 //! button. Before that click only the selection's range identity and screen
 //! rectangle are inspected. After it, the same document, foreground window and
 //! selection endpoints must still match before a bounded `GetText` feeds the
@@ -135,9 +135,14 @@ fn focus_allowed(facts: FocusFacts) -> bool {
 #[derive(Clone)]
 struct BrowserSelection {
     window: HWND,
-    document: IUIAutomationElement,
-    range: IUIAutomationTextRange,
+    source: SelectionSource,
     anchor: RECT,
+}
+
+#[derive(Clone)]
+enum SelectionSource {
+    Range(IUIAutomationElement, IUIAutomationTextRange),
+    Copied(u32, std::time::Instant),
 }
 
 /// Confirmation after the click: still foreground, same document, same range,
@@ -201,6 +206,7 @@ struct Watcher {
     answer: Option<Answer>,
     job: Option<Job>,
     commands: Vec<(String, String)>,
+    last_terminal: Option<(HWND, u32)>,
 }
 
 impl Watcher {
@@ -209,12 +215,14 @@ impl Watcher {
         // any UI Automation probing. A result the user asked for is left
         // alone, and the watcher resumes when the game is gone.
         if crate::fullscreen::suppress() {
+            self.last_terminal = None;
             if matches!(self.panel.mode(), None | Some(Mode::Button)) {
                 self.dismiss();
             }
             return;
         }
         if !settings::enabled() {
+            self.last_terminal = None;
             self.dismiss();
             return;
         }
@@ -222,6 +230,7 @@ impl Watcher {
             self.panel.mode(),
             Some(Mode::Busy | Mode::Result | Mode::CopyResult)
         ) {
+            self.last_terminal = None;
             let keep = self
                 .selection
                 .as_ref()
@@ -238,10 +247,19 @@ impl Watcher {
         let unchanged = self.selection.as_ref().is_some_and(|old| {
             old.window == found.window
                 && old.anchor == found.anchor
-                && same_document(&self.uia, &old.document, &found.document)
+                && match (&old.source, &found.source) {
+                    (SelectionSource::Range(a, _), SelectionSource::Range(b, _)) => same_document(&self.uia, a, b),
+                    (SelectionSource::Copied(a, _), SelectionSource::Copied(b, _)) => a == b,
+                    _ => false,
+                }
         });
         self.selection = Some(found.clone());
         if !unchanged {
+            if matches!(found.source, SelectionSource::Copied(..)) {
+                self.commands.clear();
+                self.panel.show_copied_translation(found.anchor);
+                return;
+            }
             self.commands = enabled_commands();
             let names: Vec<String> = self
                 .commands
@@ -252,15 +270,30 @@ impl Watcher {
         }
     }
 
-    /// Inspects the foreground browser's selection metadata and rectangle.
     fn detect(&mut self) -> Option<BrowserSelection> {
-        let (window, pid) = foreground_browser()?;
-        let root = unsafe { self.uia.ElementFromHandle(window) }.ok()?;
-        let document = find_document(&self.uia, &root, pid)?;
-        let facts = document_facts(&document)?;
-        if !document_allowed(facts) || !focus_allowed(focused_facts(&self.uia, pid)?) {
-            return None;
+        let previous = self.last_terminal.take();
+        let (window, pid, terminal) = foreground_target()?;
+        if !terminal { return self.detect_range(window, pid, false); }
+        let seq = unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+        self.last_terminal = Some((window, seq));
+        if let Some(found) = self.detect_range(window, pid, true) { return Some(found); }
+        // Mintty may expose only a window. Never simulate Copy or read stale clipboard data.
+        if !terminal_copy_current(window, pid, seq) { return None; }
+        selection_element(&self.uia, window, pid, true)?;
+        if let Some(old) = self.selection.as_ref().filter(|s| s.window == window) {
+            if let SelectionSource::Copied(n, since) = old.source {
+                if n == seq && since.elapsed() < Duration::from_secs(8) { return Some(old.clone()); }
+            }
         }
+        if !fresh_copy(previous, window, seq) { return None; }
+        let mut p = POINT::default();
+        unsafe { GetCursorPos(&mut p) }.ok()?;
+        let anchor = RECT { left:p.x, top:p.y, right:p.x+1, bottom:p.y+1 };
+        Some(BrowserSelection { window, source: SelectionSource::Copied(seq, std::time::Instant::now()), anchor })
+    }
+
+    fn detect_range(&self, window: HWND, pid: u32, terminal: bool) -> Option<BrowserSelection> {
+        let document = selection_element(&self.uia, window, pid, terminal)?;
         let pattern: IUIAutomationTextPattern =
             unsafe { document.GetCurrentPattern(UIA_TextPatternId) }
                 .ok()?
@@ -268,6 +301,8 @@ impl Watcher {
                 .ok()?;
         let ranges = unsafe { pattern.GetSelection() }.ok()?;
         let count = unsafe { ranges.Length() }.ok()?;
+        // Never translate only the first row of a rectangular terminal selection.
+        if terminal && count != 1 { return None; }
         for index in 0..count.min(4) {
             let range = unsafe { ranges.GetElement(index) }.ok()?;
             let non_empty = unsafe {
@@ -284,8 +319,7 @@ impl Watcher {
             let anchor = unsafe { range_rect(&range) }?;
             return Some(BrowserSelection {
                 window,
-                document,
-                range,
+                source: SelectionSource::Range(document, range),
                 anchor,
             });
         }
@@ -304,14 +338,17 @@ impl Watcher {
             self.dismiss();
             return;
         }
-        let Some(text) = unsafe { selection.range.GetText(MAX_UIA_TEXT) }
-            .ok()
-            .map(|text| text.to_string())
+        if crate::fullscreen::suppress() { self.dismiss(); return; }
+        let Some(text) = (match &selection.source {
+            SelectionSource::Range(_, range) => unsafe { range.GetText(MAX_UIA_TEXT) }.ok().map(|text| text.to_string()),
+            SelectionSource::Copied(seq, _) if command.is_none() => read_terminal_copy(selection.window, *seq),
+            SelectionSource::Copied(..) => None,
+        })
         else {
             beep();
             return;
         };
-        if !text_allowed(&text) {
+        if !text_allowed(&text) || !still_selected(&self.uia, &selection) {
             beep();
             return;
         }
@@ -515,6 +552,7 @@ fn run() {
                 answer: None,
                 job: None,
                 commands: enabled_commands(),
+                last_terminal: None,
             });
         });
     }
@@ -873,8 +911,12 @@ fn ensure_class() -> bool {
     })
 }
 
-/// The foreground window and process, only when that process is a browser.
-fn foreground_browser() -> Option<(HWND, u32)> {
+fn terminal_exe(path: &str) -> bool {
+    let name = path.rsplit(['\\', '/']).next().unwrap_or("");
+    ["WindowsTerminal.exe", "WindowsTerminalPreview.exe", "mintty.exe"].iter().any(|n| name.eq_ignore_ascii_case(n))
+}
+
+fn foreground_target() -> Option<(HWND, u32, bool)> {
     let window = unsafe { GetForegroundWindow() };
     if window.is_invalid() {
         return None;
@@ -886,11 +928,69 @@ fn foreground_browser() -> Option<(HWND, u32)> {
     if pid == 0 || pid == unsafe { GetCurrentProcessId() } {
         return None;
     }
-    is_browser_pid(pid).then_some((window, pid))
+    let path = process_image(pid)?;
+    let terminal = terminal_exe(&path);
+    (terminal || is_browser_exe(&path)).then_some((window, pid, terminal))
 }
 
-fn is_browser_pid(pid: u32) -> bool {
-    process_image(pid).is_some_and(|path| is_browser_exe(&path))
+fn fresh_copy(previous: Option<(HWND, u32)>, window: HWND, seq: u32) -> bool {
+    previous.is_some_and(|(w, n)| w == window && n != 0 && seq != 0 && seq != n)
+}
+
+fn terminal_copy_current(window: HWND, pid: u32, seq: u32) -> bool {
+    use windows::Win32::System::DataExchange::*;
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
+    unsafe {
+        let Ok(owner) = GetClipboardOwner() else { return false; };
+        let mut actual = 0;
+        GetWindowThreadProcessId(owner, Some(&mut actual));
+        seq != 0 && GetForegroundWindow() == window && actual == pid
+            && GetAncestor(owner, GA_ROOT) == window && GetClipboardSequenceNumber() == seq
+            && IsClipboardFormatAvailable(13).is_ok()
+    }
+}
+
+fn decode_copy(units: &[u16]) -> Option<String> {
+    let end = units.iter().take(MAX_UIA_TEXT as usize).position(|&c| c == 0)?;
+    String::from_utf16(&units[..end]).ok().filter(|s| text_allowed(s))
+}
+
+fn read_terminal_copy(window: HWND, seq: u32) -> Option<String> {
+    use windows::Win32::System::{DataExchange::GetClipboardData, Memory::GlobalSize};
+    use windows::Win32::Foundation::HGLOBAL;
+    let (current, pid, true) = foreground_target()? else { return None; };
+    if window != current { return None; }
+    unsafe {
+        OpenClipboard(None).ok()?;
+        let result = (|| {
+            if !terminal_copy_current(window, pid, seq) { return None; }
+            let h = HGLOBAL(GetClipboardData(13).ok()?.0);
+            let len = GlobalSize(h) / 2;
+            if len == 0 { return None; }
+            let p = GlobalLock(h).cast::<u16>();
+            if p.is_null() { return None; }
+            let text = decode_copy(std::slice::from_raw_parts(p, len.min(MAX_UIA_TEXT as usize)));
+            let _ = GlobalUnlock(h);
+            text
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+fn selection_element(uia: &IUIAutomation, window: HWND, pid: u32, terminal: bool) -> Option<IUIAutomationElement> {
+    if terminal {
+        // Use the active pane, not the first text provider from an inactive tab/split.
+        let focused = unsafe { uia.GetFocusedElement() }.ok()?;
+        let facts = document_facts(&focused)?;
+        if unsafe { focused.CurrentProcessId() }.ok()? != pid as i32
+            || facts.is_password != Some(false) || facts.control_type == UIA_EditControlTypeId.0
+            || unsafe { focused.CurrentIsOffscreen() }.ok()?.as_bool() { return None; }
+        return Some(focused);
+    }
+    let root = unsafe { uia.ElementFromHandle(window) }.ok()?;
+    let document = find_document(uia, &root, pid)?;
+    (document_allowed(document_facts(&document)?) && focus_allowed(focused_facts(uia, pid)?)).then_some(document)
 }
 
 fn process_image(pid: u32) -> Option<String> {
@@ -972,29 +1072,19 @@ fn still_selected(uia: &IUIAutomation, selection: &BrowserSelection) -> bool {
     if unsafe { GetForegroundWindow() } != selection.window {
         return false;
     }
-    let Some((window, pid)) = foreground_browser() else {
+    let Some((window, pid, terminal)) = foreground_target() else {
         return false;
     };
     if window != selection.window {
         return false;
     }
-    let Ok(root) = (unsafe { uia.ElementFromHandle(window) }) else {
-        return false;
+    let (original, selected) = match &selection.source {
+        SelectionSource::Copied(seq, _) => return terminal && terminal_copy_current(window, pid, *seq)
+            && selection_element(uia, window, pid, true).is_some(),
+        SelectionSource::Range(element, range) => (element, range),
     };
-    let Some(document) = find_document(uia, &root, pid) else {
-        return false;
-    };
-    let Some(facts) = document_facts(&document) else {
-        return false;
-    };
-    if !document_allowed(facts) {
-        return false;
-    }
-    let Some(focus) = focused_facts(uia, pid) else {
-        return false;
-    };
-    let focus_ok = focus_allowed(focus);
-    let same = same_document(uia, &document, &selection.document);
+    let Some(document) = selection_element(uia, window, pid, terminal) else { return false; };
+    let same = same_document(uia, &document, original);
     if !same {
         return false;
     }
@@ -1010,7 +1100,7 @@ fn still_selected(uia: &IUIAutomation, selection: &BrowserSelection) -> bool {
     let Ok(count) = (unsafe { ranges.Length() }) else {
         return false;
     };
-    if count < 1 {
+    if count < 1 || (terminal && count != 1) {
         return false;
     }
     let Ok(range) = (unsafe { ranges.GetElement(0) }) else {
@@ -1020,21 +1110,21 @@ fn still_selected(uia: &IUIAutomation, selection: &BrowserSelection) -> bool {
         unsafe {
             range.CompareEndpoints(
                 TextPatternRangeEndpoint_Start,
-                &selection.range,
+                selected,
                 TextPatternRangeEndpoint_Start,
             )
         },
         unsafe {
             range.CompareEndpoints(
                 TextPatternRangeEndpoint_End,
-                &selection.range,
+                selected,
                 TextPatternRangeEndpoint_End,
             )
         },
     ) else {
         return false;
     };
-    selection_matches(true, same, start, end, focus_ok)
+    selection_matches(true, same, start, end, true)
 }
 
 /// The bounding rectangle of the first visible piece of `range`. The caller
@@ -1217,6 +1307,22 @@ mod tests {
         assert!(screenshot_tip(true, setting).contains("Alt+A"));
         assert!(screenshot_tip(false, setting).contains("不可用"));
         assert!(screenshot_tip(false, setting).contains("右键选择统一截图"));
+    }
+
+    #[test]
+    fn terminals_require_exact_names_and_fresh_copies() {
+        assert!(terminal_exe(r"C:\Apps\WindowsTerminal.exe"));
+        assert!(terminal_exe("/usr/bin/MINTTY.EXE"));
+        assert!(!terminal_exe("notmintty.exe"));
+        assert!(!terminal_exe("wt.exe"));
+        let w = HWND(1 as _);
+        assert!(!fresh_copy(None, w, 7));
+        assert!(!fresh_copy(Some((w,7)), w, 7));
+        assert!(!fresh_copy(Some((w,7)), HWND(2 as _), 8));
+        assert!(fresh_copy(Some((w,7)), w, 8));
+        assert_eq!(decode_copy(&[65, 0, 66]).as_deref(), Some("A"));
+        for bad in [&[32,0][..], &[65], &[0xd800,0]] { assert!(decode_copy(bad).is_none()); }
+        assert!(decode_copy(&vec![65; MAX_TEXT+2]).is_none());
     }
 
     #[test]

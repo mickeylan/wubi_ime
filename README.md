@@ -139,6 +139,16 @@ wubi sim [--max-candidates N] [--no-auto-finalize] [--enter raw|top] <steps...>
   本功能已覆盖索引、核心状态机与 TSF 文档操作测试；真实拼音词库测试无需本地五笔 YAML，但真实五笔混输集成测试仍需要该文件。
   真实应用中的候选窗、空组字区及磁盘保存时机仍需桌面实测。
 
+### 中英文混输（默认五笔优先）
+
+- `wubi-lex::english::EnglishLexicon::builtin()` 提供本项目手工编选的超过 300 条常用与技术英语词条，不下载或读取第三方词典，也不访问个人数据。
+- `has_prefix` / `exact` / `lookup` 提供大小写不敏感的前缀、完整词及有数量限制的候选查询，涵盖 `hello`、`windows`、`python`、`github`、`chatgpt` 的第四、第五字母前缀和 `z`。
+  小写匹配键与惯用拼写（如 `ChatGPT`）分别保留；查询本身不改变用户输入大小写，也不决定中英文优先级。`an` 是英语完整词，默认仍先选中文。
+- 词库快照按小写键排序、去重；非法词条整批拒绝，支持 1～64 字节英文单词，可含撇号和连字符，以字母部分匹配，个人词库最多 10000 条。错误信息不回显词条；索引不记录输入、不学习、不写磁盘。
+- 中文模式下，无中文候选且没有暂选拼音时按空格提交原文，不自动补全。有效五笔四码仍按原规则处理，英文前缀不延迟上屏或第五码顶屏；冲突时可用临时英文模式。
+- 在常规页选择五笔优先、智能优先或英语优先；仅后两种可启用英文前缀保护。惯用大小写、追加空格与学习默认关闭。个人词库 `%APPDATA%\WubiIME\english.txt` 为 UTF-8 每行一词，导入替换原表。学习仅针对明确用数字或鼠标选中、成功写入且通过输入范围检查的英文词，不记录普通空格兜底。
+- 定向回归（纯内存，无桌面或配置操作）：`cargo test -p wubi-lex --offline english::tests`。
+
 ### 本地词语联想
 
 - `wubi-lex::AssociationIndex` 从有效五笔快照（含用户覆盖层）与可选本地拼音词库构建独立文字前缀索引，不修改编码候选排序、不联网、无新增依赖。
@@ -183,7 +193,8 @@ cargo test --offline -- `
   --skip yaml_roundtrip_preserves_every_code_and_order --skip chs_pinyin_counts_and_samples `
   --skip real_pinyin_sessions_without_local_yaml --skip real_mixed_input `
   --skip multiline_edit_selection_shows_translation_button `
-  --skip keyboard_switches_categories_and_never_leaves_focus_on_a_hidden_control
+  --skip keyboard_switches_categories_and_never_leaves_focus_on_a_hidden_control `
+  --skip native_drag_preserves_position_focus_and_cancels_without_clicks
 ```
 
 PNG 定向回归（合成像素、独立校验 CRC／Adler、存储块边界及 RGB 行序，无文件输出）：

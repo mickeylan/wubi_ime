@@ -2,13 +2,14 @@
 
 use crate::candidate_window::CandidateWindow;
 use crate::status_window::StatusWindow;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::Instant;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::UI::TextServices::{
     ITfComposition, ITfContext, ITfKeyEventSink, ITfRange, ITfThreadMgr,
 };
 use wubi_ime_core::punct::Punctuator;
+use wubi_ime_core::config::Config;
 use wubi_ime_core::{Mix, Session, Settings};
 use wubi_lex::user_table_store::AssociationStore;
 use wubi_lex::{AssociationIndex, Lexicon};
@@ -26,6 +27,12 @@ pub struct State {
     pub composition: Option<ITfComposition>,
     pub range: Option<ITfRange>,
     pub session: Session,
+    /// English arbitration configuration and the latest asynchronously loaded
+    /// personal vocabulary snapshot.
+    pub english_config: Config,
+    pub english_personal: Vec<String>,
+    pub english_refresh_at: Option<Instant>,
+    pub english_refresh: Option<mpsc::Receiver<std::io::Result<Vec<String>>>>,
     /// Lexicon snapshot retained for the whole active composition.
     pub lexicon: Option<Arc<Lexicon>>,
     /// Mixed-input snapshot paired with the current reverse index.
@@ -97,6 +104,10 @@ impl State {
             composition: None,
             range: None,
             session: Session::new(Settings::default()),
+            english_config: Config::default(),
+            english_personal: Vec::new(),
+            english_refresh_at: None,
+            english_refresh: None,
             lexicon: None,
             mix: None,
             association_index: None,

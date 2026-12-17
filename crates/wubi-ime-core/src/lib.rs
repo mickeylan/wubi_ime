@@ -12,6 +12,7 @@
 use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::sync::Arc;
+use wubi_lex::english::EnglishLexicon;
 use wubi_lex::{Candidate, Lexicon, PinyinLexicon, ReverseIndex};
 
 pub mod config;
@@ -160,6 +161,18 @@ struct Staged {
     pinyin: bool,
 }
 
+struct EnglishRuntime {
+    builtin: EnglishLexicon,
+    personal: EnglishLexicon,
+    raw: bool,
+    candidates: bool,
+    protect: bool,
+    learn: bool,
+    space: bool,
+    customary_case: bool,
+    mode: u32,
+}
+
 /// Mutable input session for one text service / context.
 pub struct Session {
     settings: Settings,
@@ -179,6 +192,10 @@ pub struct Session {
     mix: Option<Arc<Mix>>,
     /// Commit counts that reorder pinyin candidates.
     learning: Learning,
+    /// Absent for legacy callers: English integration is explicitly opt-in.
+    english: Option<EnglishRuntime>,
+    candidate_english: Vec<bool>,
+    english_learning: Option<String>,
 }
 
 impl Session {
@@ -195,7 +212,32 @@ impl Session {
             inline_from: String::new(),
             mix: None,
             learning: Learning::new(),
+            english: None,
+            candidate_english: Vec::new(),
+            english_learning: None,
         }
+    }
+
+    /// Opt into English arbitration using a snapshot of the current settings and
+    /// personal vocabulary. Invalid personal snapshots are safely ignored.
+    pub fn configure_english(&mut self, config: &config::Config, personal: &[String]) {
+        self.english = config.english_enabled.then(|| EnglishRuntime {
+            builtin: EnglishLexicon::builtin(),
+            personal: EnglishLexicon::from_words(personal).unwrap_or_default(),
+            raw: config.english_raw,
+            candidates: config.english_candidates,
+            protect: config.english_protect,
+            learn: config.english_learn,
+            space: config.english_space,
+            customary_case: config.english_case,
+            mode: config.english_mode.min(2),
+        });
+        self.english_learning = None;
+    }
+
+    /// Return a word selected explicitly from the English candidate list once.
+    pub fn take_english_learning(&mut self) -> Option<String> {
+        self.english_learning.take()
     }
 
     /// Pinyin commit counts, for saving.
@@ -326,6 +368,7 @@ impl Session {
         if self.buffer.is_empty() || self.inline_ascii {
             self.candidates.clear();
             self.candidate_initials.clear();
+            self.candidate_english.clear();
             self.selected = 0;
             return;
         }
@@ -343,12 +386,38 @@ impl Session {
         };
         self.candidates.clear();
         self.candidate_initials.clear();
+        self.candidate_english.clear();
         for (candidate, initials, _) in list {
             self.candidates.push(candidate);
             self.candidate_initials.push(initials);
+            self.candidate_english.push(false);
         }
+        self.add_english_candidates();
         // A new query starts on page one; no candidate is lost to a UI limit.
         self.selected = 0;
+    }
+
+    fn add_english_candidates(&mut self) {
+        let Some(e) = self.english.as_ref().filter(|e| e.candidates) else { return; };
+        if !self.staged.is_empty() { return; }
+        // A prefix is not a completed word: never turn `hel` into `hello` on Space.
+        let personal = e.personal.exact(&self.buffer);
+        let hit = personal.or_else(|| e.builtin.exact(&self.buffer));
+        if hit.is_none() && (!e.raw || (!self.candidates.is_empty() && !e.learn)) { return; }
+        let word = hit.filter(|_| e.customary_case).map_or(self.buffer.as_str(), |m| m.spelling);
+        if self.candidates.iter().any(|c| c.word == word) { return; }
+        let at = if hit.is_some() && e.mode == 2 {
+            0
+        } else if hit.is_some() && (e.mode == 1 || personal.is_some()) && self.buffer.len() > 2 {
+            self.candidates.iter().rposition(|c| !c.pinyin && c.exact).map_or(0, |i| i + 1)
+        } else {
+            self.candidates.len()
+        };
+        self.candidates.insert(at, Candidate {
+            code: String::new(), word: word.to_owned(), weight: 0, exact: true, pinyin: false,
+        });
+        self.candidate_initials.insert(at, String::new());
+        self.candidate_english.insert(at, true);
     }
 
     /// Code shown after a candidate (编码互查): the pinyin of a Wubi word, the
@@ -473,6 +542,7 @@ impl Session {
 
     /// Feed a letter key. Non-letter keys return `consumed = false`.
     pub fn type_letter(&mut self, ch: char, lex: &Lexicon) -> Outcome {
+        self.english_learning = None;
         if !ch.is_ascii_alphabetic() {
             return Outcome::ignored();
         }
@@ -480,8 +550,15 @@ impl Session {
             return self.push_ascii(ch);
         }
         let lower = ch.to_ascii_lowercase();
-        let pinyin_next = self.pinyin_prefix(&format!("{}{lower}", self.buffer));
-        if lower == 'z' && !self.settings.wildcard_z && !pinyin_next {
+        let next = format!("{}{lower}", self.buffer);
+        let pinyin_next = self.pinyin_prefix(&next);
+        let english_continuation = self.staged.is_empty() && self.english.as_ref().is_some_and(|e| {
+            let known = e.candidates && (e.builtin.has_prefix(&next) || e.personal.has_prefix(&next));
+            let wubi = self.buffer.len() == MAX_CODE_LEN && self.candidates.iter()
+                .zip(&self.candidate_english).any(|(c, en)| !c.pinyin && !en);
+            if wubi { e.mode != 0 && e.protect && known } else { e.raw || known }
+        });
+        if lower == 'z' && !self.settings.wildcard_z && !pinyin_next && !english_continuation {
             return if self.buffer.is_empty() {
                 Outcome::ignored()
             } else {
@@ -490,14 +567,15 @@ impl Session {
         }
         // 'z' cannot start a code; unless it starts pinyin, leave the key
         // unconsumed so the application receives the literal character.
-        if self.buffer.is_empty() && lower == 'z' && !pinyin_next {
+        if self.buffer.is_empty() && lower == 'z' && !pinyin_next && !english_continuation {
             return Outcome::ignored();
         }
         // Only Wubi can finalize on overflow. Keep a mistyped pinyin tail
         // editable instead of selecting the previous match on the user's behalf.
         let pinyin_top = self.candidates.first().is_some_and(|c| c.pinyin);
-        if self.buffer.len() >= MAX_CODE_LEN && (pinyin_next || pinyin_top) {
-            if self.buffer.len() >= MAX_PINYIN_LEN {
+        if self.buffer.len() >= MAX_CODE_LEN && (pinyin_next || pinyin_top || english_continuation) {
+            let limit = if english_continuation { wubi_lex::english::MAX_ENGLISH_WORD_LEN } else { MAX_PINYIN_LEN };
+            if self.buffer.len() >= limit {
                 return Outcome::consumed_only();
             }
             self.buffer.push(lower);
@@ -573,7 +651,9 @@ impl Session {
         self.buffer.push(lower);
         self.composing = true;
         self.refresh(lex);
-        if self.buffer.len() == MAX_CODE_LEN && self.auto_finalize_now() {
+        let protected = self.english.as_ref().is_some_and(|e| e.mode != 0 && e.protect && e.candidates
+            && (e.builtin.has_prefix(&self.buffer) || e.personal.has_prefix(&self.buffer)));
+        if self.buffer.len() == MAX_CODE_LEN && self.auto_finalize_now() && !protected {
             // Query independently of ranking/display dedup: pinyin-first may
             // hide an identical Wubi word, and later pages still count.
             let exact = lex.lookup_exact(&self.buffer);
@@ -639,6 +719,7 @@ impl Session {
 
     /// Feed Space: commit the staged phrase and current selection together.
     pub fn space(&mut self) -> Outcome {
+        self.english_learning = None;
         if self.inline_ascii {
             let text = format!("{} ", self.buffer);
             return self.commit_word(text);
@@ -650,18 +731,23 @@ impl Session {
             return self.commit_word(String::new());
         }
         if self.candidates.is_empty() {
-            return if self.staged.is_empty() {
-                Outcome::ignored()
-            } else {
-                Outcome::consumed_only()
-            };
+            if self.staged.is_empty() && self.english.as_ref().is_some_and(|e| e.raw) {
+                let mut raw = self.buffer.clone();
+                if self.english.as_ref().is_some_and(|e| e.space) { raw.push(' '); }
+                return self.commit_word(raw);
+            }
+            return if self.staged.is_empty() { Outcome::ignored() } else { Outcome::consumed_only() };
         }
         let word = self.candidates[self.selected].word.clone();
-        self.commit_word(word)
+        let append_space = self.candidate_english.get(self.selected).copied().unwrap_or(false)
+            && self.candidates[self.selected].exact
+            && self.english.as_ref().is_some_and(|e| e.space);
+        self.commit_word(if append_space { format!("{word} ") } else { word })
     }
 
     /// Feed a digit `1..=9`: stage pinyin, but commit standalone Wubi as before.
     pub fn digit(&mut self, digit: u32) -> Outcome {
+        self.english_learning = None;
         if self.inline_ascii {
             return match char::from_digit(digit, 10) {
                 Some(ch) => self.push_ascii(ch),
@@ -686,6 +772,14 @@ impl Session {
         };
         match self.candidates.get(index) {
             Some(c) => {
+                if self.candidate_english.get(index).copied().unwrap_or(false) {
+                    let word = c.word.clone();
+                    let learn = self.english.as_ref().is_some_and(|e| e.learn);
+                    let text = if self.english.as_ref().is_some_and(|e| e.space) { format!("{word} ") } else { word.clone() };
+                    let out = self.commit_word(text);
+                    if learn { self.english_learning = Some(word); }
+                    return out;
+                }
                 if c.pinyin || !self.staged.is_empty() {
                     self.stage(index)
                 } else {
@@ -933,9 +1027,11 @@ impl Session {
     }
 
     fn reset(&mut self) {
+        self.english_learning = None;
         self.buffer.clear();
         self.candidates.clear();
         self.candidate_initials.clear();
+        self.candidate_english.clear();
         self.staged.clear();
         self.selected = 0;
         self.composing = false;
@@ -1902,6 +1998,79 @@ mod tests {
         assert!(!s.has_multiple_pages());
         s.escape();
         assert!(!s.has_multiple_pages());
+    }
+
+    #[test]
+    fn configured_english_is_opt_in_and_never_delays_four_code_wubi() {
+        let lex = test_lexicon();
+        let mut legacy = Session::new(Settings { auto_finalize: false, ..Settings::default() });
+        legacy.type_letter('h', &lex);
+        assert!(legacy.candidates().is_empty());
+
+        let mut configured = Session::new(Settings {
+            four_code_policy: FourCodePolicy::Always,
+            ..Settings::default()
+        });
+        let mut config = config::Config::default();
+        config.english_mode = 2;
+        config.english_protect = true;
+        configured.configure_english(&config, &[]);
+        for ch in "aawt".chars() {
+            let out = configured.type_letter(ch, &lex);
+            if ch == 't' { assert_eq!(out.commit.as_deref(), Some("工作")); }
+        }
+    }
+
+    #[test]
+    fn wubi_beats_english_prefix_on_fourth_and_fifth_key() {
+        let lex = Lexicon::from_bytes(build_lexicon(&[("hell", 1, "甲")])).unwrap();
+        let cfg = config::Config::default();
+        assert_eq!(cfg.english_mode, 0);
+        for auto in [true, false] {
+            let mut s = Session::new(Settings { auto_finalize: auto, auto_finalize_at_5th_key: true, ..Settings::default() });
+            s.configure_english(&cfg, &[]);
+            for c in "hel".chars() { s.type_letter(c, &lex); }
+            let out = s.type_letter('l', &lex);
+            if auto { assert_eq!(out.commit.as_deref(), Some("甲")); }
+            else {
+                assert!(out.commit.is_none());
+                assert_eq!(s.type_letter('o', &lex).commit.as_deref(), Some("甲"));
+                assert_eq!(s.buffer(), "o");
+            }
+        }
+        let lex = test_lexicon();
+        for word in ["hel", "hello", "windows", "github", "python", "chatgpt", "abcxyz"] {
+            let mut s = Session::new(Settings::default());
+            s.configure_english(&cfg, &[]);
+            for c in word.chars() { s.type_letter(c, &lex); }
+            assert_eq!(s.space().commit.as_deref(), Some(word));
+        }
+    }
+
+    #[test]
+    fn explicit_english_selection_exposes_one_shot_learning() {
+        let lex = test_lexicon();
+        let mut config = config::Config::default();
+        config.english_mode = 2;
+        config.english_learn = true;
+        let mut s = Session::new(Settings { auto_finalize: false, ..Settings::default() });
+        s.configure_english(&config, &["Howdy".to_string()]);
+        for ch in "howdy".chars() { s.type_letter(ch, &lex); }
+        let english = s.candidates().iter().position(|c| c.word == "howdy").unwrap();
+        assert_eq!(s.select_candidate(english).commit.as_deref(), Some("howdy"));
+        assert_eq!(s.take_english_learning().as_deref(), Some("howdy"));
+        assert_eq!(s.take_english_learning(), None);
+    }
+
+    #[test]
+    fn configured_raw_unknown_including_z_commits_on_space() {
+        let lex = test_lexicon();
+        let mut config = config::Config::default();
+        config.english_mode = 0;
+        let mut s = Session::new(Settings::default());
+        s.configure_english(&config, &[]);
+        for ch in "zunknownword".chars() { assert!(s.type_letter(ch, &lex).consumed); }
+        assert_eq!(s.space().commit.as_deref(), Some("zunknownword"));
     }
 
     #[test]

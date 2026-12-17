@@ -23,6 +23,7 @@
 //! lookup scans the bucket selected by the first letter.
 
 mod association;
+pub mod english;
 mod format;
 mod lookup;
 mod pinyin;

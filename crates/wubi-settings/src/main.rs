@@ -7,6 +7,7 @@
 
 mod command_editor;
 mod editor;
+mod english_editor;
 mod icon;
 mod theme;
 mod ui;
@@ -106,6 +107,18 @@ const ID_SCREEN_TABLE: i32 = 144;
 const ID_SCREEN_HOTKEY: i32 = 145;
 const ID_AI_VISION_PROJECTOR: i32 = 146;
 const ID_AI_VISION_PROJECTOR_BROWSE: i32 = 147;
+const ID_ENGLISH_ENABLE: i32 = 148;
+const ID_ENGLISH_RAW: i32 = 149;
+const ID_ENGLISH_CANDIDATES: i32 = 150;
+const ID_ENGLISH_PROTECT: i32 = 151;
+const ID_ENGLISH_LEARN: i32 = 152;
+const ID_ENGLISH_SPACE: i32 = 153;
+const ID_ENGLISH_CASE: i32 = 154;
+const ID_ENGLISH_MODE: i32 = 155;
+const ID_ENGLISH_EDIT: i32 = 156;
+const ID_ENGLISH_IMPORT: i32 = 157;
+const ID_ENGLISH_EXPORT: i32 = 158;
+const ID_ENGLISH_CLEAR: i32 = 159;
 
 const CLASS_NAME: PCWSTR = w!("WubiReplicaSettings");
 const TITLE: &str = "牧龙五笔 设置";
@@ -1127,6 +1140,14 @@ fn show_config(hwnd: HWND, config: &Config) {
     set_checked(hwnd, ID_FIFTH, config.fifth);
     set_checked(hwnd, ID_GROUP, config.group);
     set_checked(hwnd, ID_DEDUP, config.dedup);
+    set_checked(hwnd, ID_ENGLISH_ENABLE, config.english_enabled);
+    set_checked(hwnd, ID_ENGLISH_RAW, config.english_raw);
+    set_checked(hwnd, ID_ENGLISH_CANDIDATES, config.english_candidates);
+    set_checked(hwnd, ID_ENGLISH_PROTECT, config.english_protect);
+    set_checked(hwnd, ID_ENGLISH_LEARN, config.english_learn);
+    set_checked(hwnd, ID_ENGLISH_SPACE, config.english_space);
+    set_checked(hwnd, ID_ENGLISH_CASE, config.english_case);
+    select(hwnd, ID_ENGLISH_MODE, config.english_mode.min(2) as usize);
     let enter = ENTER_ACTIONS
         .iter()
         .position(|a| *a == config.enter_action)
@@ -1241,6 +1262,27 @@ fn build_at_scale(hwnd: HWND, scale: f32) -> i32 {
     ui.check(ID_PINYIN_CAND_CODE, "显示拼音候选项的五笔编码");
     ui.check(ID_WUBI_CAND_PINYIN, "显示五笔候选项的拼音");
     ui.check(ID_DIGIT_PUNCT, "在数字字符串中输入时，自动调整句点和冒号");
+    ui.check(ID_ENGLISH_ENABLE, "启用中英文混输");
+    ui.check(ID_ENGLISH_RAW, "无中文候选时按空格提交原文");
+    ui.check(ID_ENGLISH_CANDIDATES, "显示英语候选");
+    ui.check(ID_ENGLISH_PROTECT, "英文前缀暂缓四码上屏（五笔优先时无效）");
+    ui.check(ID_ENGLISH_LEARN, "学习选中的英语词语");
+    ui.check(ID_ENGLISH_SPACE, "英文上屏后追加空格");
+    ui.check(ID_ENGLISH_CASE, "使用词库中的惯用大小写");
+    ui.combo(
+        ID_ENGLISH_MODE,
+        "候选优先级",
+        &["五笔优先（默认）", "智能优先", "英语优先"],
+    );
+    for (id, label, x, width) in [
+        (ID_ENGLISH_EDIT, "编辑英文词库…", INNER_X, 120),
+        (ID_ENGLISH_IMPORT, "导入…", INNER_X + 130, 100),
+        (ID_ENGLISH_EXPORT, "导出…", INNER_X + 240, 100),
+        (ID_ENGLISH_CLEAR, "清空…", INNER_X + 350, 100),
+    ] {
+        ui.button(id, label, (x, ui.y, width, 32));
+    }
+    ui.y += 42;
     ui.end_card();
 
     ui.begin_card("按键", "标点与全半角", 1);
@@ -1730,6 +1772,13 @@ fn update_native_controls(hwnd: HWND) {
         ID_FIFTH,
         ID_GROUP,
         ID_DEDUP,
+        ID_ENGLISH_ENABLE,
+        ID_ENGLISH_RAW,
+        ID_ENGLISH_CANDIDATES,
+        ID_ENGLISH_PROTECT,
+        ID_ENGLISH_LEARN,
+        ID_ENGLISH_SPACE,
+        ID_ENGLISH_CASE,
         ID_PINYIN_CAND_CODE,
         ID_WUBI_CAND_PINYIN,
         ID_DIGIT_PUNCT,
@@ -2135,6 +2184,18 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
         editor::open(hwnd);
         return;
     }
+    if code == BN_CLICKED && id == ID_ENGLISH_EDIT {
+        english_editor::open(hwnd);
+        return;
+    }
+    if code == BN_CLICKED && matches!(id, ID_ENGLISH_IMPORT | ID_ENGLISH_EXPORT) {
+        english_editor::transfer(hwnd, id == ID_ENGLISH_EXPORT);
+        return;
+    }
+    if code == BN_CLICKED && id == ID_ENGLISH_CLEAR {
+        english_editor::clear(hwnd);
+        return;
+    }
     if code == BN_CLICKED && matches!(id, ID_TABLE_BACKUP | ID_TABLE_RESTORE | ID_TABLE_RESET) {
         table_action(hwnd, id);
         return;
@@ -2159,6 +2220,14 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
             ID_FIFTH if clicked => config.fifth = checked(hwnd, id),
             ID_GROUP if clicked => config.group = checked(hwnd, id),
             ID_DEDUP if clicked => config.dedup = checked(hwnd, id),
+            ID_ENGLISH_ENABLE if clicked => config.english_enabled = checked(hwnd, id),
+            ID_ENGLISH_RAW if clicked => config.english_raw = checked(hwnd, id),
+            ID_ENGLISH_CANDIDATES if clicked => config.english_candidates = checked(hwnd, id),
+            ID_ENGLISH_PROTECT if clicked => config.english_protect = checked(hwnd, id),
+            ID_ENGLISH_LEARN if clicked => config.english_learn = checked(hwnd, id),
+            ID_ENGLISH_SPACE if clicked => config.english_space = checked(hwnd, id),
+            ID_ENGLISH_CASE if clicked => config.english_case = checked(hwnd, id),
+            ID_ENGLISH_MODE if picked => config.english_mode = selection(hwnd, id).min(2) as u32,
             ID_AUTO_FINALIZE if picked => {
                 let policy = selection(hwnd, id);
                 let on = policy != 2;

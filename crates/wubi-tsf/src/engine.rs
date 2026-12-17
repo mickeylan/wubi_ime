@@ -59,6 +59,9 @@ const VK_OEM_PERIOD: u16 = 0xBE;
 const RIGHT_SHIFT_SCAN: isize = 0x36;
 /// A Shift held longer than this does not switch modes (librime ascii_composer).
 const SHIFT_TAP: Duration = Duration::from_millis(500);
+/// Personal English vocabulary is checked between compositions, never by
+/// blocking the key handler on filesystem I/O.
+const ENGLISH_REFRESH: Duration = Duration::from_secs(5);
 
 /// Document-side work performed inside a TSF edit session.
 #[derive(Clone, Debug)]
@@ -209,6 +212,10 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
         st.thread_mgr = None;
         st.tid = 0;
         st.session = Session::new(wubi_ime_core::Settings::default());
+        st.english_config = wubi_ime_core::config::Config::default();
+        st.english_personal.clear();
+        st.english_refresh_at = None;
+        st.english_refresh = None;
         st.lexicon = None;
         st.mix = None;
         st.candidate_window.hide();
@@ -256,6 +263,7 @@ fn cancel_active_composition(state: &SharedState) {
                 state: Arc::clone(state),
                 context: ctx.clone(),
                 op: DocOp::Cancel,
+                english: None,
             }
             .into();
             unsafe {
@@ -376,6 +384,7 @@ impl ITfKeyEventSink_Impl for EventSink_Impl {
             return Ok(BOOL(0));
         }
         let ctx = pic.cloned();
+        refresh_english_before_composition(&self.state, vk);
         trace!("OnKeyDown vk={vk:#x} pic={}", ctx.is_some());
         let (consumed, op, tid, was_inline) = {
             let mut st = lock(&self.state);
@@ -598,6 +607,7 @@ pub struct EditSession {
     pub state: SharedState,
     pub context: ITfContext,
     pub op: DocOp,
+    english: Option<String>,
 }
 
 impl ITfEditSession_Impl for EditSession_Impl {
@@ -630,9 +640,11 @@ impl EditSession {
                     st.candidate_window.hide();
                     op
                 };
+                let english = lock(&self.state).session.take_english_learning();
                 EditSession {
                     state: Arc::clone(&self.state),
                     context: self.context.clone(),
+                    english,
                     op,
                 }
                 .apply(ec)?;
@@ -679,19 +691,39 @@ impl EditSession {
                 let caret = unsafe { range.Clone() }
                     .ok()
                     .filter(|r| unsafe { r.Collapse(ec, TF_ANCHOR_END).is_ok() });
-                {
+                let eligible = self.english.as_deref().is_some_and(|w| text.trim_end() == w)
+                    && !crate::ai::sensitive_range(&self.context, ec, &range);
+                let learning = {
                     let mut st = lock(&self.state);
                     if st.thread_focus
                         && st.chinese
                         && st.context.as_ref().map(Interface::as_raw) == Some(self.context.as_raw())
                     {
                         st.association_caret = caret;
-                        association_commit_success(&mut st, text);
+                        let learning = self.english.clone().filter(|_| st.english_config.english_learn);
+                        if is_chinese_word(text) {
+                            association_commit_success(&mut st, text);
+                        } else {
+                            reset_association(&mut st);
+                        }
                         if next.is_some() || st.session.is_composing() {
                             clear_association(&mut st);
                         }
+                        learning
                     } else {
                         reset_association(&mut st);
+                        None
+                    }
+                };
+                if eligible {
+                    if let (Some(store), Some(word)) =
+                        (wubi_ime_core::config::EnglishStore::user(), learning)
+                    {
+                        std::thread::spawn(move || {
+                            if let Err(error) = store.record(&word) {
+                                trace!("English record -> {error}");
+                            }
+                        });
                     }
                 }
                 if let Some(next_text) = next {
@@ -1067,6 +1099,7 @@ fn run_edit(
     let es: ITfEditSession = EditSession {
         state: Arc::clone(state),
         context: context.clone(),
+        english: lock(state).session.take_english_learning(),
         op,
     }
     .into();
@@ -1337,6 +1370,16 @@ fn apply_config(st: &mut State, activating: bool) {
     ui_theme::refresh();
     let settings = config.settings();
     st.session.set_settings(settings);
+    if let Some(store) = wubi_ime_core::config::EnglishStore::user() {
+        match store.load() {
+            Ok(personal) => st.english_personal = personal,
+            Err(error) => trace!("English load -> {error}"),
+        }
+    }
+    st.english_config = config.clone();
+    st.session
+        .configure_english(&st.english_config, &st.english_personal);
+    st.english_refresh_at = Some(Instant::now());
     st.shape_key = config.shape_key;
     st.punct_key = config.punct_key;
     st.digit_punct = config.digit_punct;
@@ -1362,6 +1405,57 @@ fn apply_config(st: &mut State, activating: bool) {
 
 /// Gives the session the mixed-input data once the background load is done.
 /// A composition in progress keeps its current candidates until the next key.
+fn refresh_english_before_composition(state: &SharedState, vk: u16) {
+    if !(VK_A..=VK_Z).contains(&vk) {
+        return;
+    }
+    let Some(store) = wubi_ime_core::config::EnglishStore::user() else {
+        return;
+    };
+    let should_load = {
+        let mut st = lock(state);
+        if !st.chinese || st.session.is_composing() || !st.english_config.english_enabled {
+            return;
+        }
+        if let Some(result) = st
+            .english_refresh
+            .as_ref()
+            .and_then(|receiver| receiver.try_recv().ok())
+        {
+            match result {
+                Ok(words) if words != st.english_personal => {
+                    let config = st.english_config.clone();
+                    st.session.configure_english(&config, &words);
+                    st.english_personal = words;
+                }
+                Ok(_) => {}
+                Err(error) => trace!("English refresh -> {error}"),
+            }
+            st.english_refresh = None;
+        }
+        st.english_refresh.is_none()
+            && st
+                .english_refresh_at
+                .is_none_or(|at| at.elapsed() >= ENGLISH_REFRESH)
+    };
+    if !should_load {
+        return;
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    {
+        let mut st = lock(state);
+        // A nested key dispatch may already have started the refresh.
+        if st.english_refresh.is_some() {
+            return;
+        }
+        st.english_refresh = Some(receiver);
+        st.english_refresh_at = Some(Instant::now());
+    }
+    std::thread::spawn(move || {
+        let _ = sender.send(store.load());
+    });
+}
+
 fn attach_tables(st: &mut State) {
     // Never swap lookup data while candidates from the old table are active.
     if st.session.is_composing() {
@@ -1462,7 +1556,8 @@ fn would_consume(st: &State, vk: u16) -> bool {
         // A Caps Lock letter is English: it only ends an open composition.
         VK_A..=VK_Z if uppercase_letters() => composing,
         VK_A..=VK_Y => true,
-        VK_Z => composing || st.session.z_starts_pinyin(),
+        VK_Z => composing || st.session.z_starts_pinyin() || (st.english_config.english_enabled
+            && (st.english_config.english_raw || st.english_config.english_candidates)),
         _ => false,
     }
 }

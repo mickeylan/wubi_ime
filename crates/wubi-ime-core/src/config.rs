@@ -5,6 +5,9 @@
 
 use crate::{CandidateOrder, EnterAction, FourCodePolicy, Settings};
 
+mod english;
+pub use english::EnglishStore;
+
 const ORDER: &str = "CandidateOrder";
 const ALWAYS: &str = "AlwaysCommitFourCode";
 const FIFTH: &str = "FinalizeAtFifthKey";
@@ -15,6 +18,15 @@ const ASSOCIATION_CHAIN: &str = "AssociationChainEnable";
 const ASSOCIATION_LEARN: &str = "AssociationLearnEnable";
 const ASSOCIATION_SINGLE: &str = "AssociationSingleEnable";
 const ASSOCIATION_SIZE: &str = "AssociationSize";
+
+pub const ENGLISH_ENABLE: &str = "EnglishEnable";
+pub const ENGLISH_RAW: &str = "EnglishRawEnable";
+pub const ENGLISH_CANDIDATES: &str = "EnglishCandidatesEnable";
+pub const ENGLISH_PROTECT: &str = "EnglishProtectEnable";
+pub const ENGLISH_LEARN: &str = "EnglishLearnEnable";
+pub const ENGLISH_SPACE: &str = "EnglishSpaceEnable";
+pub const ENGLISH_CASE: &str = "EnglishCaseEnable";
+pub const ENGLISH_MODE: &str = "EnglishMode";
 
 /// Registry key under `HKEY_CURRENT_USER`.
 pub const KEY: &str = r"Software\WubiIME\Settings";
@@ -116,6 +128,15 @@ pub struct Config {
     pub ai_translate_key: u32,
     pub ai_commit_key: u32,
     pub screenshot_hotkey: u32,
+    pub english_enabled: bool,
+    pub english_raw: bool,
+    pub english_candidates: bool,
+    pub english_protect: bool,
+    pub english_learn: bool,
+    pub english_space: bool,
+    pub english_case: bool,
+    /// 0 Wubi, 1 smart, 2 English.
+    pub english_mode: u32,
 }
 
 impl Default for Config {
@@ -149,6 +170,14 @@ impl Default for Config {
             ai_translate_key: HOTKEY_CTRL | HOTKEY_SHIFT | 'T' as u32,
             ai_commit_key: HOTKEY_CTRL | HOTKEY_SHIFT | 'Y' as u32,
             screenshot_hotkey: HOTKEY_ALT | 'A' as u32,
+            english_enabled: true,
+            english_raw: true,
+            english_candidates: true,
+            english_protect: false,
+            english_learn: false,
+            english_space: false,
+            english_case: false,
+            english_mode: 0,
         }
     }
 }
@@ -215,6 +244,16 @@ impl Config {
             screenshot_hotkey: get(SCREENSHOT_HOTKEY)
                 .filter(|&k| valid_global_hotkey(k))
                 .unwrap_or(d.screenshot_hotkey),
+            english_enabled: flag(ENGLISH_ENABLE, d.english_enabled),
+            english_raw: flag(ENGLISH_RAW, d.english_raw),
+            english_candidates: flag(ENGLISH_CANDIDATES, d.english_candidates),
+            english_protect: flag(ENGLISH_PROTECT, d.english_protect),
+            english_learn: flag(ENGLISH_LEARN, d.english_learn),
+            english_space: flag(ENGLISH_SPACE, d.english_space),
+            english_case: flag(ENGLISH_CASE, d.english_case),
+            english_mode: get(ENGLISH_MODE)
+                .filter(|&mode| mode <= 2)
+                .unwrap_or(d.english_mode),
         }
     }
 
@@ -249,6 +288,14 @@ impl Config {
             (AI_TRANSLATE_KEY, self.ai_translate_key),
             (AI_COMMIT_KEY, self.ai_commit_key),
             (SCREENSHOT_HOTKEY, self.screenshot_hotkey),
+            (ENGLISH_ENABLE, self.english_enabled as u32),
+            (ENGLISH_RAW, self.english_raw as u32),
+            (ENGLISH_CANDIDATES, self.english_candidates as u32),
+            (ENGLISH_PROTECT, self.english_protect as u32),
+            (ENGLISH_LEARN, self.english_learn as u32),
+            (ENGLISH_SPACE, self.english_space as u32),
+            (ENGLISH_CASE, self.english_case as u32),
+            (ENGLISH_MODE, self.english_mode),
         ]
     }
 
@@ -295,6 +342,14 @@ mod tests {
             association_learn: true,
             association_single: false,
             association_size: 8,
+            english_enabled: false,
+            english_raw: false,
+            english_candidates: false,
+            english_protect: true,
+            english_learn: true,
+            english_space: true,
+            english_case: true,
+            english_mode: 2,
             ai_enabled: false,
             ai_cpu_only: true,
             ai_hotkey_enabled: false,
@@ -319,6 +374,7 @@ mod tests {
             AI_TRANSLATE_KEY => Some(HOTKEY_ALT | 'T' as u32),
             AI_COMMIT_KEY => Some(HOTKEY_CTRL | 0x70),
             ENTER_KEY => Some(7),
+            ENGLISH_MODE => Some(3),
             _ => None,
         });
         assert_eq!(bad, Config::default());

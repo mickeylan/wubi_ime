@@ -937,6 +937,12 @@ fn native_edit_password(hwnd: HWND) -> Option<bool> {
     }
 }
 
+/// Fail-closed sensitivity check shared by document features that may persist
+/// committed text. Unknown input scope is treated as sensitive.
+pub(crate) fn sensitive_range(context: &ITfContext, ec: u32, range: &ITfRange) -> bool {
+    password(context, ec, range) != Some(false)
+}
+
 fn password(context: &ITfContext, ec: u32, range: &ITfRange) -> Option<bool> {
     unsafe {
         let native = context
