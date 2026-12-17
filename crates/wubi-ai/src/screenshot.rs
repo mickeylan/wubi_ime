@@ -1577,14 +1577,65 @@ unsafe fn draw_toolbar_button(hwnd: HWND, item: &DRAWITEMSTRUCT) {
     let _ = RestoreDC(item.hDC, saved);
 }
 
-/// Runs the modal annotation editor. Only an explicit confirmation replaces the
-/// snapshot, and every downstream action (copy, save, pin, inference) then uses
-/// these flattened pixels. Cancelling returns the untouched message.
-unsafe fn annotate_selection(hwnd: HWND, image: Arc<Image>) -> Result<String, String> {
+/// Resolves the screen rectangle the in-place editor should cover. A real user
+/// selection is used as-is; a dropped/clipboard image only has a 2 px cursor
+/// anchor, so the editor gets a rectangle matching the image instead.
+fn annotation_selection(selection: RECT, width: u32, height: u32) -> RECT {
+    annotation_selection_in(selection, width, height, monitor_work(selection))
+}
+
+fn annotation_selection_in(selection: RECT, width: u32, height: u32, work: RECT) -> RECT {
+    let w = selection.right - selection.left;
+    let h = selection.bottom - selection.top;
+    if w >= 8 && h >= 8 {
+        return selection;
+    }
+    // A dropped file or clipboard image has no user selection; the palette was
+    // anchored at the cursor with a 2 px placeholder. Give the editor a real
+    // rectangle for the image, centred on that anchor and clamped to the work
+    // area so the preview is not a thumbnail of two pixels.
+    let sw = (width as i32)
+        .min(work.right - work.left)
+        .max(2);
+    let sh = (height as i32)
+        .min(work.bottom - work.top)
+        .max(2);
+    let cx = (selection.left + selection.right) / 2;
+    let cy = (selection.top + selection.bottom) / 2;
+    let left = (cx - sw / 2).clamp(work.left, (work.right - sw).max(work.left));
+    let top = (cy - sh / 2).clamp(work.top, (work.bottom - sh).max(work.top));
+    RECT {
+        left,
+        top,
+        right: left + sw,
+        bottom: top + sh,
+    }
+}
+
+/// Runs the modal in-place annotation editor. Only an explicit confirmation
+/// replaces the snapshot; cancel leaves it untouched. This is where the
+/// floating palette hands the flattened pixels back to preview/copy/save/pin.
+unsafe fn annotate_selection(
+    hwnd: HWND,
+    image: Arc<Image>,
+    selection: RECT,
+) -> Result<String, String> {
     if !crate::annotate::supported(image.width, image.height) {
         return Err("图片尺寸不支持标注（上限约 1677 万像素，如 4096 × 4096）".into());
     }
-    match crate::annotate::edit(hwnd, image.width, image.height, &image.rgb)? {
+    let selection = annotation_selection(selection, image.width, image.height);
+    // The selection palette owns the frozen desktop while annotating; hide it
+    // so the borderless editor window shows exactly the selected pixels.
+    let was_visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+    if was_visible {
+        let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+    }
+    let edited =
+        crate::annotate::edit_in_place(hwnd, selection, image.width, image.height, &image.rgb);
+    if was_visible {
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
+    }
+    match edited? {
         None => Ok("已取消标注，图片未修改".into()),
         Some((width, height, rgb)) => {
             if let Some(s) = state(hwnd) {
@@ -1760,7 +1811,7 @@ unsafe fn toolbar_action(hwnd: HWND, id: usize) {
             // The editor is modal and owns the flattened result; disable the
             // palette so no second action can start from inside its loop.
             let _ = EnableWindow(hwnd, false);
-            let result = annotate_selection(hwnd, image);
+            let result = annotate_selection(hwnd, image, selection);
             let _ = EnableWindow(hwnd, true);
             let _ = SetForegroundWindow(hwnd);
             if let Some(s) = state(hwnd) {
@@ -4520,5 +4571,40 @@ mod tests {
             assert_ne!(style & WS_EX_NOACTIVATE.0 as isize, 0);
             let _ = DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn annotation_keeps_a_real_selection_and_rebuilds_drop_placeholders() {
+        let work = RECT {
+            left: -1920,
+            top: 0,
+            right: -960,
+            bottom: 1040,
+        };
+        let selection = RECT {
+            left: -1700,
+            top: 120,
+            right: -1500,
+            bottom: 320,
+        };
+        assert_eq!(
+            annotation_selection_in(selection, 200, 200, work),
+            selection
+        );
+
+        // A 2×2 drop placeholder expands to the image, centred on the cursor
+        // and clamped into the negative-coordinate work area.
+        let placeholder = RECT {
+            left: -1500,
+            top: 500,
+            right: -1498,
+            bottom: 502,
+        };
+        let image = annotation_selection_in(placeholder, 800, 600, work);
+        assert_eq!((image.right - image.left, image.bottom - image.top), (800, 600));
+        assert_eq!((image.left + image.right) / 2, placeholder.left + 1);
+        assert_eq!((image.top + image.bottom) / 2, placeholder.top + 1);
+        assert!(image.left >= work.left && image.right <= work.right);
+        assert!(image.top >= work.top && image.bottom <= work.bottom);
     }
 }

@@ -12,10 +12,13 @@ use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Controls::EM_SETLIMITTEXT;
+use windows::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
+use windows::Win32::UI::Controls::{EM_GETLINECOUNT, EM_SETSEL, EM_SETLIMITTEXT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_Z,
+    GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_DELETE, VK_ESCAPE,
+    VK_Z,
 };
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Hard cap on the editor's three pixel buffers (base, flattened, display DIB).
@@ -26,11 +29,17 @@ pub const MAX_TEXT_CHARS: usize = 200;
 pub const MOSAIC_BLOCK: i32 = 12;
 const TEXT_FONT_PX: i32 = 28;
 const TEXT_MASK_MAX_WIDTH: u32 = 1024;
+const TEXT_MASK_MAX_HEIGHT: i32 = 4096;
 const STROKE: i32 = 3;
 const ARROW_HEAD: i32 = 16;
 const MIN_SCALE: f64 = 0.05;
 
 const EDITOR_CLASS: PCWSTR = windows::core::w!("WubiAiAnnotationEditor");
+const EDIT_SUBCLASS_ID: usize = 1;
+/// Borderless floating palette used only by the in-place editor. It is a real
+/// top-level window so it can sit outside the selection instead of shrinking
+/// the frozen pixels to make room inside the editor window.
+const TOOLBAR_CLASS: PCWSTR = windows::core::w!("WubiAiAnnotationToolbar");
 const ID_RECT: usize = 401;
 const ID_ARROW: usize = 402;
 const ID_TEXT: usize = 403;
@@ -38,10 +47,29 @@ const ID_MOSAIC: usize = 404;
 const ID_UNDO: usize = 405;
 const ID_DONE: usize = 406;
 const ID_CANCEL: usize = 407;
-const BUTTONS: [(usize, &str, i32); 7] = [
+const ID_SIZE: usize = 408;
+const ID_RED: usize = 409;
+const ID_WHITE: usize = 410;
+const ID_BLACK: usize = 411;
+const ID_YELLOW: usize = 412;
+const ID_CUSTOM: usize = 413;
+const FONT_SIZES: [i32; 6] = [18, 24, 28, 36, 48, 64];
+const TEXT_COLORS: [(usize, &str, [u8; 3]); 4] = [
+    (ID_RED, "红", [220, 32, 32]),
+    (ID_WHITE, "白", [255, 255, 255]),
+    (ID_BLACK, "黑", [0, 0, 0]),
+    (ID_YELLOW, "黄", [255, 214, 0]),
+];
+const BUTTONS: [(usize, &str, i32); 13] = [
     (ID_RECT, "矩形", 64),
     (ID_ARROW, "箭头", 64),
     (ID_TEXT, "文字", 64),
+    (ID_SIZE, "字号", 72),
+    (ID_RED, "红", 40),
+    (ID_WHITE, "白", 40),
+    (ID_BLACK, "黑", 40),
+    (ID_YELLOW, "黄", 40),
+    (ID_CUSTOM, "自定义色", 84),
     (ID_MOSAIC, "马赛克", 78),
     (ID_UNDO, "撤销", 64),
     (ID_DONE, "完成", 72),
@@ -75,7 +103,7 @@ impl Tool {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Annotation {
     pub tool: Tool,
     /// Anchor in image pixels (top-left for rectangles/mosaic, tail for arrows).
@@ -85,13 +113,57 @@ pub struct Annotation {
     pub text: String,
 }
 
+/// Text appearance in image pixels. `wrap == 0` keeps the legacy behaviour:
+/// the text is laid out once up to the remaining image width (capped by the
+/// mask limit). A non-zero `wrap` is the soft-wrap width adjusted by the right
+/// handle, so preview and export always use the same layout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextStyle {
+    pub font_px: i32,
+    pub color: [u8; 3],
+    pub wrap: u32,
+}
+
+pub const DEFAULT_TEXT_WRAP: u32 = 360;
+pub const MIN_FONT_PX: i32 = 12;
+pub const MAX_FONT_PX: i32 = 96;
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self {
+            font_px: TEXT_FONT_PX,
+            color: [220, 32, 32],
+            wrap: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Item {
+    annotation: Annotation,
+    style: TextStyle,
+}
+
+/// One immutable RGB result plus the measured rectangle of every text item.
+/// `text_bounds[i]` is `None` when item `i` is hidden or not text.
+pub struct Composed {
+    pub rgb: Vec<u8>,
+    pub text_bounds: Vec<Option<RECT>>,
+}
+
 /// Undoable list of annotations. Every geometry is validated and clipped to the
 /// image once, so flattening can never index outside the pixel buffer.
+/// Structural edits, text replacement, moves, colour changes and wrap changes
+/// all push one snapshot, so Ctrl+Z is uniform for every kind of change.
 pub struct Overlay {
     width: u32,
     height: u32,
-    items: Vec<Annotation>,
+    items: Vec<Item>,
+    history: Vec<Vec<Item>>,
+    gesture: bool,
 }
+
+const MAX_HISTORY: usize = 64;
 
 impl Overlay {
     pub fn new(width: u32, height: u32) -> Result<Self, String> {
@@ -103,6 +175,8 @@ impl Overlay {
             width,
             height,
             items: Vec::new(),
+            history: Vec::new(),
+            gesture: false,
         })
     }
 
@@ -115,16 +189,236 @@ impl Overlay {
     }
 
     pub fn push(&mut self, annotation: Annotation) -> Result<(), String> {
+        self.push_styled(annotation, TextStyle::default())
+            .map(|_| ())
+    }
+
+    /// Adds a text item and returns its index. The text is validated with the
+    /// same rules as [`push`], never duplicated in the model.
+    pub fn push_text(
+        &mut self,
+        start: POINT,
+        text: &str,
+        style: &TextStyle,
+    ) -> Result<usize, String> {
+        let annotation = Annotation {
+            tool: Tool::Text,
+            start,
+            end: start,
+            text: text.to_string(),
+        };
+        self.push_styled(annotation, style.clone())?;
+        Ok(self.items.len() - 1)
+    }
+
+    fn push_styled(&mut self, annotation: Annotation, style: TextStyle) -> Result<(), String> {
         if self.items.len() >= MAX_ITEMS {
             return Err("标注数量已达上限".into());
         }
-        let clipped = self.clip(annotation)?;
-        self.items.push(clipped);
+        let annotation = self.clip(annotation)?;
+        let style = self.normalize_style(style);
+        self.record();
+        self.items.push(Item { annotation, style });
         Ok(())
     }
 
+    fn normalize_style(&self, mut style: TextStyle) -> TextStyle {
+        style.font_px = style.font_px.clamp(MIN_FONT_PX, MAX_FONT_PX);
+        if style.wrap > 0 {
+            style.wrap = style
+                .wrap
+                .clamp(8, TEXT_MASK_MAX_WIDTH.min(self.width.max(8)));
+        }
+        style
+    }
+
+    fn record(&mut self) {
+        if self.gesture {
+            return;
+        }
+        if self.history.len() >= MAX_HISTORY {
+            self.history.remove(0);
+        }
+        self.history.push(self.items.clone());
+    }
+
+    /// Starts a mouse gesture: one snapshot is taken for the whole drag, not one
+    /// per mouse-move. Call [`end_gesture`] on release.
+    pub fn begin_gesture(&mut self) -> bool {
+        if self.gesture {
+            return false;
+        }
+        self.record();
+        self.gesture = true;
+        true
+    }
+
+    pub fn end_gesture(&mut self) {
+        if !self.gesture {
+            return;
+        }
+        self.gesture = false;
+        if self.history.last() == Some(&self.items) {
+            self.history.pop();
+        }
+    }
+
     pub fn undo(&mut self) -> bool {
-        self.items.pop().is_some()
+        self.gesture = false;
+        match self.history.pop() {
+            Some(previous) => {
+                self.items = previous;
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn remove(&mut self, index: usize) -> bool {
+        if index >= self.items.len() {
+            return false;
+        }
+        self.record();
+        self.items.remove(index);
+        true
+    }
+
+    pub fn annotation(&self, index: usize) -> Option<&Annotation> {
+        self.items.get(index).map(|item| &item.annotation)
+    }
+
+    pub fn style(&self, index: usize) -> Option<TextStyle> {
+        self.items.get(index).map(|item| item.style.clone())
+    }
+
+    /// Replaces the text of an existing text item, keeping its style and
+    /// position; the validated value is stored, never the caller's raw string.
+    pub fn replace_text(&mut self, index: usize, text: &str) -> Result<(), String> {
+        let mut annotation = self
+            .items
+            .get(index)
+            .ok_or_else(|| "标注不存在".to_string())?
+            .annotation
+            .clone();
+        if annotation.tool != Tool::Text {
+            return Err("只能编辑文字标注".into());
+        }
+        annotation.text = text.to_string();
+        let annotation = self.clip(annotation)?;
+        if self.items[index].annotation.text == annotation.text {
+            return Ok(());
+        }
+        self.record();
+        self.items[index].annotation = annotation;
+        Ok(())
+    }
+
+    pub fn set_text_style(
+        &mut self,
+        index: usize,
+        font_px: i32,
+        color: [u8; 3],
+    ) -> Result<(), String> {
+        let item = self
+            .items
+            .get(index)
+            .ok_or_else(|| "标注不存在".to_string())?;
+        if item.annotation.tool != Tool::Text {
+            return Err("只能设置文字样式".into());
+        }
+        let font_px = font_px.clamp(MIN_FONT_PX, MAX_FONT_PX);
+        if item.style.font_px == font_px && item.style.color == color {
+            return Ok(());
+        }
+        self.record();
+        let item = &mut self.items[index];
+        item.style.font_px = font_px;
+        item.style.color = color;
+        Ok(())
+    }
+
+    /// Sets the soft-wrap width of one text item. Narrowing wraps the measured
+    /// mask, so dragging the handle changes the exported pixels exactly as the
+    /// live preview shows them.
+    pub fn set_text_wrap(&mut self, index: usize, wrap: u32) -> Result<(), String> {
+        let item = self
+            .items
+            .get(index)
+            .ok_or_else(|| "标注不存在".to_string())?;
+        if item.annotation.tool != Tool::Text {
+            return Err("只能调整文字宽度".into());
+        }
+        let wrap = self.normalize_style(TextStyle { font_px: item.style.font_px, color: item.style.color, wrap }).wrap;
+        if item.style.wrap == wrap {
+            return Ok(());
+        }
+        self.record();
+        self.items[index].style.wrap = wrap;
+        Ok(())
+    }
+
+    /// Moves one item's anchor, clipped so its top-left stays on the image.
+    pub fn move_to(&mut self, index: usize, start: POINT) -> Result<(), String> {
+        let item = self
+            .items
+            .get(index)
+            .ok_or_else(|| "标注不存在".to_string())?;
+        if item.annotation.tool != Tool::Text {
+            return Err("只能移动文字标注".into());
+        }
+        let start = POINT {
+            x: start.x.clamp(0, self.width as i32 - 1),
+            y: start.y.clamp(0, self.height as i32 - 1),
+        };
+        if item.annotation.start == start {
+            return Ok(());
+        }
+        self.record();
+        self.items[index].annotation.start = start;
+        self.items[index].annotation.end = start;
+        Ok(())
+    }
+
+    /// Gesture-internal move: updates without a new snapshot.
+    fn move_to_raw(&mut self, index: usize, start: POINT) {
+        if let Some(item) = self.items.get_mut(index) {
+            let start = POINT {
+                x: start.x.clamp(0, self.width as i32 - 1),
+                y: start.y.clamp(0, self.height as i32 - 1),
+            };
+            item.annotation.start = start;
+            item.annotation.end = start;
+        }
+    }
+
+    fn set_wrap_raw(&mut self, index: usize, wrap: u32) {
+        let Some(mut style) = self.items.get(index).map(|item| item.style.clone()) else {
+            return;
+        };
+        style.wrap = wrap;
+        let wrap = self.normalize_style(style).wrap;
+        if let Some(item) = self.items.get_mut(index) {
+            item.style.wrap = wrap;
+        }
+    }
+
+    /// Topmost text item under an image point, using the bounds produced by the
+    /// last composition (the same geometry that was drawn).
+    pub fn hit_test(&self, point: POINT, bounds: &[Option<RECT>]) -> Option<usize> {
+        self.items
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(index, item)| {
+                item.annotation.tool == Tool::Text
+                    && bounds.get(*index).copied().flatten().is_some_and(|r| {
+                        point.x >= r.left
+                            && point.x < r.right
+                            && point.y >= r.top
+                            && point.y < r.bottom
+                    })
+            })
+            .map(|(index, _)| index)
     }
 
     fn clip(&self, mut a: Annotation) -> Result<Annotation, String> {
@@ -174,26 +468,56 @@ impl Overlay {
     /// RGB bytes: the buffer has no alpha channel, so a flattened image cannot
     /// carry transparency out of the editor.
     pub fn flatten(&self, base: &[u8], text: &mut dyn TextRasterizer) -> Result<Vec<u8>, String> {
+        self.compose(base, text, None).map(|composed| composed.rgb)
+    }
+
+    /// Composes `base` with every item except `skip` (used to hide a text item
+    /// that is being edited in place) and reports the drawn text rectangles.
+    pub fn compose(
+        &self,
+        base: &[u8],
+        text: &mut dyn TextRasterizer,
+        skip: Option<usize>,
+    ) -> Result<Composed, String> {
         let pixels = u64::from(self.width) * u64::from(self.height);
         if base.len() as u64 != pixels * 3 {
             return Err("像素缓冲与图片尺寸不一致".into());
         }
         let mut out = base.to_vec();
-        for annotation in &self.items {
-            match annotation.tool {
-                Tool::Rect => stroke_rect(&mut out, self.width, self.height, annotation),
-                Tool::Arrow => stroke_arrow(&mut out, self.width, self.height, annotation),
-                Tool::Mosaic => mosaic(&mut out, self.width, self.height, annotation),
+        let mut text_bounds = Vec::with_capacity(self.items.len());
+        for (index, item) in self.items.iter().enumerate() {
+            if skip == Some(index) {
+                text_bounds.push(None);
+                continue;
+            }
+            let bounds = match item.annotation.tool {
+                Tool::Rect => {
+                    stroke_rect(&mut out, self.width, self.height, &item.annotation);
+                    None
+                }
+                Tool::Arrow => {
+                    stroke_arrow(&mut out, self.width, self.height, &item.annotation);
+                    None
+                }
+                Tool::Mosaic => {
+                    mosaic(&mut out, self.width, self.height, &item.annotation);
+                    None
+                }
                 Tool::Text => blend_text(
                     &mut out,
                     self.width,
                     self.height,
-                    annotation,
+                    &item.annotation,
+                    &item.style,
                     text,
                 ),
-            }
+            };
+            text_bounds.push(bounds);
         }
-        Ok(out)
+        Ok(Composed {
+            rgb: out,
+            text_bounds,
+        })
     }
 }
 
@@ -201,6 +525,30 @@ fn client_point(lp: LPARAM) -> POINT {
     POINT {
         x: (lp.0 & 0xffff) as u16 as i16 as i32,
         y: ((lp.0 >> 16) & 0xffff) as u16 as i16 as i32,
+    }
+}
+
+fn union_rect(a: RECT, b: RECT) -> RECT {
+    RECT {
+        left: a.left.min(b.left),
+        top: a.top.min(b.top),
+        right: a.right.max(b.right),
+        bottom: a.bottom.max(b.bottom),
+    }
+}
+
+/// Client rectangle that can contain the transient drag preview. Only this
+/// region is invalidated while the pointer moves; the image itself is composed
+/// off-screen, so old and new previews never flash the window background.
+fn drag_preview_rect(view: &View, start: POINT, end: POINT, dpi: u32) -> RECT {
+    let to = |point: POINT| view.to_client(view.to_image_clamped(point));
+    let (a, b) = (to(start), to(end));
+    let pad = scaled_px(STROKE + 2, dpi).max(2);
+    RECT {
+        left: a.x.min(b.x) - pad,
+        top: a.y.min(b.y) - pad,
+        right: a.x.max(b.x) + pad,
+        bottom: a.y.max(b.y) + pad,
     }
 }
 
@@ -327,27 +675,39 @@ fn mosaic(buffer: &mut [u8], width: u32, height: u32, a: &Annotation) {
     }
 }
 
+/// Blends one text mask and returns the image rectangle it actually covered.
+/// The same mask is used for preview and export, so the reported bounds are the
+/// exact hit-test/handle geometry for the visible pixels.
 fn blend_text(
     buffer: &mut [u8],
     width: u32,
     height: u32,
     a: &Annotation,
+    style: &TextStyle,
     rasterizer: &mut dyn TextRasterizer,
-) {
+) -> Option<RECT> {
     let (x0, y0) = (a.start.x, a.start.y);
     if x0 < 0 || y0 < 0 || x0 >= width as i32 || y0 >= height as i32 {
-        return;
+        return None;
     }
-    let max_width = (width as i32 - x0).clamp(1, TEXT_MASK_MAX_WIDTH as i32) as u32;
-    let Some(mask) = rasterizer.rasterize(&a.text, max_width) else {
-        return;
+    let remaining = (width as i32 - x0).clamp(1, TEXT_MASK_MAX_WIDTH as i32) as u32;
+    let max_width = if style.wrap == 0 {
+        remaining
+    } else {
+        remaining.min(style.wrap.max(1))
     };
+    let mask = rasterizer.rasterize_styled(&a.text, style, max_width)?;
     if mask.alpha.len() != mask.width as usize * mask.height as usize {
-        return;
+        return None;
     }
-    let color = a.tool.color();
-    for my in 0..mask.height.min(height as u32 - y0 as u32) {
-        for mx in 0..mask.width.min(width as u32 - x0 as u32) {
+    let draw_w = mask.width.min(width - x0 as u32);
+    let draw_h = mask.height.min(height - y0 as u32);
+    if draw_w == 0 || draw_h == 0 {
+        return None;
+    }
+    let color = style.color;
+    for my in 0..draw_h {
+        for mx in 0..draw_w {
             let alpha = u32::from(mask.alpha[(my * mask.width + mx) as usize]);
             if alpha == 0 {
                 continue;
@@ -363,6 +723,12 @@ fn blend_text(
             }
         }
     }
+    Some(RECT {
+        left: x0,
+        top: y0,
+        right: x0 + draw_w as i32,
+        bottom: y0 + draw_h as i32,
+    })
 }
 
 pub struct TextMask {
@@ -373,8 +739,19 @@ pub struct TextMask {
 }
 
 /// Text is rasterized outside the model so the model stays pure and testable.
+/// The default styled entry point forwards to the legacy single-style method,
+/// keeping existing test doubles source-compatible.
 pub trait TextRasterizer {
     fn rasterize(&mut self, text: &str, max_width: u32) -> Option<TextMask>;
+
+    fn rasterize_styled(
+        &mut self,
+        text: &str,
+        _style: &TextStyle,
+        max_width: u32,
+    ) -> Option<TextMask> {
+        self.rasterize(text, max_width)
+    }
 }
 
 /// Display transform between image pixels and editor client pixels.
@@ -466,45 +843,64 @@ fn face_name() -> [u16; 32] {
 
 impl TextRasterizer for GdiText {
     fn rasterize(&mut self, text: &str, max_width: u32) -> Option<TextMask> {
-        let max_width = max_width.clamp(1, TEXT_MASK_MAX_WIDTH) as i32;
-        unsafe {
-            let dc = CreateCompatibleDC(None);
-            if dc.is_invalid() {
-                return None;
-            }
-            let logfont = LOGFONTW {
-                lfHeight: -TEXT_FONT_PX,
-                lfWeight: 400,
-                lfFaceName: face_name(),
-                ..Default::default()
-            };
-            let font = CreateFontIndirectW(&logfont);
-            if font.is_invalid() {
-                let _ = DeleteDC(dc);
-                return None;
-            }
-            let old_font = SelectObject(dc, font.into());
-            let mut wide: Vec<u16> = text.encode_utf16().collect();
-            let mut measured = RECT {
-                left: 0,
-                top: 0,
-                right: max_width,
-                bottom: TEXT_FONT_PX * 2,
-            };
-            DrawTextW(
-                dc,
-                &mut wide,
-                &mut measured,
-                DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
-            );
-            let width = measured.right.clamp(1, max_width);
-            let height = measured.bottom.clamp(1, TEXT_FONT_PX * 2);
-            let result = draw_mask(dc, wide, width, height);
-            SelectObject(dc, old_font);
-            let _ = DeleteObject(font.into());
-            let _ = DeleteDC(dc);
-            result
+        rasterize_gdi(text, max_width, TEXT_FONT_PX)
+    }
+
+    fn rasterize_styled(
+        &mut self,
+        text: &str,
+        style: &TextStyle,
+        max_width: u32,
+    ) -> Option<TextMask> {
+        rasterize_gdi(text, max_width, style.font_px)
+    }
+}
+
+/// GDI rasterization keeps the model pixel-free: only a coverage mask leaves
+/// this function. Multiline layout uses `DT_WORDBREAK`, so explicit `\n` and
+/// the soft-wrap width both produce exactly the drawn line breaks.
+fn rasterize_gdi(text: &str, max_width: u32, font_px: i32) -> Option<TextMask> {
+    let font_px = font_px.clamp(MIN_FONT_PX, MAX_FONT_PX);
+    let max_width = max_width.clamp(1, TEXT_MASK_MAX_WIDTH) as i32;
+    unsafe {
+        let dc = CreateCompatibleDC(None);
+        if dc.is_invalid() {
+            return None;
         }
+        let logfont = LOGFONTW {
+            lfHeight: -font_px,
+            lfWeight: 400,
+            lfFaceName: face_name(),
+            ..Default::default()
+        };
+        let font = CreateFontIndirectW(&logfont);
+        if font.is_invalid() {
+            let _ = DeleteDC(dc);
+            return None;
+        }
+        let old_font = SelectObject(dc, font.into());
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        let mut measured = RECT {
+            left: 0,
+            top: 0,
+            right: max_width,
+            bottom: TEXT_MASK_MAX_HEIGHT,
+        };
+        DrawTextW(
+            dc,
+            &mut wide,
+            &mut measured,
+            DT_CALCRECT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX,
+        );
+        let width = measured.right.clamp(1, max_width);
+        let height = measured
+            .bottom
+            .clamp(font_px, TEXT_MASK_MAX_HEIGHT.min(font_px * MAX_TEXT_CHARS as i32));
+        let result = draw_mask(dc, wide, width, height);
+        SelectObject(dc, old_font);
+        let _ = DeleteObject(font.into());
+        let _ = DeleteDC(dc);
+        result
     }
 }
 
@@ -550,7 +946,7 @@ unsafe fn draw_mask(dc: HDC, mut text: Vec<u16>, width: i32, height: i32) -> Opt
             dc,
             &mut text,
             &mut rect,
-            DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            DT_LEFT | DT_TOP | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX,
         );
         let len = (width as usize) * (height as usize) * 4;
         let pixels = std::slice::from_raw_parts(bits as *const u8, len);
@@ -660,6 +1056,107 @@ fn editor_size(
     (client_w, client_h.max(toolbar_h + hint_h + pad), view)
 }
 
+/// In-place editor geometry: the window hugs the frozen selection at 1:1 when
+/// it fits the work area, is clamped back onto that area (negative virtual
+/// coordinates included), and only scales down when the selected pixels are
+/// larger than the monitor. The returned view maps client pixels to those
+/// visible image pixels, so annotation coordinates stay in image space.
+fn inline_geometry(width: u32, height: u32, selection: RECT, work: RECT) -> (RECT, View) {
+    let width = width.max(1);
+    let height = height.max(1);
+    let selection_w = (selection.right - selection.left).max(1);
+    let selection_h = (selection.bottom - selection.top).max(1);
+    let work_w = (work.right - work.left).max(1);
+    let work_h = (work.bottom - work.top).max(1);
+    let scale = (f64::from(selection_w) / f64::from(width))
+        .min(f64::from(selection_h) / f64::from(height))
+        .min(f64::from(work_w) / f64::from(width))
+        .min(f64::from(work_h) / f64::from(height))
+        .clamp(MIN_SCALE, 1.0);
+    let (dw, dh) = View::display_size(width, height, scale);
+    let left = selection
+        .left
+        .min(work.right.saturating_sub(dw))
+        .max(work.left);
+    let top = selection
+        .top
+        .min(work.bottom.saturating_sub(dh))
+        .max(work.top);
+    (
+        RECT {
+            left,
+            top,
+            right: left + dw,
+            bottom: top + dh,
+        },
+        View {
+            left: 0,
+            top: 0,
+            scale,
+            width,
+            height,
+        },
+    )
+}
+
+/// One-row width the palette would like, including padding and gaps.
+fn toolbar_natural_width(dpi: u32) -> i32 {
+    let pad = scaled_px(6, dpi).max(2);
+    let gap = scaled_px(6, dpi).max(2);
+    let buttons: i32 = BUTTONS.iter().map(|(_, _, logical)| scaled_px(*logical, dpi)).sum();
+    pad * 2 + buttons + gap * (BUTTONS.len().saturating_sub(1) as i32)
+}
+
+/// Places the floating palette just outside the selection: above first, below
+/// second, and only overlapping its bottom edge when neither side has room
+/// (for example a selection covering the whole work area). The rectangle is
+/// always fully inside the work area, with negative origins supported.
+fn toolbar_geometry(selection: RECT, work: RECT, dpi: u32) -> (RECT, i32) {
+    let work_w = (work.right - work.left).max(1);
+    let work_h = (work.bottom - work.top).max(1);
+    let width = toolbar_natural_width(dpi).min(work_w).max(1);
+    let (_, height) = button_layout(width, dpi);
+    let height = height.min(work_h).max(1);
+    let gap = scaled_px(8, dpi).max(2);
+    let mut top = selection.top - gap - height;
+    if top < work.top {
+        top = selection.bottom + gap;
+    }
+    if top + height > work.bottom {
+        top = (selection.bottom - height).max(work.top);
+    }
+    top = top.clamp(work.top, work.bottom.saturating_sub(height).max(work.top));
+    let left = selection
+        .left
+        .min(work.right.saturating_sub(width))
+        .max(work.left);
+    (
+        RECT {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        },
+        width,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextDragKind {
+    Move,
+    Resize,
+}
+
+#[derive(Clone, Copy)]
+struct TextDrag {
+    index: usize,
+    kind: TextDragKind,
+    /// Image-pixel offset from the text origin to the grab point.
+    grab: POINT,
+    origin: POINT,
+    moved: bool,
+}
+
 struct Editor {
     width: u32,
     height: u32,
@@ -675,18 +1172,43 @@ struct Editor {
     tool: Tool,
     drag: Option<(POINT, POINT)>,
     edit: HWND,
-    text_anchor: POINT,
+    edit_target: Option<usize>,
+    edit_origin: POINT,
+    /// Client-space top-left of the live EDIT, used to align its backdrop.
+    edit_client_origin: POINT,
+    edit_wrap: u32,
+    edit_font: HFONT,
+    edit_client_font: i32,
+    edit_brush: HBRUSH,
+    edit_background: COLORREF,
+    composing: bool,
+    style: TextStyle,
+    selected: Option<usize>,
+    /// Bounds from the last composition; exactly what was drawn.
+    text_bounds: Vec<Option<RECT>>,
+    text_drag: Option<TextDrag>,
     buttons: Vec<(usize, HWND)>,
     font: HFONT,
     hint: String,
+    /// True for the borderless selection-hugging editor; its tools live in the
+    /// separate floating palette and the image itself is never letterboxed.
+    inline: bool,
+    selection: RECT,
+    toolbar: HWND,
     result: *mut Option<(u32, u32, Vec<u8>)>,
 }
 
 impl Drop for Editor {
     fn drop(&mut self) {
-        if !self.font.is_invalid() {
-            unsafe {
+        unsafe {
+            if !self.font.is_invalid() {
                 let _ = DeleteObject(self.font.into());
+            }
+            if !self.edit_font.is_invalid() {
+                let _ = DeleteObject(self.edit_font.into());
+            }
+            if !self.edit_brush.is_invalid() {
+                let _ = DeleteObject(self.edit_brush.into());
             }
         }
     }
@@ -756,12 +1278,17 @@ unsafe fn set_window_text(hwnd: HWND, text: &str) {
 unsafe fn rebuild_preview(hwnd: HWND) {
     let Some(e) = (unsafe { editor_state(hwnd) }) else { return };
     let mut rasterizer = GdiText;
-    match e.overlay.flatten(&e.base, &mut rasterizer) {
-        Ok(flat) => {
-            e.dib = build_dib(e.width, e.height, &flat);
-            e.preview = flat;
+    let skip = e.edit_target;
+    match e.overlay.compose(&e.base, &mut rasterizer, skip) {
+        Ok(composed) => {
+            e.dib = build_dib(e.width, e.height, &composed.rgb);
+            e.preview = composed.rgb;
+            e.text_bounds = composed.text_bounds;
         }
         Err(error) => e.hint = error,
+    }
+    if !e.edit.is_invalid() {
+        unsafe { refresh_edit_background(hwnd) };
     }
 }
 
@@ -769,14 +1296,28 @@ unsafe fn refresh_tool_buttons(hwnd: HWND) {
     let Some(e) = (unsafe { editor_state(hwnd) }) else { return };
     for (id, label, _) in BUTTONS {
         if let Some((_, button)) = e.buttons.iter().find(|(key, _)| *key == id) {
-            let prefix = match id {
-                ID_RECT if e.tool == Tool::Rect => "◆ ",
-                ID_ARROW if e.tool == Tool::Arrow => "◆ ",
-                ID_TEXT if e.tool == Tool::Text => "◆ ",
-                ID_MOSAIC if e.tool == Tool::Mosaic => "◆ ",
-                _ => "",
+            let text = match id {
+                ID_RECT if e.tool == Tool::Rect => format!("◆ {label}"),
+                ID_ARROW if e.tool == Tool::Arrow => format!("◆ {label}"),
+                ID_TEXT if e.tool == Tool::Text => format!("◆ {label}"),
+                ID_MOSAIC if e.tool == Tool::Mosaic => format!("◆ {label}"),
+                ID_SIZE => format!("字号 {}", e.style.font_px),
+                ID_RED | ID_WHITE | ID_BLACK | ID_YELLOW => {
+                    let active = TEXT_COLORS
+                        .iter()
+                        .find(|(key, _, _)| *key == id)
+                        .is_some_and(|(_, _, color)| *color == e.style.color);
+                    format!("{} {label}", if active { "●" } else { "○" })
+                }
+                ID_CUSTOM => {
+                    let custom = !TEXT_COLORS
+                        .iter()
+                        .any(|(_, _, color)| *color == e.style.color);
+                    format!("{} {label}", if custom { "●" } else { "○" })
+                }
+                _ => label.to_string(),
             };
-            unsafe { set_window_text(*button, &format!("{prefix}{label}")) };
+            unsafe { set_window_text(*button, &text) };
         }
     }
     let count = if e.overlay.is_empty() {
@@ -784,10 +1325,14 @@ unsafe fn refresh_tool_buttons(hwnd: HWND) {
     } else {
         format!("已标注 {} 处", e.overlay.len())
     };
+    let selection = e.selected.map_or_else(String::new, |index| {
+        format!("　已选文字 #{}：拖动移动，双击编辑，手柄调宽，Delete 删除", index + 1)
+    });
     let hint = format!(
-        "工具：{}　{}　拖动绘制，Esc 取消，Ctrl+Z 撤销　图片 {} × {} px",
+        "工具：{}　{}　Enter 换行，点击空白提交，Ctrl+Z 撤销{}　图片 {} × {} px",
         e.tool.label(),
         count,
+        selection,
         e.width,
         e.height
     );
@@ -797,6 +1342,12 @@ unsafe fn refresh_tool_buttons(hwnd: HWND) {
 
 unsafe fn apply_layout(hwnd: HWND) {
     let Some(e) = (unsafe { editor_state(hwnd) }) else { return };
+    if e.inline {
+        // The in-place window is sized from the selection; there is no
+        // internal toolbar strip and no letterboxing to recompute.
+        let _ = InvalidateRect(Some(hwnd), None, false);
+        return;
+    }
     let mut client = RECT::default();
     let _ = GetClientRect(hwnd, &mut client);
     let (buttons, toolbar_h) = button_layout(client.right, e.dpi);
@@ -815,29 +1366,325 @@ unsafe fn apply_layout(hwnd: HWND) {
     }
     let area = image_area(client.right, client.bottom, toolbar_h, e.dpi);
     e.view = View::fit(e.width, e.height, area);
-    let _ = InvalidateRect(Some(hwnd), None, true);
+    let _ = InvalidateRect(Some(hwnd), None, false);
 }
 
-unsafe fn open_text_editor(hwnd: HWND, anchor: POINT) {
+/// Cheap background sample so the in-place EDIT blends with the screenshot
+/// instead of covering it with a white box. Averaging a small region is enough
+/// for flat UI and keeps the borderless control readable on screenshots.
+fn sample_background(e: &Editor, origin: POINT, wrap: u32, font_px: i32) -> [u8; 3] {
+    let left = origin.x.clamp(0, e.width as i32 - 1) as u32;
+    let top = origin.y.clamp(0, e.height as i32 - 1) as u32;
+    let right = (left + wrap.max(8)).min(e.width);
+    let bottom = (top + (font_px * 3).max(8) as u32).min(e.height);
+    let mut sum = [0u64; 3];
+    let mut count = 0u64;
+    let step = ((right - left).max(1) as u64 * (bottom - top).max(1) as u64 / 4096).max(1);
+    let mut seen = 0u64;
+    for y in top..bottom {
+        for x in left..right {
+            seen += 1;
+            if seen % step != 0 {
+                continue;
+            }
+            let i = (y as usize * e.width as usize + x as usize) * 3;
+            if i + 3 <= e.base.len() {
+                sum[0] += u64::from(e.base[i]);
+                sum[1] += u64::from(e.base[i + 1]);
+                sum[2] += u64::from(e.base[i + 2]);
+                count += 1;
+            }
+        }
+    }
+    if count == 0 {
+        return [32, 32, 32];
+    }
+    [
+        (sum[0] / count) as u8,
+        (sum[1] / count) as u8,
+        (sum[2] / count) as u8,
+    ]
+}
+
+/// Crops the preview under the in-place text box and resamples it to
+/// `client_w × client_h` BGRA pixels (top-down). The edit's client origin maps
+/// to `origin` in image pixels, so a pattern brush made from this crop lands on
+/// exactly the screenshot pixels the flat colour used to hide.
+fn preview_texture(
+    preview: &[u8],
+    width: u32,
+    height: u32,
+    origin: POINT,
+    scale: f64,
+    client_w: i32,
+    client_h: i32,
+) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 || client_w <= 0 || client_h <= 0 {
+        return None;
+    }
+    if client_w > 8192 || client_h > 8192 {
+        return None;
+    }
+    if u64::from(client_w as u32) * u64::from(client_h as u32) > 4_000_000 {
+        return None;
+    }
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    if preview.len() < width as usize * height as usize * 3 {
+        return None;
+    }
+    let stride = client_w as usize * 4;
+    let mut out = vec![0u8; stride * client_h as usize];
+    let last_x = width as i32 - 1;
+    let last_y = height as i32 - 1;
+    for y in 0..client_h {
+        let sy = (origin.y + (f64::from(y) / scale).floor() as i32).clamp(0, last_y) as usize;
+        for x in 0..client_w {
+            let sx = (origin.x + (f64::from(x) / scale).floor() as i32).clamp(0, last_x) as usize;
+            let i = (sy * width as usize + sx) * 3;
+            let o = y as usize * stride + x as usize * 4;
+            if i + 3 <= preview.len() {
+                out[o] = preview[i + 2];
+                out[o + 1] = preview[i + 1];
+                out[o + 2] = preview[i];
+                out[o + 3] = 255;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Turns a BGRA crop into a pattern brush. GDI copies the bitmap when the
+/// brush is created, so the DIB section is released immediately; on any failure
+/// the caller keeps the solid fallback brush.
+unsafe fn texture_brush_from_bgra(pixels: &[u8], client_w: i32, client_h: i32) -> Option<HBRUSH> {
+    if client_w <= 0 || client_h <= 0 {
+        return None;
+    }
+    let expected = client_w as usize * client_h as usize * 4;
+    if pixels.len() < expected {
+        return None;
+    }
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: client_w,
+            biHeight: -client_h,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut c_void = std::ptr::null_mut();
+    let bitmap =
+        unsafe { CreateDIBSection(None::<HDC>, &info, DIB_RGB_COLORS, &mut bits, None, 0) }.ok()?;
+    if bits.is_null() {
+        let _ = unsafe { DeleteObject(bitmap.into()) };
+        return None;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u8>(), expected);
+        // Make the DIB writes visible to GDI before the bitmap is consumed.
+        let _ = GdiFlush();
+    }
+    let brush = unsafe { CreatePatternBrush(bitmap) };
+    let _ = unsafe { DeleteObject(bitmap.into()) };
+    if brush.is_invalid() {
+        None
+    } else {
+        Some(brush)
+    }
+}
+
+unsafe fn edit_texture_brush(e: &Editor, client_w: i32, client_h: i32) -> Option<HBRUSH> {
+    // Use the placed box origin, not the anchor, so the crop still lines up if
+    // the box had to be nudged back inside the editor near an edge.
+    let origin = e
+        .view
+        .to_image(e.edit_client_origin)
+        .unwrap_or(e.edit_origin);
+    let pixels = preview_texture(
+        &e.preview,
+        e.width,
+        e.height,
+        origin,
+        e.view.scale.clamp(MIN_SCALE, 1.0),
+        client_w,
+        client_h,
+    )?;
+    unsafe { texture_brush_from_bgra(&pixels, client_w, client_h) }
+}
+
+/// Rebuilds the EDIT's background texture after the box moved, resized or the
+/// preview changed. The previous brush is always released; when the crop or the
+/// pattern brush cannot be built, the existing (solid average) brush stays.
+unsafe fn refresh_edit_background(hwnd: HWND) {
+    let Some(e) = (unsafe { editor_state(hwnd) }) else { return };
+    if e.edit.is_invalid() {
+        return;
+    }
+    let mut rect = RECT::default();
+    if unsafe { GetClientRect(e.edit, &mut rect) }.is_err() || rect.right <= 0 || rect.bottom <= 0 {
+        return;
+    }
+    let Some(brush) = (unsafe { edit_texture_brush(e, rect.right, rect.bottom) }) else {
+        return;
+    };
+    let old = std::mem::replace(&mut e.edit_brush, brush);
+    if !old.is_invalid() {
+        unsafe {
+            let _ = DeleteObject(old.into());
+        }
+    }
+}
+
+/// Subclass of the native EDIT. `WM_IME_STARTCOMPOSITION`/`ENDCOMPOSITION`
+/// are sent straight to the focused control instead of being posted to the
+/// message queue, so the editor's `GetMessage` loop never observes them. This
+/// subclass records composition state on the editor before the control sees the
+/// message, and removes itself when the box is destroyed.
+unsafe extern "system" fn edit_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _id: usize,
+    data: usize,
+) -> LRESULT {
+    let editor = HWND(data as *mut c_void);
+    match msg {
+        WM_IME_STARTCOMPOSITION => {
+            if let Some(e) = unsafe { editor_state(editor) } {
+                if e.edit == hwnd {
+                    e.composing = true;
+                }
+            }
+        }
+        WM_IME_ENDCOMPOSITION => {
+            if let Some(e) = unsafe { editor_state(editor) } {
+                if e.edit == hwnd {
+                    e.composing = false;
+                }
+            }
+        }
+        WM_NCDESTROY => {
+            if let Some(e) = unsafe { editor_state(editor) } {
+                if e.edit == hwnd {
+                    e.composing = false;
+                }
+            }
+            let _ = unsafe { RemoveWindowSubclass(hwnd, Some(edit_subclass_proc), EDIT_SUBCLASS_ID) };
+        }
+        // Losing focus always ends composition; clearing here also covers IMEs
+        // that cancel a composition without an ENDCOMPOSITION message.
+        WM_KILLFOCUS => {
+            if let Some(e) = unsafe { editor_state(editor) } {
+                if e.edit == hwnd {
+                    e.composing = false;
+                }
+            }
+        }
+        _ => {}
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
+}
+
+unsafe fn destroy_edit_assets(e: &mut Editor) {
+    unsafe {
+        if !e.edit_font.is_invalid() {
+            let _ = DeleteObject(e.edit_font.into());
+            e.edit_font = HFONT::default();
+        }
+        if !e.edit_brush.is_invalid() {
+            let _ = DeleteObject(e.edit_brush.into());
+            e.edit_brush = HBRUSH::default();
+        }
+    }
+}
+
+unsafe fn open_text_editor(hwnd: HWND, anchor: POINT, target: Option<usize>) {
     unsafe {
         let Some(e) = editor_state(hwnd) else { return };
         if !e.edit.is_invalid() {
             return;
         }
-        let dpi = e.dpi;
-        let height = scaled_px(24, dpi).max(18);
-        let left = e.view.to_client(anchor).x;
+        let (origin, mut style, initial, wrap) = match target {
+            Some(index) => match (e.overlay.annotation(index), e.overlay.style(index)) {
+                (Some(annotation), Some(style)) => {
+                    let wrap = if style.wrap == 0 {
+                        DEFAULT_TEXT_WRAP
+                            .min(e.width.saturating_sub(annotation.start.x as u32).max(8))
+                    } else {
+                        style.wrap
+                    };
+                    (
+                        annotation.start,
+                        style,
+                        annotation.text.clone(),
+                        wrap,
+                    )
+                }
+                _ => return,
+            },
+            None => {
+                let remaining = e
+                    .width
+                    .saturating_sub(anchor.x.max(0) as u32)
+                    .max(8);
+                (
+                    anchor,
+                    e.style.clone(),
+                    String::new(),
+                    DEFAULT_TEXT_WRAP.min(remaining).max(8),
+                )
+            }
+        };
+        style.wrap = wrap;
+        e.style = style.clone();
+        e.selected = target;
+        let scale = e.view.scale.clamp(MIN_SCALE, 1.0);
+        let client_font = ((style.font_px as f64 * scale).round() as i32)
+            .clamp(9, MAX_FONT_PX);
+        let logfont = LOGFONTW {
+            lfHeight: -client_font,
+            lfWeight: 400,
+            lfFaceName: face_name(),
+            ..Default::default()
+        };
+        let font = CreateFontIndirectW(&logfont);
+        if font.is_invalid() {
+            e.hint = "无法创建文字输入字体".into();
+            return;
+        }
+        let background = sample_background(e, origin, wrap, style.font_px);
+        let brush = CreateSolidBrush(colorref(background));
         let mut client = RECT::default();
         let _ = GetClientRect(hwnd, &mut client);
-        let width = scaled_px(240, dpi)
-            .min((client.right - left - scaled_px(8, dpi)).max(scaled_px(64, dpi)));
+        let pad = scaled_px(8, e.dpi).max(2);
+        let left = e.view.to_client(origin).x.min((client.right - pad).max(0));
+        let top = e.view.to_client(origin).y.min((client.bottom - pad).max(0));
+        let width = ((f64::from(wrap) * scale).round() as i32)
+            .max(48)
+            .min((client.right - left - pad).max(48));
+        let height = (client_font * 3 + pad * 2).max(client_font + pad);
         let edit = match CreateWindowExW(
-            WS_EX_CLIENTEDGE,
+            Default::default(),
             windows::core::w!("EDIT"),
             windows::core::w!(""),
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_TABSTOP
+                | WINDOW_STYLE(
+                    (ES_MULTILINE
+                        | ES_AUTOVSCROLL
+                        | ES_WANTRETURN
+                        | ES_NOHIDESEL) as u32,
+                ),
             left,
-            e.view.to_client(anchor).y,
+            top,
             width,
             height,
             Some(hwnd),
@@ -847,16 +1694,76 @@ unsafe fn open_text_editor(hwnd: HWND, anchor: POINT) {
         ) {
             Ok(edit) => edit,
             Err(_) => {
+                let _ = DeleteObject(font.into());
+                let _ = DeleteObject(brush.into());
                 e.hint = "无法创建文字输入框".into();
                 return;
             }
         };
-        SendMessageW(edit, WM_SETFONT, Some(WPARAM(e.font.0 as usize)), None);
+        SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), None);
         SendMessageW(edit, EM_SETLIMITTEXT, Some(WPARAM(MAX_TEXT_CHARS)), None);
+        // Observe IME composition, which is sent to the control and never
+        // reaches the editor's own message loop.
+        let _ = SetWindowSubclass(
+            edit,
+            Some(edit_subclass_proc),
+            EDIT_SUBCLASS_ID,
+            hwnd.0 as usize,
+        );
+        if !initial.is_empty() {
+            let _ = SetWindowTextW(edit, &HSTRING::from(initial));
+        }
         e.edit = edit;
-        e.text_anchor = anchor;
+        e.edit_target = target;
+        e.edit_origin = origin;
+        e.edit_client_origin = POINT { x: left, y: top };
+        e.edit_wrap = wrap;
+        e.edit_font = font;
+        e.edit_client_font = client_font;
+        e.edit_brush = brush;
+        e.edit_background = colorref(background);
+        e.composing = false;
+        rebuild_preview(hwnd);
         let _ = SetFocus(Some(edit));
+        SendMessageW(edit, EM_SETSEL, Some(WPARAM(usize::MAX)), Some(LPARAM(-1)));
+        fit_edit_height(hwnd);
+        refresh_tool_buttons(hwnd);
         let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// Grows the borderless EDIT to its wrapped line count so a multi-line label
+/// stays fully visible while typing. Width stays at the soft-wrap width.
+unsafe fn fit_edit_height(hwnd: HWND) {
+    unsafe {
+        let Some(e) = editor_state(hwnd) else { return };
+        if e.edit.is_invalid() {
+            return;
+        }
+        let mut rect = RECT::default();
+        if GetClientRect(e.edit, &mut rect).is_err() {
+            return;
+        }
+        let lines = SendMessageW(e.edit, EM_GETLINECOUNT, None, None).0.max(1) as i32;
+        let line = (e.edit_client_font + e.edit_client_font / 2 + 2).max(10);
+        let mut client = RECT::default();
+        let _ = GetClientRect(hwnd, &mut client);
+        let top = e.view.to_client(e.edit_origin).y;
+        let max_h = (client.bottom - top - scaled_px(8, e.dpi)).max(line * 2);
+        let height = (lines * line + scaled_px(6, e.dpi)).clamp(line * 2, max_h);
+        if rect.bottom == height {
+            return;
+        }
+        let _ = SetWindowPos(
+            e.edit,
+            None,
+            0,
+            0,
+            rect.right,
+            height,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        refresh_edit_background(hwnd);
     }
 }
 
@@ -865,6 +1772,7 @@ unsafe fn commit_text(hwnd: HWND) {
         let Some(e) = editor_state(hwnd) else { return };
         let edit = std::mem::take(&mut e.edit);
         if edit.is_invalid() {
+            e.edit_target = None;
             return;
         }
         let len = GetWindowTextLengthW(edit);
@@ -873,22 +1781,59 @@ unsafe fn commit_text(hwnd: HWND) {
         let text = String::from_utf16_lossy(&buffer[..len as usize]);
         let _ = DestroyWindow(edit);
         let _ = SetFocus(Some(hwnd));
+        destroy_edit_assets(e);
+        e.composing = false;
+        let target = e.edit_target.take();
+        let origin = e.edit_origin;
+        let wrap = e.edit_wrap;
+        let style = e.style.clone();
         if text.trim_end().is_empty() {
-            e.hint = "未输入文字，已取消".into();
+            e.hint = if target.is_some() {
+                "文字不能为空，已保留原文".into()
+            } else {
+                "未输入文字，已取消".into()
+            };
+            rebuild_preview(hwnd);
+            refresh_tool_buttons(hwnd);
             let _ = InvalidateRect(Some(hwnd), None, false);
             return;
         }
-        let annotation = Annotation {
-            tool: Tool::Text,
-            start: e.text_anchor,
-            end: e.text_anchor,
-            text,
-        };
-        match e.overlay.push(annotation) {
-            Ok(()) => rebuild_preview(hwnd),
-            Err(error) => e.hint = error,
+        match target {
+            Some(index) => {
+                // Text, width and any toolbar size/colour chosen while the box
+                // was open are one undo step.
+                e.overlay.begin_gesture();
+                let replaced = e.overlay.replace_text(index, &text);
+                if replaced.is_ok() {
+                    let _ = e.overlay.set_text_wrap(index, wrap);
+                    let _ = e.overlay.set_text_style(index, style.font_px, style.color);
+                }
+                e.overlay.end_gesture();
+                match replaced {
+                    Ok(()) => {
+                        e.selected = Some(index);
+                        e.style = e.overlay.style(index).unwrap_or_default();
+                        e.hint = "已更新文字，Ctrl+Z 可撤销".into();
+                    }
+                    Err(error) => e.hint = error,
+                }
+            }
+            None => {
+                let mut style = e.style.clone();
+                style.wrap = wrap;
+                match e.overlay.push_text(origin, &text, &style) {
+                    Ok(index) => {
+                        e.selected = Some(index);
+                        e.style = style;
+                        e.hint = "已添加文字，Ctrl+Z 可撤销".into();
+                    }
+                    Err(error) => e.hint = error,
+                }
+            }
         }
+        rebuild_preview(hwnd);
         refresh_tool_buttons(hwnd);
+        let _ = InvalidateRect(Some(hwnd), None, false);
     }
 }
 
@@ -899,8 +1844,18 @@ unsafe fn cancel_text(hwnd: HWND) {
         unsafe {
             let _ = DestroyWindow(edit);
             let _ = SetFocus(Some(hwnd));
-            let _ = InvalidateRect(Some(hwnd), None, false);
         }
+    }
+    if e.edit_target.is_none() && edit.is_invalid() {
+        return;
+    }
+    e.edit_target = None;
+    e.composing = false;
+    unsafe {
+        destroy_edit_assets(e);
+        rebuild_preview(hwnd);
+        refresh_tool_buttons(hwnd);
+        let _ = InvalidateRect(Some(hwnd), None, false);
     }
     e.hint = "已取消文字输入".into();
 }
@@ -915,18 +1870,29 @@ unsafe fn handle_shortcut(hwnd: HWND, msg: &MSG) -> bool {
     if !own {
         return false;
     }
-    if in_edit && msg.message == WM_KEYDOWN {
-        if msg.wParam.0 == VK_RETURN.0 as usize {
-            unsafe { commit_text(hwnd) };
-            return true;
+    if in_edit {
+        // IME composition owns Enter/Escape until it ends: Enter must select a
+        // candidate or insert a newline, never commit the annotation.
+        if msg.message == WM_IME_STARTCOMPOSITION {
+            e.composing = true;
+            return false;
         }
-        if msg.wParam.0 == VK_ESCAPE.0 as usize {
+        if msg.message == WM_IME_ENDCOMPOSITION {
+            e.composing = false;
+            return false;
+        }
+        if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize {
+            if e.composing {
+                return false;
+            }
             unsafe { cancel_text(hwnd) };
             return true;
         }
-    }
-    if in_edit && msg.message == WM_CHAR && matches!(msg.wParam.0, 13 | 27) {
-        return true;
+        if msg.message == WM_CHAR && msg.wParam.0 == 27 && !e.composing {
+            return true;
+        }
+        // Deliberately no VK_RETURN branch: TranslateMessage turns it into the
+        // newline the multiline EDIT inserts, and IME sees it first.
     }
     if !in_edit
         && msg.message == WM_KEYDOWN
@@ -934,27 +1900,49 @@ unsafe fn handle_shortcut(hwnd: HWND, msg: &MSG) -> bool {
         && GetKeyState(VK_CONTROL.0 as i32) < 0
     {
         if let Some(e) = unsafe { editor_state(hwnd) } {
+            if e.text_drag.take().is_some() {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+            }
             if e.overlay.undo() {
+                e.selected = None;
                 unsafe { rebuild_preview(hwnd) };
                 if let Some(e) = editor_state(hwnd) {
-                    e.hint = "已撤销上一步标注".into();
+                    e.hint = "已撤销上一步操作".into();
                 }
             } else if let Some(e) = editor_state(hwnd) {
-                e.hint = "没有可撤销的标注".into();
+                e.hint = "没有可撤销的操作".into();
             }
             unsafe {
+                refresh_tool_buttons(hwnd);
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
         }
         return true;
     }
-    if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize {
+    if !in_edit
+        && msg.message == WM_KEYDOWN
+        && msg.wParam.0 == VK_DELETE.0 as usize
+        && unsafe { editor_state(hwnd) }.is_some_and(|e| e.selected.is_some())
+    {
         if let Some(e) = unsafe { editor_state(hwnd) } {
-            if !e.edit.is_invalid() {
-                unsafe { cancel_text(hwnd) };
-                return true;
+            if let Some(index) = e.selected.take() {
+                if e.overlay.remove(index) {
+                    unsafe { rebuild_preview(hwnd) };
+                    if let Some(e) = editor_state(hwnd) {
+                        e.hint = "已删除选中的文字，Ctrl+Z 可撤销".into();
+                    }
+                }
+            }
+            unsafe {
+                refresh_tool_buttons(hwnd);
+                let _ = InvalidateRect(Some(hwnd), None, false);
             }
         }
+        return true;
+    }
+    if !in_edit && msg.message == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize {
         unsafe { finish(hwnd, false) };
         return true;
     }
@@ -975,7 +1963,312 @@ unsafe fn finish(hwnd: HWND, apply: bool) {
                 }
             }
         }
+        if let Some(e) = editor_state(hwnd) {
+            let toolbar = std::mem::take(&mut e.toolbar);
+            if !toolbar.is_invalid() {
+                let _ = DestroyWindow(toolbar);
+            }
+        }
         let _ = DestroyWindow(hwnd);
+    }
+}
+
+/// Draws the flattened snapshot into `dc` in one StretchDIBits call. Kept
+/// separate so a synthetic DIB target can verify the compositor without a
+/// visible window or a screen capture.
+unsafe fn blit_image(dc: HDC, view: &View, width: u32, height: u32, dib: &[u8]) {
+    let (dw, dh) = view.display();
+    if dib.is_empty() || dw <= 0 || dh <= 0 {
+        return;
+    }
+    unsafe {
+        let _ = StretchDIBits(
+            dc,
+            view.left,
+            view.top,
+            dw,
+            dh,
+            0,
+            0,
+            width as i32,
+            height as i32,
+            Some(dib.as_ptr().cast()),
+            &dib_info(width, height),
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+    }
+}
+
+fn fill_background(dc: HDC, client: RECT) {
+    unsafe {
+        let background = CreateSolidBrush(COLORREF(0x0020_2020));
+        FillRect(dc, &client, background);
+        let _ = DeleteObject(background.into());
+    }
+}
+
+/// Client-space right-handle for adjusting a text item's wrap width.
+fn text_handle_rect(view: &View, bounds: RECT, right: i32, dpi: u32) -> RECT {
+    let mid = (bounds.top + bounds.bottom) / 2;
+    let center = view.to_client(POINT {
+        x: right.max(bounds.left + 1) - 1,
+        y: mid,
+    });
+    let side = scaled_px(9, dpi).max(6);
+    RECT {
+        left: center.x - side / 2,
+        top: center.y - side / 2,
+        right: center.x + side / 2 + 1,
+        bottom: center.y + side / 2 + 1,
+    }
+}
+
+/// The handle follows the configured soft-wrap edge, not merely the longest
+/// rendered line, so it can widen a short paragraph as well as narrow it.
+fn selection_right(e: &Editor, index: usize, bounds: RECT) -> i32 {
+    let wrap = e.overlay.style(index).map_or(0, |style| style.wrap);
+    if wrap == 0 {
+        return bounds.right;
+    }
+    e.overlay
+        .annotation(index)
+        .map_or(bounds.right, |annotation| {
+            (annotation.start.x + wrap as i32).min(e.width as i32)
+        })
+}
+
+/// Selection chrome is drawn only in the scene, never into `preview`, so the
+/// exported image contains exactly the text and nothing from the editor UI.
+unsafe fn draw_selection(dc: HDC, e: &Editor) {
+    let Some(index) = e.selected else { return };
+    if e.edit_target == Some(index) {
+        return;
+    }
+    let Some(bounds) = e.text_bounds.get(index).copied().flatten() else {
+        return;
+    };
+    let top_left = e.view.to_client(POINT {
+        x: bounds.left,
+        y: bounds.top,
+    });
+    let bottom_right = e.view.to_client(POINT {
+        x: bounds.right - 1,
+        y: bounds.bottom - 1,
+    });
+    let outline = RECT {
+        left: top_left.x - 1,
+        top: top_left.y - 1,
+        right: bottom_right.x + 1,
+        bottom: bottom_right.y + 1,
+    };
+    unsafe {
+        let brush = CreateSolidBrush(colorref([32, 160, 255]));
+        FrameRect(dc, &outline, brush);
+        let handle = text_handle_rect(&e.view, bounds, selection_right(e, index, bounds), e.dpi);
+        FillRect(dc, &handle, brush);
+        let _ = DeleteObject(brush.into());
+    }
+}
+
+/// Applies the current toolbar size/colour to the selected text (when any) and
+/// refreshes the preview, so the style buttons affect both new and existing
+/// text without hidden state. While the in-place box is open the style is shown
+/// live in that box and committed with its text instead of being pushed early.
+unsafe fn apply_text_style(hwnd: HWND) {
+    unsafe {
+        let Some(e) = editor_state(hwnd) else { return };
+        let style = e.style.clone();
+        let editing = !e.edit.is_invalid();
+        if !editing {
+            if let Some(index) = e.selected {
+                let _ = e.overlay.set_text_style(index, style.font_px, style.color);
+            }
+            rebuild_preview(hwnd);
+        }
+        refresh_tool_buttons(hwnd);
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+    if unsafe { editor_state(hwnd) }.is_some_and(|e| !e.edit.is_invalid()) {
+        unsafe { refresh_edit_font(hwnd) };
+    }
+}
+
+/// Resizes and recolours the live EDIT from `e.style`. Returns keyboard focus to
+/// the box, because the palette is a separate top-level window.
+unsafe fn refresh_edit_font(hwnd: HWND) {
+    unsafe {
+        let Some(e) = editor_state(hwnd) else { return };
+        if e.edit.is_invalid() {
+            return;
+        }
+        let scale = e.view.scale.clamp(MIN_SCALE, 1.0);
+        let client_font = ((e.style.font_px as f64 * scale).round() as i32).clamp(9, MAX_FONT_PX);
+        if client_font != e.edit_client_font {
+            let logfont = LOGFONTW {
+                lfHeight: -client_font,
+                lfWeight: 400,
+                lfFaceName: face_name(),
+                ..Default::default()
+            };
+            let font = CreateFontIndirectW(&logfont);
+            if !font.is_invalid() {
+                SendMessageW(e.edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+                let old = std::mem::replace(&mut e.edit_font, font);
+                if !old.is_invalid() {
+                    let _ = DeleteObject(old.into());
+                }
+                e.edit_client_font = client_font;
+            }
+        }
+        fit_edit_height(hwnd);
+        let _ = InvalidateRect(Some(e.edit), None, true);
+        let _ = SetFocus(Some(e.edit));
+    }
+}
+
+fn choose_custom_color(hwnd: HWND, initial: [u8; 3]) -> Option<[u8; 3]> {
+    let mut custom = [COLORREF(0); 16];
+    let mut dialog = CHOOSECOLORW {
+        lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
+        hwndOwner: hwnd,
+        rgbResult: colorref(initial),
+        lpCustColors: custom.as_mut_ptr(),
+        Flags: CC_FULLOPEN | CC_RGBINIT,
+        ..Default::default()
+    };
+    if unsafe { ChooseColorW(&mut dialog) }.as_bool() {
+        let value = dialog.rgbResult.0;
+        Some([
+            (value & 0xff) as u8,
+            ((value >> 8) & 0xff) as u8,
+            ((value >> 16) & 0xff) as u8,
+        ])
+    } else {
+        None
+    }
+}
+
+/// Paints one complete frame into `dc`. No window DC is touched here, so the
+/// caller can present the result in a single BitBlt.
+unsafe fn draw_editor_scene(dc: HDC, e: &Editor, client: RECT) {
+    unsafe {
+        if !e.inline {
+            fill_background(dc, client);
+        }
+        blit_image(dc, &e.view, e.width, e.height, &e.dib);
+
+        let (dw, dh) = e.view.display();
+        if !e.inline {
+            let frame = CreateSolidBrush(COLORREF(0x0080_8080));
+            FrameRect(
+                dc,
+                &RECT {
+                    left: e.view.left - 1,
+                    top: e.view.top - 1,
+                    right: e.view.left + dw + 1,
+                    bottom: e.view.top + dh + 1,
+                },
+                frame,
+            );
+            let _ = DeleteObject(frame.into());
+        }
+
+        draw_selection(dc, e);
+
+        if let Some((start, end)) = e.drag {
+            let color = colorref(e.tool.color());
+            let pen = CreatePen(PS_SOLID, scaled_px(1, e.dpi).max(1), color);
+            let old = SelectObject(dc, pen.into());
+            let to = |p: POINT| -> POINT { e.view.to_client(e.view.to_image_clamped(p)) };
+            let (a, b) = (to(start), to(end));
+            match e.tool {
+                Tool::Rect | Tool::Mosaic => {
+                    let _ = MoveToEx(dc, a.x, a.y, None);
+                    let _ = LineTo(dc, b.x, a.y);
+                    let _ = LineTo(dc, b.x, b.y);
+                    let _ = LineTo(dc, a.x, b.y);
+                    let _ = LineTo(dc, a.x, a.y);
+                }
+                Tool::Arrow => {
+                    let _ = MoveToEx(dc, a.x, a.y, None);
+                    let _ = LineTo(dc, b.x, b.y);
+                }
+                Tool::Text => {}
+            }
+            SelectObject(dc, old);
+            let _ = DeleteObject(pen.into());
+        }
+
+        let hint = hint_rect(client.right, client.bottom, e.dpi);
+        if !e.inline {
+            let saved = SaveDC(dc);
+            SelectObject(dc, e.font.into());
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, COLORREF(0x00e0_e0e0));
+            let mut text: Vec<u16> = e.hint.encode_utf16().collect();
+            let mut rect = hint;
+            DrawTextW(
+                dc,
+                &mut text,
+                &mut rect,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
+            );
+            let _ = RestoreDC(dc, saved);
+        }
+        let _ = hint;
+    }
+}
+
+/// Composes the whole client into an off-screen bitmap and presents it with a
+/// single BitBlt over the invalidated region. On the rare allocation failure it
+/// falls back to drawing directly, but still never erases the window first.
+unsafe fn paint_editor(hwnd: HWND, dc: HDC, paint: RECT) {
+    let mut client = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut client);
+    }
+    let Some(e) = (unsafe { editor_state(hwnd) }) else {
+        fill_background(dc, client);
+        return;
+    };
+    if client.right <= client.left || client.bottom <= client.top {
+        return;
+    }
+    unsafe {
+        let memory = CreateCompatibleDC(Some(dc));
+        if !memory.is_invalid() {
+            let bitmap = CreateCompatibleBitmap(dc, client.right, client.bottom);
+            if !bitmap.is_invalid() {
+                let old = SelectObject(memory, bitmap.into());
+                let saved = SaveDC(memory);
+                // Compose only the invalidated area; the single BitBlt below
+                // presents exactly that region.
+                let _ = IntersectClipRect(memory, paint.left, paint.top, paint.right, paint.bottom);
+                draw_editor_scene(memory, e, client);
+                let _ = RestoreDC(memory, saved);
+                let (pw, ph) = (paint.right - paint.left, paint.bottom - paint.top);
+                if pw > 0 && ph > 0 {
+                    let _ = BitBlt(
+                        dc,
+                        paint.left,
+                        paint.top,
+                        pw,
+                        ph,
+                        Some(memory),
+                        paint.left,
+                        paint.top,
+                        SRCCOPY,
+                    );
+                }
+                SelectObject(memory, old);
+                let _ = DeleteObject(bitmap.into());
+                let _ = DeleteDC(memory);
+                return;
+            }
+            let _ = DeleteDC(memory);
+        }
+        draw_editor_scene(dc, e, client);
     }
 }
 
@@ -987,25 +2280,124 @@ unsafe extern "system" fn editor_wndproc(
 ) -> LRESULT {
     match msg {
         WM_LBUTTONDOWN => {
-            // A pending text box is committed, never silently discarded.
+            // A pending text box is committed, never silently discarded. The
+            // same click only dismisses the box; it must not start a new one.
             if unsafe { editor_state(hwnd) }.is_some_and(|e| !e.edit.is_invalid()) {
                 unsafe { commit_text(hwnd) };
+                return LRESULT(0);
             }
             let point = client_point(lp);
-            let started = if let Some(e) = unsafe { editor_state(hwnd) } {
-                if e.view.to_image(point).is_some() {
-                    e.drag = Some((point, point));
-                    true
-                } else {
-                    false
+            let mut capture = false;
+            let mut rectangle = false;
+            if let Some(e) = unsafe { editor_state(hwnd) } {
+                if let Some(image) = e.view.to_image(point) {
+                    if e.tool == Tool::Text {
+                        if let Some(index) = e.selected {
+                            if let Some(bounds) = e.text_bounds.get(index).copied().flatten() {
+                                let handle = text_handle_rect(
+                                    &e.view,
+                                    bounds,
+                                    selection_right(e, index, bounds),
+                                    e.dpi,
+                                );
+                                if point.x >= handle.left
+                                    && point.x < handle.right
+                                    && point.y >= handle.top
+                                    && point.y < handle.bottom
+                                {
+                                    if let Some(annotation) = e.overlay.annotation(index) {
+                                        e.text_drag = Some(TextDrag {
+                                            index,
+                                            kind: TextDragKind::Resize,
+                                            grab: POINT { x: 0, y: 0 },
+                                            origin: annotation.start,
+                                            moved: false,
+                                        });
+                                        capture = true;
+                                    }
+                                }
+                            }
+                        }
+                        if !capture {
+                            if let Some(index) = e.overlay.hit_test(image, &e.text_bounds) {
+                                if let (Some(annotation), Some(style)) = (
+                                    e.overlay.annotation(index),
+                                    e.overlay.style(index),
+                                ) {
+                                    e.selected = Some(index);
+                                    e.style = style;
+                                    e.text_drag = Some(TextDrag {
+                                        index,
+                                        kind: TextDragKind::Move,
+                                        grab: POINT {
+                                            x: image.x - annotation.start.x,
+                                            y: image.y - annotation.start.y,
+                                        },
+                                        origin: annotation.start,
+                                        moved: false,
+                                    });
+                                    capture = true;
+                                }
+                            }
+                        }
+                        if !capture {
+                            e.selected = None;
+                            e.drag = Some((point, point));
+                            capture = true;
+                            rectangle = true;
+                        }
+                    } else {
+                        e.selected = None;
+                        e.drag = Some((point, point));
+                        capture = true;
+                        rectangle = true;
+                    }
                 }
-            } else {
-                false
-            };
-            if started {
+            }
+            if capture {
                 unsafe {
                     SetCapture(hwnd);
-                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    refresh_tool_buttons(hwnd);
+                    let dirty = if rectangle {
+                        editor_state(hwnd).and_then(|e| {
+                            e.drag
+                                .map(|(start, end)| drag_preview_rect(&e.view, start, end, e.dpi))
+                        })
+                    } else {
+                        None
+                    };
+                    let _ = InvalidateRect(
+                        Some(hwnd),
+                        dirty.as_ref().map(|rect| rect as *const RECT),
+                        false,
+                    );
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            if unsafe { editor_state(hwnd) }.is_some_and(|e| !e.edit.is_invalid()) {
+                unsafe { commit_text(hwnd) };
+                return LRESULT(0);
+            }
+            let point = client_point(lp);
+            let mut open = None;
+            if let Some(e) = unsafe { editor_state(hwnd) } {
+                if e.tool == Tool::Text {
+                    if let Some(image) = e.view.to_image(point) {
+                        if let Some(index) = e.overlay.hit_test(image, &e.text_bounds) {
+                            if let Some(annotation) = e.overlay.annotation(index) {
+                                open = Some((annotation.start, index));
+                            }
+                        }
+                    }
+                }
+                e.text_drag = None;
+            }
+            if let Some((origin, index)) = open {
+                unsafe {
+                    let _ = ReleaseCapture();
+                    open_text_editor(hwnd, origin, Some(index));
                 }
             }
             LRESULT(0)
@@ -1013,9 +2405,48 @@ unsafe extern "system" fn editor_wndproc(
         WM_MOUSEMOVE => {
             if wp.0 & 1 != 0 {
                 if let Some(e) = unsafe { editor_state(hwnd) } {
-                    if let Some((_, end)) = e.drag.as_mut() {
-                        *end = client_point(lp);
-                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    if let Some(mut drag) = e.text_drag {
+                        let image = e.view.to_image_clamped(client_point(lp));
+                        if !drag.moved {
+                            let dx = image.x - (drag.origin.x + drag.grab.x);
+                            let dy = image.y - (drag.origin.y + drag.grab.y);
+                            if dx.abs() + dy.abs() > 2 {
+                                e.overlay.begin_gesture();
+                                drag.moved = true;
+                            }
+                        }
+                        if drag.moved {
+                            match drag.kind {
+                                TextDragKind::Move => e.overlay.move_to_raw(
+                                    drag.index,
+                                    POINT {
+                                        x: image.x - drag.grab.x,
+                                        y: image.y - drag.grab.y,
+                                    },
+                                ),
+                                TextDragKind::Resize => e.overlay.set_wrap_raw(
+                                    drag.index,
+                                    (image.x - drag.origin.x).max(24) as u32,
+                                ),
+                            }
+                            e.text_drag = Some(drag);
+                            unsafe {
+                                rebuild_preview(hwnd);
+                                let _ = InvalidateRect(Some(hwnd), None, false);
+                            }
+                        }
+                        return LRESULT(0);
+                    }
+                    let (view, dpi) = (e.view, e.dpi);
+                    let old = e
+                        .drag
+                        .map(|(start, end)| drag_preview_rect(&view, start, end, dpi));
+                    if let Some(drag) = e.drag.as_mut() {
+                        drag.1 = client_point(lp);
+                        let start = drag.0;
+                        let new = drag_preview_rect(&view, start, drag.1, dpi);
+                        let dirty = old.map_or(new, |old| union_rect(old, new));
+                        let _ = InvalidateRect(Some(hwnd), Some(&dirty), false);
                     }
                 }
             }
@@ -1023,13 +2454,45 @@ unsafe extern "system" fn editor_wndproc(
         }
         WM_CAPTURECHANGED => {
             if let Some(e) = unsafe { editor_state(hwnd) } {
-                if e.drag.take().is_some() {
+                let dirty = e
+                    .drag
+                    .map(|(start, end)| drag_preview_rect(&e.view, start, end, e.dpi));
+                e.drag = None;
+                if let Some(drag) = e.text_drag.take() {
+                    if drag.moved {
+                        e.overlay.end_gesture();
+                        unsafe { rebuild_preview(hwnd) };
+                    }
                     let _ = InvalidateRect(Some(hwnd), None, false);
+                } else if let Some(dirty) = dirty {
+                    let _ = InvalidateRect(Some(hwnd), Some(&dirty), false);
                 }
             }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            let mut released_text = None;
+            if let Some(e) = unsafe { editor_state(hwnd) } {
+                if let Some(drag) = e.text_drag.take() {
+                    let _ = ReleaseCapture();
+                    if drag.moved {
+                        e.overlay.end_gesture();
+                        e.hint = match drag.kind {
+                            TextDragKind::Move => "已移动文字，Ctrl+Z 可撤销".into(),
+                            TextDragKind::Resize => "已调整文字宽度，自动换行".into(),
+                        };
+                        released_text = Some(drag.index);
+                    }
+                }
+            }
+            if released_text.is_some() {
+                unsafe {
+                    rebuild_preview(hwnd);
+                    refresh_tool_buttons(hwnd);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                return LRESULT(0);
+            }
             let mut action = None;
             if let Some(e) = unsafe { editor_state(hwnd) } {
                 if let Some((start, end)) = e.drag.take() {
@@ -1041,7 +2504,7 @@ unsafe extern "system" fn editor_wndproc(
             }
             if let Some((tool, a, b)) = action {
                 if tool == Tool::Text {
-                    unsafe { open_text_editor(hwnd, a) };
+                    unsafe { open_text_editor(hwnd, a, None) };
                 } else {
                     let annotation = Annotation {
                         tool,
@@ -1072,19 +2535,38 @@ unsafe extern "system" fn editor_wndproc(
                     }
                 }
                 unsafe {
-                    let _ = InvalidateRect(Some(hwnd), None, true);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
                 }
             }
             LRESULT(0)
         }
         WM_COMMAND => {
+            // Multiline EDIT notifications resize the in-place box; they are
+            // not toolbar commands and must not be mistaken for one.
+            if let Some(e) = unsafe { editor_state(hwnd) } {
+                if !e.edit.is_invalid() && lp.0 == e.edit.0 as isize {
+                    if (wp.0 >> 16) as u32 == EN_CHANGE {
+                        unsafe { fit_edit_height(hwnd) };
+                    }
+                    return LRESULT(0);
+                }
+            }
             let id = wp.0 & 0xffff;
             let valid = unsafe { editor_state(hwnd) }
                 .is_some_and(|e| e.buttons.iter().any(|(key, h)| *key == id && h.0 as isize == lp.0));
             if valid {
-                unsafe {
-                    if !editor_state(hwnd).is_some_and(|e| e.edit.is_invalid()) {
-                        commit_text(hwnd);
+                // Size/colour stay live on a text box that is being edited
+                // instead of committing it first; every other command still
+                // commits pending text before it runs.
+                let live_style = matches!(
+                    id,
+                    ID_SIZE | ID_RED | ID_WHITE | ID_BLACK | ID_YELLOW | ID_CUSTOM
+                );
+                if !live_style {
+                    unsafe {
+                        if !editor_state(hwnd).is_some_and(|e| e.edit.is_invalid()) {
+                            commit_text(hwnd);
+                        }
                     }
                 }
                 match id {
@@ -1099,7 +2581,53 @@ unsafe extern "system" fn editor_wndproc(
                         }
                         unsafe { refresh_tool_buttons(hwnd) };
                     }
+                    ID_SIZE => {
+                        if let Some(e) = unsafe { editor_state(hwnd) } {
+                            let current = e.style.font_px;
+                            e.style.font_px = FONT_SIZES
+                                .iter()
+                                .copied()
+                                .find(|size| *size > current)
+                                .unwrap_or(FONT_SIZES[0]);
+                        }
+                        unsafe { apply_text_style(hwnd) };
+                    }
+                    ID_RED | ID_WHITE | ID_BLACK | ID_YELLOW => {
+                        if let Some((_, _, color)) =
+                            TEXT_COLORS.iter().find(|(key, _, _)| *key == id)
+                        {
+                            if let Some(e) = unsafe { editor_state(hwnd) } {
+                                e.style.color = *color;
+                            }
+                            unsafe { apply_text_style(hwnd) };
+                        }
+                    }
+                    ID_CUSTOM => {
+                        let initial = unsafe { editor_state(hwnd) }
+                            .map(|e| e.style.color)
+                            .unwrap_or([220, 32, 32]);
+                        if let Some(color) = choose_custom_color(hwnd, initial) {
+                            if let Some(e) = unsafe { editor_state(hwnd) } {
+                                e.style.color = color;
+                            }
+                            unsafe { apply_text_style(hwnd) };
+                        }
+                        // The modal dialog may have moved focus off a live text
+                        // box even when the user cancelled.
+                        if let Some(edit) = unsafe { editor_state(hwnd) }
+                            .map(|e| e.edit)
+                            .filter(|edit| !edit.is_invalid())
+                        {
+                            unsafe {
+                                let _ = SetFocus(Some(edit));
+                            }
+                        }
+                    }
                     ID_UNDO => {
+                        if let Some(e) = unsafe { editor_state(hwnd) } {
+                            e.text_drag = None;
+                            e.selected = None;
+                        }
                         let changed = unsafe { editor_state(hwnd) }
                             .is_some_and(|e| e.overlay.undo());
                         if changed {
@@ -1107,10 +2635,13 @@ unsafe extern "system" fn editor_wndproc(
                         }
                         if let Some(e) = unsafe { editor_state(hwnd) } {
                             e.hint = if changed {
-                                "已撤销上一步标注".into()
+                                "已撤销上一步操作".into()
                             } else {
-                                "没有可撤销的标注".into()
+                                "没有可撤销的操作".into()
                             };
+                        }
+                        unsafe {
+                            refresh_tool_buttons(hwnd);
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
                     }
@@ -1121,103 +2652,68 @@ unsafe extern "system" fn editor_wndproc(
             }
             LRESULT(0)
         }
+        WM_CTLCOLOREDIT => {
+            if let Some(e) = unsafe { editor_state(hwnd) } {
+                if !e.edit.is_invalid()
+                    && lp.0 == e.edit.0 as isize
+                    && !e.edit_brush.is_invalid()
+                {
+                    let hdc = HDC(wp.0 as *mut c_void);
+                    unsafe {
+                        SetTextColor(hdc, colorref(e.style.color));
+                        SetBkColor(hdc, e.edit_background);
+                    }
+                    return LRESULT(e.edit_brush.0 as isize);
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
         WM_SETCURSOR => {
             let mut point = POINT::default();
-            let over_image = unsafe {
+            let cursor = unsafe {
                 let _ = GetCursorPos(&mut point);
                 let _ = ScreenToClient(hwnd, &mut point);
-                editor_state(hwnd).is_some_and(|e| e.view.to_image(point).is_some())
+                let mut cursor = IDC_ARROW;
+                if let Some(e) = editor_state(hwnd) {
+                    if let Some(image) = e.view.to_image(point) {
+                        cursor = IDC_CROSS;
+                        if e.tool == Tool::Text {
+                            if let Some(index) = e.selected {
+                                if let Some(bounds) = e.text_bounds.get(index).copied().flatten() {
+                                    let handle = text_handle_rect(
+                                        &e.view,
+                                        bounds,
+                                        selection_right(e, index, bounds),
+                                        e.dpi,
+                                    );
+                                    if point.x >= handle.left
+                                        && point.x < handle.right
+                                        && point.y >= handle.top
+                                        && point.y < handle.bottom
+                                    {
+                                        cursor = IDC_SIZEWE;
+                                    }
+                                }
+                            }
+                            if cursor == IDC_CROSS
+                                && e.overlay.hit_test(image, &e.text_bounds).is_some()
+                            {
+                                cursor = IDC_SIZEALL;
+                            }
+                        }
+                    }
+                }
+                cursor
             };
-            if over_image {
-                unsafe { SetCursor(LoadCursorW(None, IDC_CROSS).ok()) };
-            } else {
-                unsafe { SetCursor(LoadCursorW(None, IDC_ARROW).ok()) };
-            }
+            unsafe { SetCursor(LoadCursorW(None, cursor).ok()) };
             LRESULT(1)
         }
+        WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
             unsafe {
                 let mut ps = PAINTSTRUCT::default();
                 let dc = BeginPaint(hwnd, &mut ps);
-                let mut client = RECT::default();
-                let _ = GetClientRect(hwnd, &mut client);
-                let background = CreateSolidBrush(COLORREF(0x0020_2020));
-                FillRect(dc, &client, background);
-                let _ = DeleteObject(background.into());
-
-                let Some(e) = editor_state(hwnd) else {
-                    let _ = EndPaint(hwnd, &ps);
-                    return LRESULT(0);
-                };
-                let (dw, dh) = e.view.display();
-                if !e.dib.is_empty() && dw > 0 && dh > 0 {
-                    StretchDIBits(
-                        dc,
-                        e.view.left,
-                        e.view.top,
-                        dw,
-                        dh,
-                        0,
-                        0,
-                        e.width as i32,
-                        e.height as i32,
-                        Some(e.dib.as_ptr().cast()),
-                        &dib_info(e.width, e.height),
-                        DIB_RGB_COLORS,
-                        SRCCOPY,
-                    );
-                }
-                let frame = CreateSolidBrush(COLORREF(0x0080_8080));
-                FrameRect(
-                    dc,
-                    &RECT {
-                        left: e.view.left - 1,
-                        top: e.view.top - 1,
-                        right: e.view.left + dw + 1,
-                        bottom: e.view.top + dh + 1,
-                    },
-                    frame,
-                );
-                let _ = DeleteObject(frame.into());
-
-                if let Some((start, end)) = e.drag {
-                    let color = colorref(e.tool.color());
-                    let pen = CreatePen(PS_SOLID, scaled_px(1, e.dpi).max(1), color);
-                    let old = SelectObject(dc, pen.into());
-                    let to = |p: POINT| -> POINT { e.view.to_client(e.view.to_image_clamped(p)) };
-                    let (a, b) = (to(start), to(end));
-                    match e.tool {
-                        Tool::Rect | Tool::Mosaic => {
-                            let _ = MoveToEx(dc, a.x, a.y, None);
-                            let _ = LineTo(dc, b.x, a.y);
-                            let _ = LineTo(dc, b.x, b.y);
-                            let _ = LineTo(dc, a.x, b.y);
-                            let _ = LineTo(dc, a.x, a.y);
-                        }
-                        Tool::Arrow => {
-                            let _ = MoveToEx(dc, a.x, a.y, None);
-                            let _ = LineTo(dc, b.x, b.y);
-                        }
-                        Tool::Text => {}
-                    }
-                    SelectObject(dc, old);
-                    let _ = DeleteObject(pen.into());
-                }
-
-                let hint = hint_rect(client.right, client.bottom, e.dpi);
-                let saved = SaveDC(dc);
-                SelectObject(dc, e.font.into());
-                SetBkMode(dc, TRANSPARENT);
-                SetTextColor(dc, COLORREF(0x00e0_e0e0));
-                let mut text: Vec<u16> = e.hint.encode_utf16().collect();
-                let mut rect = hint;
-                DrawTextW(
-                    dc,
-                    &mut text,
-                    &mut rect,
-                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-                );
-                let _ = RestoreDC(dc, saved);
+                paint_editor(hwnd, dc, ps.rcPaint);
                 let _ = EndPaint(hwnd, &ps);
             }
             LRESULT(0)
@@ -1231,6 +2727,57 @@ unsafe extern "system" fn editor_wndproc(
             let work = monitor_work(*suggested);
             e.work = work;
             e.dpi = dpi;
+            if e.inline {
+                let (window, view) = inline_geometry(e.width, e.height, e.selection, work);
+                e.view = view;
+                let font = editor_font(dpi);
+                if !font.is_invalid() {
+                    let old = std::mem::replace(&mut e.font, font);
+                    let buttons = e.buttons.clone();
+                    for (_, button) in buttons {
+                        unsafe {
+                            SendMessageW(
+                                button,
+                                WM_SETFONT,
+                                Some(WPARAM(font.0 as usize)),
+                                None,
+                            );
+                        }
+                    }
+                    if !old.is_invalid() {
+                        unsafe {
+                            let _ = DeleteObject(old.into());
+                        }
+                    }
+                }
+                let toolbar = e.toolbar;
+                let (palette, _) = toolbar_geometry(e.selection, work, dpi);
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOP),
+                        window.left,
+                        window.top,
+                        window.right - window.left,
+                        window.bottom - window.top,
+                        SWP_NOACTIVATE,
+                    );
+                    if !toolbar.is_invalid() {
+                        let _ = SetWindowPos(
+                            toolbar,
+                            Some(HWND_TOP),
+                            palette.left,
+                            palette.top,
+                            palette.right - palette.left,
+                            palette.bottom - palette.top,
+                            SWP_NOACTIVATE,
+                        );
+                        let _ = InvalidateRect(Some(toolbar), None, true);
+                    }
+                    apply_layout(hwnd);
+                }
+                return LRESULT(0);
+            }
             let (cw, ch, view) = editor_size(e.width, e.height, work, dpi);
             e.view = view;
             let font = editor_font(dpi);
@@ -1264,6 +2811,11 @@ unsafe extern "system" fn editor_wndproc(
             let p = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *mut Editor;
             if !p.is_null() {
                 unsafe {
+                    let toolbar = (*p).toolbar;
+                    if !toolbar.is_invalid() {
+                        let _ = DestroyWindow(toolbar);
+                        (*p).toolbar = HWND::default();
+                    }
                     drop(Box::from_raw(p));
                 }
             }
@@ -1298,6 +2850,7 @@ fn register_editor_class() -> Result<(), String> {
         let module = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)
             .map_err(|e| e.to_string())?;
         let wc = WNDCLASSW {
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(editor_wndproc),
             hInstance: windows::Win32::Foundation::HINSTANCE(module.0),
             hCursor: LoadCursorW(None, IDC_CROSS).unwrap_or_default(),
@@ -1314,14 +2867,185 @@ fn register_editor_class() -> Result<(), String> {
     }
 }
 
-/// Opens the modal annotation editor. Returns the flattened pixels only when
-/// the user confirms; cancelling leaves `rgb` and the caller's image untouched.
-/// Runs entirely in memory: no file, clipboard or desktop access.
-pub fn edit(
+fn register_toolbar_class() -> Result<(), String> {
+    unsafe {
+        let module = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)
+            .map_err(|e| e.to_string())?;
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(toolbar_wndproc),
+            hInstance: windows::Win32::Foundation::HINSTANCE(module.0),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: TOOLBAR_CLASS,
+            ..Default::default()
+        };
+        if RegisterClassW(&wc) == 0 {
+            use windows::Win32::Foundation::{GetLastError, ERROR_CLASS_ALREADY_EXISTS};
+            if GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+                return Err("无法注册标注工具条".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+unsafe extern "system" fn toolbar_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_COMMAND => {
+            unsafe {
+                let editor = HWND(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut c_void);
+                if !editor.is_invalid() {
+                    SendMessageW(editor, WM_COMMAND, Some(wp), Some(lp));
+                    // "完成"/"取消" destroy both windows inside the forwarded
+                    // command; never touch either handle afterwards.
+                    if !IsWindow(Some(editor)).as_bool() || !IsWindow(Some(hwnd)).as_bool() {
+                        return LRESULT(0);
+                    }
+                    // Commands that open the in-place text box hand focus to
+                    // it; every other command must return focus to the canvas
+                    // so Ctrl+Z/Delete/Escape keep working.
+                    let focus = GetFocus();
+                    if focus.0.is_null()
+                        || focus == hwnd
+                        || IsChild(hwnd, focus).as_bool()
+                    {
+                        let _ = SetForegroundWindow(editor);
+                        let _ = SetFocus(Some(editor));
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            unsafe {
+                let mut ps = PAINTSTRUCT::default();
+                let dc = BeginPaint(hwnd, &mut ps);
+                let mut client = RECT::default();
+                let _ = GetClientRect(hwnd, &mut client);
+                let brush = CreateSolidBrush(COLORREF(0x00f0_f0f0));
+                FillRect(dc, &client, brush);
+                let _ = DeleteObject(brush.into());
+                let border = CreateSolidBrush(COLORREF(0x0070_7070));
+                FrameRect(dc, &client, border);
+                let _ = DeleteObject(border.into());
+                let _ = EndPaint(hwnd, &ps);
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => LRESULT(0),
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+/// Creates the palette as a real top-level, borderless popup owned by the
+/// editor. Child buttons therefore keep their native theming and send
+/// `WM_COMMAND` to the palette, which forwards it to the editor.
+unsafe fn create_palette(
+    editor: HWND,
+    selection: RECT,
+    work: RECT,
+    dpi: u32,
+) -> Result<(HWND, Vec<(usize, HWND)>), String> {
+    unsafe {
+        register_toolbar_class()?;
+        let (rect, _) = toolbar_geometry(selection, work, dpi);
+        let module = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)
+            .map_err(|e| e.to_string())?;
+        let toolbar = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            TOOLBAR_CLASS,
+            windows::core::w!(""),
+            WS_POPUP | WS_CLIPCHILDREN,
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            Some(editor),
+            None,
+            Some(module.into()),
+            None,
+        )
+        .map_err(|e| format!("无法创建标注工具条：{e}"))?;
+        SetWindowLongPtrW(toolbar, GWLP_USERDATA, editor.0 as isize);
+        let font = editor_state(editor).map(|e| e.font).unwrap_or_default();
+        let mut buttons = Vec::new();
+        for (id, label, _) in BUTTONS {
+            let button = CreateWindowExW(
+                Default::default(),
+                windows::core::w!("BUTTON"),
+                &HSTRING::from(label),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                0,
+                0,
+                1,
+                1,
+                Some(toolbar),
+                Some(HMENU(id as *mut c_void)),
+                None,
+                None,
+            )
+            .map_err(|e| format!("无法创建标注工具按钮：{e}"))?;
+            if !font.is_invalid() {
+                SendMessageW(
+                    button,
+                    WM_SETFONT,
+                    Some(WPARAM(font.0 as usize)),
+                    None,
+                );
+            }
+            buttons.push((id, button));
+        }
+        apply_palette_layout(toolbar, dpi, rect.right - rect.left, &buttons);
+        Ok((toolbar, buttons))
+    }
+}
+
+/// Buttons always wrap inside the palette width, even when the selection sits
+/// against a screen edge and the natural one-row width had to be clamped.
+unsafe fn apply_palette_layout(
+    toolbar: HWND,
+    dpi: u32,
+    width: i32,
+    controls: &[(usize, HWND)],
+) {
+    unsafe {
+        let mut client = RECT::default();
+        let _ = GetClientRect(toolbar, &mut client);
+        let width = if client.right > 0 { client.right } else { width };
+        let (buttons, _) = button_layout(width, dpi);
+        for (id, rect) in buttons {
+            if let Some((_, control)) = controls.iter().find(|(key, _)| *key == id) {
+                let _ = MoveWindow(
+                    *control,
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    true,
+                );
+            }
+        }
+    }
+}
+
+/// Shared modal loop for both presentations. `inline` is `Some(selection)` for
+/// the borderless selection-hugging editor and `None` for the legacy centred
+/// editor window (kept for callers that have no screen rectangle).
+fn run_editor(
     owner: HWND,
     width: u32,
     height: u32,
     rgb: &[u8],
+    window: RECT,
+    view: View,
+    work: RECT,
+    dpi: u32,
+    inline: Option<RECT>,
 ) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
     let overlay = Overlay::new(width, height)?;
     if rgb.len() as u64 != u64::from(width) * u64::from(height) * 3 {
@@ -1332,11 +3056,6 @@ pub fn edit(
             windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         );
         register_editor_class()?;
-        let work = monitor_work(owner_rect(owner));
-        let dpi = dpi_for_owner(owner, work);
-        let (client_w, client_h, view) = editor_size(width, height, work, dpi);
-        let left = work.left + ((work.right - work.left) - client_w).max(0) / 2;
-        let top = work.top + ((work.bottom - work.top) - client_h).max(0) / 2;
         let mut result: Option<(u32, u32, Vec<u8>)> = None;
         let result_ptr: *mut Option<(u32, u32, Vec<u8>)> = &mut result;
 
@@ -1356,10 +3075,25 @@ pub fn edit(
             tool: Tool::Rect,
             drag: None,
             edit: HWND::default(),
-            text_anchor: POINT::default(),
+            edit_target: None,
+            edit_origin: POINT::default(),
+            edit_client_origin: POINT::default(),
+            edit_wrap: DEFAULT_TEXT_WRAP,
+            edit_font: HFONT::default(),
+            edit_client_font: 16,
+            edit_brush: HBRUSH::default(),
+            edit_background: COLORREF(0x0020_2020),
+            composing: false,
+            style: TextStyle::default(),
+            selected: None,
+            text_bounds: Vec::new(),
+            text_drag: None,
             buttons: Vec::new(),
             font: editor_font(dpi),
             hint: String::new(),
+            inline: inline.is_some(),
+            selection: inline.unwrap_or_default(),
+            toolbar: HWND::default(),
             result: result_ptr,
         });
         let state_ptr = Box::into_raw(state);
@@ -1370,15 +3104,16 @@ pub fn edit(
                 return Err(error.to_string());
             }
         };
+        let title = windows::core::w!("牧龙截图 · 标注");
         let hwnd = match CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             EDITOR_CLASS,
-            windows::core::w!("牧龙截图 · 标注"),
-            WS_POPUP,
-            left,
-            top,
-            client_w,
-            client_h,
+            title,
+            WS_POPUP | WS_CLIPCHILDREN,
+            window.left,
+            window.top,
+            (window.right - window.left).max(2),
+            (window.bottom - window.top).max(2),
             Some(owner),
             None,
             Some(module.into()),
@@ -1392,41 +3127,65 @@ pub fn edit(
         };
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
 
-        let mut buttons = Vec::new();
-        for (id, label, _) in BUTTONS {
-            let Ok(button) = CreateWindowExW(
-                Default::default(),
-                windows::core::w!("BUTTON"),
-                &HSTRING::from(label),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-                0,
-                0,
-                1,
-                1,
-                Some(hwnd),
-                Some(HMENU(id as *mut c_void)),
-                None,
-                None,
-            ) else {
-                DestroyWindow(hwnd).ok();
-                return Err("无法创建标注工具栏".into());
-            };
-            SendMessageW(
-                button,
-                WM_SETFONT,
-                Some(WPARAM(editor_state(hwnd).map(|e| e.font.0 as usize).unwrap_or(0))),
-                None,
-            );
-            buttons.push((id, button));
+        if let Some(selection) = inline {
+            match create_palette(hwnd, selection, work, dpi) {
+                Ok((toolbar, buttons)) => {
+                    if let Some(e) = editor_state(hwnd) {
+                        e.toolbar = toolbar;
+                        e.buttons = buttons;
+                    }
+                }
+                Err(error) => {
+                    DestroyWindow(hwnd).ok();
+                    return Err(error);
+                }
+            }
+            refresh_tool_buttons(hwnd);
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(Some(hwnd));
+            if let Some(toolbar) = editor_state(hwnd).map(|e| e.toolbar) {
+                if !toolbar.is_invalid() {
+                    let _ = ShowWindow(toolbar, SW_SHOWNOACTIVATE);
+                }
+            }
+        } else {
+            let mut buttons = Vec::new();
+            for (id, label, _) in BUTTONS {
+                let Ok(button) = CreateWindowExW(
+                    Default::default(),
+                    windows::core::w!("BUTTON"),
+                    &HSTRING::from(label),
+                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                    0,
+                    0,
+                    1,
+                    1,
+                    Some(hwnd),
+                    Some(HMENU(id as *mut c_void)),
+                    None,
+                    None,
+                ) else {
+                    DestroyWindow(hwnd).ok();
+                    return Err("无法创建标注工具栏".into());
+                };
+                SendMessageW(
+                    button,
+                    WM_SETFONT,
+                    Some(WPARAM(editor_state(hwnd).map(|e| e.font.0 as usize).unwrap_or(0))),
+                    None,
+                );
+                buttons.push((id, button));
+            }
+            if let Some(e) = editor_state(hwnd) {
+                e.buttons = buttons;
+            }
+            apply_layout(hwnd);
+            refresh_tool_buttons(hwnd);
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(Some(hwnd));
         }
-        if let Some(e) = editor_state(hwnd) {
-            e.buttons = buttons;
-        }
-        apply_layout(hwnd);
-        refresh_tool_buttons(hwnd);
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
-        let _ = SetFocus(Some(hwnd));
 
         let mut msg = MSG::default();
         while IsWindow(Some(hwnd)).as_bool() && GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -1439,6 +3198,96 @@ pub fn edit(
         Ok(result)
     }
 }
+
+/// Opens the modal annotation editor. Returns the flattened pixels only when
+/// the user confirms; cancelling leaves `rgb` and the caller's image untouched.
+/// Runs entirely in memory: no file, clipboard or desktop access.
+pub fn edit(
+    owner: HWND,
+    width: u32,
+    height: u32,
+    rgb: &[u8],
+) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+    unsafe {
+        let _ = windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(
+            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        );
+        let work = monitor_work(owner_rect(owner));
+        let dpi = dpi_for_owner(owner, work);
+        let (client_w, client_h, view) = editor_size(width, height, work, dpi);
+        let left = work.left + ((work.right - work.left) - client_w).max(0) / 2;
+        let top = work.top + ((work.bottom - work.top) - client_h).max(0) / 2;
+        run_editor(
+            owner,
+            width,
+            height,
+            rgb,
+            RECT {
+                left,
+                top,
+                right: left + client_w,
+                bottom: top + client_h,
+            },
+            view,
+            work,
+            dpi,
+            None,
+        )
+    }
+}
+
+/// In-place variant used by the screenshot selection toolbar: a borderless
+/// window sits exactly on the frozen selection (scaled only if the pixels
+/// exceed the monitor) and the palette floats just outside it. Edge-clamping,
+/// negative virtual-screen origins and per-monitor DPI are all resolved from
+/// `selection`, so no second centred, titled editor window is involved.
+pub fn edit_in_place(
+    owner: HWND,
+    selection: RECT,
+    width: u32,
+    height: u32,
+    rgb: &[u8],
+) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+    unsafe {
+        let _ = windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(
+            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        );
+        let work = monitor_work(selection);
+        let dpi = dpi_for_rect(selection, work);
+        let (window, view) = inline_geometry(width, height, selection, work);
+        run_editor(
+            owner,
+            width,
+            height,
+            rgb,
+            window,
+            view,
+            work,
+            dpi,
+            Some(selection),
+        )
+    }
+}
+
+fn dpi_for_rect(rect: RECT, work: RECT) -> u32 {
+    unsafe {
+        let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+        let (mut dx, mut dy) = (96u32, 96u32);
+        if windows::Win32::UI::HiDpi::GetDpiForMonitor(
+            monitor,
+            windows::Win32::UI::HiDpi::MDT_EFFECTIVE_DPI,
+            &mut dx,
+            &mut dy,
+        )
+        .is_ok()
+        {
+            return dx.clamp(96, 768);
+        }
+        let _ = work;
+        96
+    }
+}
+
 
 fn owner_rect(owner: HWND) -> RECT {
     let mut rect = RECT {
@@ -1781,6 +3630,93 @@ mod tests {
     }
 
     #[test]
+    fn drag_invalidation_covers_old_and_new_previews_without_repainting_everything() {
+        let view = View {
+            left: 20,
+            top: 30,
+            scale: 1.0,
+            width: 400,
+            height: 300,
+        };
+        let old = drag_preview_rect(&view, POINT { x: 50, y: 60 }, POINT { x: 80, y: 90 }, 96);
+        let new = drag_preview_rect(&view, POINT { x: 120, y: 140 }, POINT { x: 160, y: 180 }, 96);
+        let dirty = union_rect(old, new);
+        for rect in [old, new] {
+            assert!(dirty.left <= rect.left && dirty.top <= rect.top);
+            assert!(dirty.right >= rect.right && dirty.bottom >= rect.bottom);
+        }
+        assert!(
+            dirty.right - dirty.left < 220,
+            "the update region stays around the two previews"
+        );
+        let outside = drag_preview_rect(
+            &view,
+            POINT {
+                x: -10_000,
+                y: -10_000,
+            },
+            POINT {
+                x: 10_000,
+                y: 10_000,
+            },
+            96,
+        );
+        assert_eq!(outside.left, 15);
+        assert_eq!(outside.top, 25);
+        assert_eq!(outside.right, 20 + 399 + 5);
+        assert_eq!(outside.bottom, 30 + 299 + 5);
+    }
+
+    #[test]
+    fn offscreen_composition_blits_the_snapshot_to_a_synthetic_dib() {
+        // Memory DC + DIB section only: no window, screen capture or clipboard.
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            assert!(!dc.is_invalid());
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: 8,
+                    biHeight: -8,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let bitmap =
+                CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)
+                    .expect("synthetic composition target");
+            assert!(!bits.is_null());
+            let old = SelectObject(dc, bitmap.into());
+            let rgb = [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255];
+            let dib = build_dib(2, 2, &rgb);
+            let view = View {
+                left: 3,
+                top: 2,
+                scale: 1.0,
+                width: 2,
+                height: 2,
+            };
+            blit_image(dc, &view, 2, 2, &dib);
+            let pixels = std::slice::from_raw_parts(bits as *const u8, 8 * 8 * 4);
+            let pixel = |x: usize, y: usize| {
+                let i = (y * 8 + x) * 4;
+                [pixels[i], pixels[i + 1], pixels[i + 2]]
+            };
+            assert_eq!(pixel(3, 2), [0, 0, 255], "red source becomes BGR in the DIB");
+            assert_eq!(pixel(4, 2), [0, 255, 0]);
+            assert_eq!(pixel(3, 3), [255, 0, 0]);
+            assert_eq!(pixel(7, 7), [0, 0, 0], "outside the image stays untouched");
+            SelectObject(dc, old);
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(dc);
+        }
+    }
+
+    #[test]
     fn editor_window_class_creates_a_hidden_sized_window() {
         // Synthetic window only: it is never shown, painted, or focused.
         unsafe {
@@ -1806,6 +3742,94 @@ mod tests {
             assert_eq!((client.right, client.bottom), (400, 300));
             let _ = DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn inline_editor_hugs_selection_on_negative_coordinate_work_area() {
+        let selection = RECT {
+            left: -1700,
+            top: 120,
+            right: -1300,
+            bottom: 420,
+        };
+        let work = RECT {
+            left: -1920,
+            top: 0,
+            right: -960,
+            bottom: 1040,
+        };
+        let (window, view) = inline_geometry(400, 300, selection, work);
+        assert_eq!(
+            window,
+            RECT {
+                left: -1700,
+                top: 120,
+                right: -1300,
+                bottom: 420
+            }
+        );
+        assert_eq!(view.scale, 1.0);
+        assert_eq!((view.left, view.top), (0, 0));
+        assert_eq!(view.display(), (400, 300));
+    }
+
+    #[test]
+    fn inline_editor_scales_oversized_pixels_back_into_the_work_area() {
+        let selection = RECT {
+            left: -500,
+            top: -200,
+            right: 1500,
+            bottom: 1200,
+        };
+        let work = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        let (window, view) = inline_geometry(2000, 1400, selection, work);
+        assert!(window.left >= work.left && window.right <= work.right);
+        assert!(window.top >= work.top && window.bottom <= work.bottom);
+        assert!(view.scale < 1.0);
+        assert_eq!(
+            view.display(),
+            (window.right - window.left, window.bottom - window.top)
+        );
+    }
+
+    #[test]
+    fn floating_palette_prefers_outside_the_selection_and_never_leaves_work() {
+        let work = RECT {
+            left: -1920,
+            top: 0,
+            right: -960,
+            bottom: 1040,
+        };
+        let selection = RECT {
+            left: -1900,
+            top: 300,
+            right: -1000,
+            bottom: 700,
+        };
+        let (above, _) = toolbar_geometry(selection, work, 96);
+        assert_eq!(above.bottom + 8, selection.top);
+        assert_eq!(above.left, selection.left);
+        assert!(above.left >= work.left && above.right <= work.right);
+
+        // No room above: the palette moves below instead of covering the pixels.
+        let high = RECT {
+            left: -1900,
+            top: 2,
+            right: -1000,
+            bottom: 400,
+        };
+        let (below, _) = toolbar_geometry(high, work, 96);
+        assert_eq!(below.top, high.bottom + 8);
+
+        // Selection filling the work area: still fully inside the monitor.
+        let (inside, _) = toolbar_geometry(work, work, 192);
+        assert!(inside.left >= work.left && inside.right <= work.right);
+        assert!(inside.top >= work.top && inside.bottom <= work.bottom);
     }
 
     #[test]
@@ -1860,5 +3884,303 @@ mod tests {
                 assert!(view.scale <= 1.0 && view.scale >= MIN_SCALE);
             }
         }
+    }
+
+    struct CapturingMask {
+        width: u32,
+        height: u32,
+        seen: Vec<(String, TextStyle, u32)>,
+    }
+
+    impl CapturingMask {
+        fn new(width: u32, height: u32) -> Self {
+            Self {
+                width,
+                height,
+                seen: Vec::new(),
+            }
+        }
+    }
+
+    impl TextRasterizer for CapturingMask {
+        fn rasterize(&mut self, _text: &str, _max_width: u32) -> Option<TextMask> {
+            Some(TextMask {
+                width: self.width,
+                height: self.height,
+                alpha: vec![255; (self.width * self.height) as usize],
+            })
+        }
+
+        fn rasterize_styled(
+            &mut self,
+            text: &str,
+            style: &TextStyle,
+            max_width: u32,
+        ) -> Option<TextMask> {
+            self.seen.push((text.to_string(), style.clone(), max_width));
+            self.rasterize(text, max_width)
+        }
+    }
+
+    #[test]
+    fn styled_multiline_text_uses_wrap_colour_and_reports_exact_bounds() {
+        let mut model = overlay(80, 40);
+        let style = TextStyle {
+            font_px: 40,
+            color: [1, 2, 3],
+            wrap: 30,
+        };
+        let index = model
+            .push_text(POINT { x: 5, y: 4 }, "一行\n第二行", &style)
+            .unwrap();
+        assert_eq!(index, 0);
+        assert_eq!(model.style(index), Some(style.clone()));
+
+        let base = vec![200u8; 80 * 40 * 3];
+        let mut raster = CapturingMask::new(20, 6);
+        let composed = model.compose(&base, &mut raster, None).unwrap();
+        assert_eq!(raster.seen.len(), 1);
+        assert_eq!(raster.seen[0].0, "一行\n第二行");
+        assert_eq!(raster.seen[0].1, style);
+        assert_eq!(raster.seen[0].2, 30, "wrap width reaches the rasterizer");
+        assert_eq!(pixel(&composed.rgb, 80, 5, 4), [1, 2, 3]);
+        assert_eq!(
+            composed.text_bounds[index],
+            Some(RECT {
+                left: 5,
+                top: 4,
+                right: 25,
+                bottom: 10
+            })
+        );
+        assert_eq!(
+            model.hit_test(POINT { x: 5, y: 4 }, &composed.text_bounds),
+            Some(index)
+        );
+        assert_eq!(
+            model.hit_test(POINT { x: 4, y: 4 }, &composed.text_bounds),
+            None
+        );
+
+        // An item being edited in place is omitted from both pixels and bounds.
+        let mut hidden_raster = CapturingMask::new(20, 6);
+        let hidden = model
+            .compose(&base, &mut hidden_raster, Some(index))
+            .unwrap();
+        assert_eq!(hidden.text_bounds, vec![None]);
+        assert_eq!(hidden.rgb, base);
+        assert!(hidden_raster.seen.is_empty());
+    }
+
+    #[test]
+    fn wrap_is_clamped_and_bounds_shrink_with_the_right_handle() {
+        let mut model = overlay(80, 40);
+        let index = model
+            .push_text(
+                POINT { x: 10, y: 10 },
+                "wrap me",
+                &TextStyle {
+                    wrap: 30,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        model.set_text_wrap(index, 500).unwrap();
+        assert_eq!(model.style(index).unwrap().wrap, 80);
+        model.set_text_wrap(index, 24).unwrap();
+        let base = vec![0u8; 80 * 40 * 3];
+        let mut raster = CapturingMask::new(24, 5);
+        let _ = model.compose(&base, &mut raster, None).unwrap();
+        assert_eq!(raster.seen[0].2, 24);
+        // The reported drawn rectangle is what the handle is anchored to.
+        let bounds = model
+            .compose(&base, &mut CapturingMask::new(24, 5), None)
+            .unwrap()
+            .text_bounds[index]
+            .unwrap();
+        assert_eq!((bounds.left, bounds.right), (10, 34));
+    }
+
+    #[test]
+    fn move_wrap_style_replace_delete_and_gestures_share_undo_history() {
+        let mut model = overlay(100, 60);
+        let a = model
+            .push_text(
+                POINT { x: 10, y: 10 },
+                "hello",
+                &TextStyle {
+                    wrap: 40,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let b = model
+            .push_text(POINT { x: 20, y: 20 }, "world", &TextStyle::default())
+            .unwrap();
+        model.move_to(a, POINT { x: 30, y: 12 }).unwrap();
+        model.set_text_wrap(a, 50).unwrap();
+        model.set_text_style(a, 48, [9, 8, 7]).unwrap();
+        model.replace_text(a, "hello\nagain").unwrap();
+        assert!(model.remove(b));
+        assert_eq!(model.len(), 1);
+        assert_eq!(model.annotation(a).unwrap().start, POINT { x: 30, y: 12 });
+        assert_eq!(model.annotation(a).unwrap().text, "hello\nagain");
+        assert_eq!(model.style(a).unwrap().wrap, 50);
+        assert_eq!(model.style(a).unwrap().font_px, 48);
+        assert_eq!(model.style(a).unwrap().color, [9, 8, 7]);
+
+        assert!(model.undo(), "delete");
+        assert_eq!(model.len(), 2);
+        assert!(model.undo(), "text replacement");
+        assert_eq!(model.annotation(a).unwrap().text, "hello");
+        assert!(model.undo(), "style");
+        assert_eq!(model.style(a).unwrap().font_px, TEXT_FONT_PX);
+        assert_eq!(model.style(a).unwrap().color, [220, 32, 32]);
+        assert!(model.undo(), "wrap");
+        assert_eq!(model.style(a).unwrap().wrap, 40);
+        assert!(model.undo(), "move");
+        assert_eq!(model.annotation(a).unwrap().start, POINT { x: 10, y: 10 });
+        assert!(model.undo(), "second item");
+        assert_eq!(model.len(), 1);
+        assert!(model.undo(), "first item");
+        assert!(model.is_empty());
+        assert!(!model.undo());
+
+        // One mouse gesture records one snapshot even across move+resize.
+        let mut model = overlay(100, 60);
+        let index = model
+            .push_text(
+                POINT { x: 5, y: 6 },
+                "drag",
+                &TextStyle {
+                    wrap: 60,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(model.begin_gesture());
+        model.move_to_raw(index, POINT { x: 40, y: 30 });
+        model.set_wrap_raw(index, 20);
+        model.end_gesture();
+        assert_eq!(model.annotation(index).unwrap().start, POINT { x: 40, y: 30 });
+        assert!(model.undo());
+        assert_eq!(model.annotation(index).unwrap().start, POINT { x: 5, y: 6 });
+        assert_eq!(model.style(index).unwrap().wrap, 60);
+        assert!(model.undo(), "the push itself is still one step");
+        assert!(model.is_empty());
+
+        // A gesture with no change collapses instead of adding an empty step.
+        let mut model = overlay(40, 40);
+        model
+            .push_text(POINT { x: 2, y: 2 }, "same", &TextStyle::default())
+            .unwrap();
+        assert!(model.begin_gesture());
+        model.end_gesture();
+        assert!(model.undo());
+        assert!(model.is_empty());
+    }
+
+    #[test]
+    fn handle_is_anchored_to_the_soft_wrap_edge_not_the_longest_glyph() {
+        let view = View {
+            left: 10,
+            top: 20,
+            scale: 1.0,
+            width: 100,
+            height: 100,
+        };
+        let bounds = RECT {
+            left: 10,
+            top: 30,
+            right: 50,
+            bottom: 50,
+        };
+        let handle = text_handle_rect(&view, bounds, 60, 96);
+        assert!(handle.left > 49, "handle sits at the wrap edge, not the text edge");
+        assert!(handle.left <= 69 && 69 < handle.right);
+        assert!(handle.top <= 60 && 60 < handle.bottom);
+
+        let scaled = View {
+            scale: 0.5,
+            ..view
+        };
+        let handle = text_handle_rect(&scaled, bounds, 60, 96);
+        let expected = scaled.to_client(POINT { x: 59, y: 40 });
+        assert!(handle.left <= expected.x && expected.x < handle.right);
+        assert!(handle.top <= expected.y && expected.y < handle.bottom);
+    }
+
+    #[test]
+    fn preview_texture_crops_and_resamples_at_the_edit_origin() {
+        let (w, h) = (4u32, 3u32);
+        let mut preview = vec![0u8; (w * h * 3) as usize];
+        for y in 0..h as i32 {
+            for x in 0..w as i32 {
+                let i = (y as usize * w as usize + x as usize) * 3;
+                preview[i] = (x * 10) as u8;
+                preview[i + 1] = (y * 10) as u8;
+                preview[i + 2] = 100;
+            }
+        }
+        // 1:1 crop starting exactly at the edit origin, BGRA top-down.
+        let out = preview_texture(&preview, w, h, POINT { x: 1, y: 1 }, 1.0, 2, 2).unwrap();
+        assert_eq!(&out[0..4], &[100, 10, 10, 255]);
+        assert_eq!(&out[4..8], &[100, 10, 20, 255]);
+        assert_eq!(&out[8..12], &[100, 20, 10, 255]);
+        assert_eq!(&out[12..16], &[100, 20, 20, 255]);
+
+        // A zoomed-out view samples origin + floor(client / scale); the last
+        // sample clamps to the image edge instead of reading past it.
+        let scaled = preview_texture(&preview, w, h, POINT { x: 0, y: 0 }, 0.5, 3, 2).unwrap();
+        assert_eq!(&scaled[0..4], &[100, 0, 0, 255]);
+        assert_eq!(&scaled[4..8], &[100, 0, 20, 255]);
+        assert_eq!(&scaled[8..12], &[100, 0, 30, 255]);
+        assert_eq!(&scaled[12..16], &[100, 20, 0, 255]);
+
+        // A box partly outside the image clamps instead of panicking.
+        let clamped = preview_texture(&preview, w, h, POINT { x: 99, y: 99 }, 1.0, 2, 2).unwrap();
+        assert_eq!(&clamped[0..3], &[100, 20, 30]);
+        assert!(preview_texture(&preview, w, h, POINT { x: 0, y: 0 }, 0.0, 2, 2).is_none());
+        assert!(preview_texture(&preview, w, h, POINT { x: 0, y: 0 }, 1.0, 0, 2).is_none());
+        assert!(preview_texture(&[], w, h, POINT { x: 0, y: 0 }, 1.0, 2, 2).is_none());
+    }
+
+    #[test]
+    fn pattern_brush_for_the_edit_backdrop_is_created_and_released() {
+        // Off-screen GDI only: a DIB section becomes a pattern brush and is
+        // released again, so the backdrop path never depends on the screen.
+        unsafe {
+            let pixels = vec![17u8; 24 * 8 * 4];
+            let brush = texture_brush_from_bgra(&pixels, 24, 8).expect("pattern brush");
+            assert!(!brush.is_invalid());
+            let _ = DeleteObject(brush.into());
+            assert!(texture_brush_from_bgra(&pixels, 0, 8).is_none());
+            assert!(texture_brush_from_bgra(&pixels[..10], 24, 8).is_none());
+        }
+    }
+
+    #[test]
+    fn gdi_rasterizer_honours_newlines_wrap_and_font_size() {
+        let mut gdi = GdiText;
+        let small = TextStyle {
+            font_px: 20,
+            ..Default::default()
+        };
+        let one = gdi.rasterize_styled("one", &small, 200).expect("one line");
+        let two = gdi
+            .rasterize_styled("one\ntwo", &small, 200)
+            .expect("two lines");
+        assert!(two.height > one.height, "explicit newline adds a line");
+        let wrapped = gdi
+            .rasterize_styled("aaaa aaaa aaaa aaaa", &small, 40)
+            .expect("wrapped");
+        assert!(wrapped.height > one.height, "soft wrap adds a line");
+        assert!(wrapped.width <= 40);
+        let large = TextStyle {
+            font_px: 40,
+            ..Default::default()
+        };
+        let big = gdi.rasterize_styled("one", &large, 200).expect("large");
+        assert!(big.height > one.height, "font size changes the mask");
     }
 }

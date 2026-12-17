@@ -20,7 +20,11 @@ pub const SCREENSHOT_HOTKEY: &str = "ScreenshotHotkey";
 pub const HOTKEY_CTRL: u32 = 0x100;
 pub const HOTKEY_SHIFT: u32 = 0x200;
 pub const HOTKEY_ALT: u32 = 0x400;
-pub const DEFAULT_SCREENSHOT_HOTKEY: u32 = HOTKEY_ALT | b'A' as u32;
+/// Ctrl+Shift+F2. The previous Alt+A default collided with WeChat.
+pub const DEFAULT_SCREENSHOT_HOTKEY: u32 = HOTKEY_CTRL | HOTKEY_SHIFT | 0x71;
+/// Saved Alt+A from older versions; treated as the default so the collision
+/// does not survive an upgrade. Other custom combinations are preserved.
+pub const LEGACY_SCREENSHOT_HOTKEY: u32 = HOTKEY_ALT | b'A' as u32;
 const AI_ENABLE: &str = "AiEnable";
 /// Keep the model on the CPU even when a GPU backend is installed.
 pub const CPU_ONLY: &str = "AiCpuOnly";
@@ -168,10 +172,16 @@ pub fn vision_projector_path() -> Option<PathBuf> {
     read_string(VISION_PROJECTOR_PATH).map(PathBuf::from)
 }
 
-/// Configured process-global screenshot hotkey, defaulting to Alt+A.
+/// Configured process-global screenshot hotkey, defaulting to Ctrl+Shift+F2.
+/// Missing, malformed, and the legacy Alt+A default all resolve to the new
+/// default; any other valid custom combination is kept.
 pub fn screenshot_hotkey() -> u32 {
-    read_dword(SCREENSHOT_HOTKEY)
-        .filter(|&key| valid_global_hotkey(key))
+    resolve_screenshot_hotkey(read_dword(SCREENSHOT_HOTKEY))
+}
+
+fn resolve_screenshot_hotkey(stored: Option<u32>) -> u32 {
+    stored
+        .filter(|&key| valid_global_hotkey(key) && key != LEGACY_SCREENSHOT_HOTKEY)
         .unwrap_or(DEFAULT_SCREENSHOT_HOTKEY)
 }
 
@@ -179,7 +189,7 @@ fn valid_global_hotkey(key: u32) -> bool {
     let vk = key & 0xff;
     key & !0x7ff == 0
         && key & (HOTKEY_CTRL | HOTKEY_SHIFT | HOTKEY_ALT) != 0
-        && (matches!(vk, 0x30..=0x39) || matches!(vk, 0x41..=0x5a))
+        && (matches!(vk, 0x30..=0x39) || matches!(vk, 0x41..=0x5a) || matches!(vk, 0x70..=0x87))
 }
 
 #[cfg(test)]
@@ -205,6 +215,33 @@ mod tests {
             parse_idle_seconds(None),
             Some(Duration::from_secs(DEFAULT_IDLE_SECONDS as u64))
         );
+    }
+
+    #[test]
+    fn screenshot_hotkey_resolves_default_legacy_and_custom_values() {
+        assert_eq!(
+            DEFAULT_SCREENSHOT_HOTKEY,
+            HOTKEY_CTRL | HOTKEY_SHIFT | 0x71
+        );
+        assert_eq!(resolve_screenshot_hotkey(None), DEFAULT_SCREENSHOT_HOTKEY);
+        assert_eq!(
+            resolve_screenshot_hotkey(Some(LEGACY_SCREENSHOT_HOTKEY)),
+            DEFAULT_SCREENSHOT_HOTKEY
+        );
+        for custom in [
+            HOTKEY_CTRL | HOTKEY_SHIFT | b'J' as u32,
+            HOTKEY_CTRL | HOTKEY_ALT | b'A' as u32,
+            HOTKEY_ALT | 0x7b,
+        ] {
+            assert_eq!(resolve_screenshot_hotkey(Some(custom)), custom);
+        }
+        assert_eq!(
+            resolve_screenshot_hotkey(Some(HOTKEY_CTRL | 0x01)),
+            DEFAULT_SCREENSHOT_HOTKEY
+        );
+        assert!(valid_global_hotkey(HOTKEY_CTRL | 0x70));
+        assert!(valid_global_hotkey(HOTKEY_CTRL | 0x87));
+        assert!(!valid_global_hotkey(HOTKEY_CTRL | 0x88));
     }
 
     #[test]

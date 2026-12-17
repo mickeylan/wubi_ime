@@ -1,17 +1,24 @@
-//! Selection translation for browser pages and foreground terminals.
+//! Selection translation for browser pages, chat message bodies and foreground
+//! terminals.
 //!
 //! TSF only sees a browser's editable controls, not the page selection, so this
 //! watcher uses UI Automation from the AI process instead. It runs on its own
-//! COM apartment with a message loop, checks the foreground document or
-//! focused terminal, and reads no selected text until the user clicks the
-//! button. Before that click only the selection's range identity and screen
-//! rectangle are inspected. After it, the same document, foreground window and
-//! selection endpoints must still match before a bounded `GetText` feeds the
-//! local model. Nothing is logged or persisted, no keys are simulated, and the
-//! clipboard is written only when the user clicks copy.
+//! COM apartment with a message loop, checks the foreground document, chat
+//! message or focused terminal, and reads no selected text until the user
+//! clicks the button. Before that click only the selection's range identity and
+//! screen rectangle are inspected. After it, the same document, foreground
+//! window and selection endpoints must still match before a bounded `GetText`
+//! feeds the local model. WeChat's built-in browser runs in its own renderer
+//! process, so that path is accepted only while the renderer window is owned by
+//! a WeChat main window. Nothing is logged or persisted, no keys are simulated,
+//! and the clipboard is written only when the user clicks copy. A WeChat message
+//! the user copied by hand is offered through that same clipboard path; its
+//! owner window, process and sequence number are re-checked after the click
+//! before a bounded read, and no key is ever simulated.
 
 use crate::ai_panel::{Action, Mode, Panel};
 use crate::settings;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -25,7 +32,8 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardOwner, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -41,9 +49,11 @@ use windows::Win32::System::Threading::{
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
-    IUIAutomationTextRange, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
-    TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
-    UIA_EditControlTypeId, UIA_TextPatternId,
+    IUIAutomationTextRange, IUIAutomationTreeWalker, TextPatternRangeEndpoint_End,
+    TextPatternRangeEndpoint_Start, TreeScope_Descendants, UIA_ControlTypePropertyId,
+    UIA_CustomControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    UIA_GroupControlTypeId, UIA_PaneControlTypeId, UIA_TextControlTypeId, UIA_TextPatternId,
+    UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
@@ -54,12 +64,13 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
-    KillTimer, LoadIconW, LoadImageW, PostMessageW, RegisterClassExW, RegisterWindowMessageW,
-    SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage, IDI_APPLICATION, IMAGE_ICON,
-    LR_DEFAULTSIZE, LR_LOADFROMFILE, MB_ICONWARNING, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_HOTKEY,
-    WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_POPUP,
+    DispatchMessageW, GetAncestor, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetWindowThreadProcessId, KillTimer, LoadIconW, LoadImageW, PostMessageW, RegisterClassExW,
+    RegisterWindowMessageW, SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage,
+    WindowFromPoint, GA_ROOT, GA_ROOTOWNER, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTSIZE, LR_LOADFROMFILE,
+    MB_ICONWARNING, MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON,
+    WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_CONTEXTMENU, WM_HOTKEY, WM_NULL, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSEXW, WS_POPUP,
 };
 use wubi_ai_proto::{ErrorCode, Request, Response, Target, MAX_TEXT};
 
@@ -88,6 +99,20 @@ const CF_UNICODETEXT: u32 = 13;
 /// Never ask UIA for more than one character beyond the protocol limit, so an
 /// oversized selection is refused without materialising all of it.
 const MAX_UIA_TEXT: i32 = MAX_TEXT as i32 + 1;
+/// WeChat 4.2's self-drawn main window answers point queries with only its root
+/// Window, so the fallback walks the RawView instead. The walk is bounded in
+/// depth, node count and frequency so a 400 ms probe never turns into an
+/// unbounded traversal of the chat window.
+const RAW_MAX_DEPTH: usize = 8;
+const RAW_MAX_NODES: usize = 200;
+const RAW_RETRY: Duration = Duration::from_millis(1000);
+/// A selection rectangle may be painted this far from the cursor and still be
+/// the text the user selected under it.
+const RAW_POINT_RADIUS: i32 = 2;
+/// How long a manual copy made in the foreground WeChat main window is offered
+/// for translation. Before the click only the clipboard owner, process, format
+/// and sequence number are inspected, so an old or replaced copy expires.
+const WECHAT_COPY_TTL: Duration = Duration::from_secs(8);
 
 /// Browser executables whose page selection we may translate. The name is
 /// matched case-insensitively against the foreground window's image.
@@ -101,6 +126,31 @@ const BROWSER_EXES: &[&str] = &[
     "vivaldi.exe",
     "chromium.exe",
 ];
+
+/// Chat applications whose message-body selection we may translate. WeChat 4.x
+/// ships as Weixin.exe, older builds as WeChat.exe; Feishu and its international
+/// Lark build are Chromium/Electron apps. A chat message body may be a native
+/// Text control, a Chromium Document, or a self-drawn Pane, so the selection is
+/// anchored to the element under the mouse instead of a fixed document role.
+const CHAT_EXES: &[&str] = &["wechat.exe", "weixin.exe", "feishu.exe", "lark.exe"];
+
+/// WeChat's proprietary renderer images. They are never treated as general
+/// browsers or chat apps: a page selection is accepted only while the renderer
+/// window is owned by a WeChat main window, or while the provider is
+/// hit-tested inside a WeChat main window (see `chat_provider_ok`).
+const WECHAT_MAIN_EXES: &[&str] = &["wechat.exe", "weixin.exe"];
+const WECHAT_RENDERER_EXES: &[&str] = &["wechatappex.exe", "weixinappex.exe"];
+
+/// Which selection path the foreground window uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetKind {
+    Browser,
+    Chat,
+    Terminal,
+    /// A page rendered by WeChat's own browser process (`WeChatAppEx.exe` /
+    /// `WeixinAppEx.exe`), proved to be owned by a WeChat main window.
+    WeChatBrowser,
+}
 
 /// What UI Automation reports about the document, before any page text is read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,19 +180,78 @@ fn focus_allowed(facts: FocusFacts) -> bool {
         && facts.is_password != Some(true)
 }
 
-/// The pre-click selection: the page document, one text range and its screen
-/// rectangle. No page text is stored here.
+/// The element under the mouse that owns a chat window's text selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChatFacts {
+    /// The element belongs to the chat app (main image or a same-image helper).
+    same_app: bool,
+    control_type: i32,
+    is_password: Option<bool>,
+}
+
+/// Chat message bodies are not one fixed role: WeChat exposes native Text
+/// controls, Feishu/Lark expose Chromium Documents, and some builds draw their
+/// own Pane/Group/Custom subtrees that still provide TextPattern.
+fn chat_control_allowed(control_type: i32) -> bool {
+    [
+        UIA_DocumentControlTypeId.0,
+        UIA_TextControlTypeId.0,
+        UIA_PaneControlTypeId.0,
+        UIA_GroupControlTypeId.0,
+        UIA_CustomControlTypeId.0,
+    ]
+    .contains(&control_type)
+}
+
+/// Fail closed on editable or password providers. There is no positive text
+/// content check here; the caller must also prove the element was hit-tested
+/// under the mouse inside the foreground chat window.
+fn chat_source_allowed(facts: ChatFacts) -> bool {
+    facts.same_app && facts.is_password != Some(true) && chat_control_allowed(facts.control_type)
+}
+
+/// Whether two screen rectangles share any pixel. Empty or inverted rectangles
+/// never intersect, which is the conservative answer for a failed query.
+fn rect_intersects(first: &RECT, second: &RECT) -> bool {
+    first.left < second.right
+        && second.left < first.right
+        && first.top < second.bottom
+        && second.top < first.bottom
+}
+
+/// The pre-click selection: the page document or chat text provider, one text
+/// range and its screen rectangle. No page text is stored here.
 #[derive(Clone)]
 struct BrowserSelection {
     window: HWND,
+    kind: TargetKind,
     source: SelectionSource,
     anchor: RECT,
+    /// The WeChat main window that owns a WeChat renderer window. It must be
+    /// re-derived and unchanged before the clicked selection can be read.
+    owner: Option<(HWND, u32)>,
+    /// The original cursor point of a RawView-found WeChat chat selection. The
+    /// pointer has usually moved onto the button by the time the text is read,
+    /// so the same point must be reused to re-verify the selection.
+    raw: Option<POINT>,
+}
+
+/// One manual copy observed in the foreground WeChat main window. The clipboard
+/// owner window, its process and the sequence number are captured before any
+/// text is read, and all three must still match when the button is clicked.
+#[derive(Clone)]
+struct CopyTicket {
+    owner: HWND,
+    pid: u32,
+    seq: u32,
+    since: std::time::Instant,
 }
 
 #[derive(Clone)]
 enum SelectionSource {
     Range(IUIAutomationElement, IUIAutomationTextRange),
     Copied(u32, std::time::Instant),
+    WeChatCopy(CopyTicket),
 }
 
 /// Confirmation after the click: still foreground, same document, same range,
@@ -168,6 +277,95 @@ fn is_browser_exe(path: &str) -> bool {
     BROWSER_EXES
         .iter()
         .any(|known| name.eq_ignore_ascii_case(known))
+}
+
+/// Whether an executable image basename is one of the chat apps we watch.
+fn is_chat_exe(path: &str) -> bool {
+    let name = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    CHAT_EXES
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known))
+}
+
+fn exe_name(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+/// Weixin.exe (4.x) or WeChat.exe (older builds), matched by basename.
+fn is_wechat_main_exe(path: &str) -> bool {
+    let name = exe_name(path);
+    WECHAT_MAIN_EXES
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known))
+}
+
+/// WeChat's own embedded-browser renderer. This image is never accepted on its
+/// own; it only counts when a WeChat main window is proven to own the renderer.
+fn is_wechat_renderer_exe(path: &str) -> bool {
+    let name = exe_name(path);
+    WECHAT_RENDERER_EXES
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known))
+}
+
+/// Which accessibility providers may describe text inside a chat window. Every
+/// chat app may use its own main image or a helper running the exact same
+/// image. A WeChat main window may additionally host WeChat's proprietary
+/// renderer, which is how WeChat's built-in browser exposes page text.
+fn wechat_provider_allowed(main_path: &str, provider_path: &str) -> bool {
+    provider_path.eq_ignore_ascii_case(main_path)
+        || (is_wechat_main_exe(main_path) && is_wechat_renderer_exe(provider_path))
+}
+
+fn chat_provider_ok(main_path: &str, main_pid: u32, element_pid: u32) -> bool {
+    chat_pid_ok(main_path, main_pid, element_pid)
+        || (element_pid != 0
+            && process_image(element_pid)
+                .is_some_and(|path| wechat_provider_allowed(main_path, &path)))
+}
+
+/// Chat renderers (Chromium/Electron) may expose accessibility from a helper
+/// process, so accept the main image or exactly the same executable path.
+fn chat_pid_ok(main_path: &str, main_pid: u32, element_pid: u32) -> bool {
+    element_pid != 0
+        && (element_pid == main_pid
+            || process_image(element_pid)
+                .is_some_and(|path| path.eq_ignore_ascii_case(main_path)))
+}
+
+/// Bind standalone AppEx pages to the foreground renderer itself. An owned
+/// page must instead have a verified WeChat main window as root owner.
+fn wechat_renderer_main(window: HWND, renderer_pid: u32) -> Option<(HWND, u32)> {
+    if renderer_pid == 0 || renderer_pid == unsafe { GetCurrentProcessId() } {
+        return None;
+    }
+    if !process_image(renderer_pid).is_some_and(|path| is_wechat_renderer_exe(&path)) {
+        return None;
+    }
+    unsafe {
+        if GetAncestor(window, GA_ROOT) != window {
+            return None;
+        }
+        let owner = GetAncestor(window, GA_ROOTOWNER);
+        if owner == window && GetForegroundWindow() == window {
+            let mut actual = 0;
+            GetWindowThreadProcessId(window, Some(&mut actual));
+            return (actual == renderer_pid).then_some((window, renderer_pid));
+        }
+        if owner.is_invalid() || owner == window || GetAncestor(owner, GA_ROOT) != owner {
+            return None;
+        }
+        let mut main_pid = 0u32;
+        GetWindowThreadProcessId(owner, Some(&mut main_pid));
+        if main_pid == 0 || main_pid == renderer_pid || main_pid == GetCurrentProcessId() {
+            return None;
+        }
+        let main_path = process_image(main_pid)?;
+        if !is_wechat_main_exe(&main_path) {
+            return None;
+        }
+        Some((owner, main_pid))
+    }
 }
 
 /// Reloaded for every newly detected selection so settings changes are visible
@@ -207,6 +405,8 @@ struct Watcher {
     job: Option<Job>,
     commands: Vec<(String, String)>,
     last_terminal: Option<(HWND, u32)>,
+    last_wechat: Option<(HWND, u32)>,
+    raw_probe: Option<std::time::Instant>,
 }
 
 impl Watcher {
@@ -216,6 +416,7 @@ impl Watcher {
         // alone, and the watcher resumes when the game is gone.
         if crate::fullscreen::suppress() {
             self.last_terminal = None;
+            self.last_wechat = None;
             if matches!(self.panel.mode(), None | Some(Mode::Button)) {
                 self.dismiss();
             }
@@ -223,6 +424,7 @@ impl Watcher {
         }
         if !settings::enabled() {
             self.last_terminal = None;
+            self.last_wechat = None;
             self.dismiss();
             return;
         }
@@ -231,10 +433,11 @@ impl Watcher {
             Some(Mode::Busy | Mode::Result | Mode::CopyResult)
         ) {
             self.last_terminal = None;
+            self.last_wechat = None;
             let keep = self
                 .selection
                 .as_ref()
-                .is_some_and(|selection| still_selected(&self.uia, selection));
+                .is_some_and(|selection| result_current(&self.uia, selection));
             if !keep {
                 self.dismiss();
             }
@@ -246,16 +449,23 @@ impl Watcher {
         };
         let unchanged = self.selection.as_ref().is_some_and(|old| {
             old.window == found.window
+                && old.kind == found.kind
+                && old.owner == found.owner
+                && old.raw == found.raw
                 && old.anchor == found.anchor
                 && match (&old.source, &found.source) {
                     (SelectionSource::Range(a, _), SelectionSource::Range(b, _)) => same_document(&self.uia, a, b),
                     (SelectionSource::Copied(a, _), SelectionSource::Copied(b, _)) => a == b,
+                    (SelectionSource::WeChatCopy(a), SelectionSource::WeChatCopy(b)) => same_copy(a, b),
                     _ => false,
                 }
         });
         self.selection = Some(found.clone());
         if !unchanged {
-            if matches!(found.source, SelectionSource::Copied(..)) {
+            if matches!(
+                found.source,
+                SelectionSource::Copied(..) | SelectionSource::WeChatCopy(..)
+            ) {
                 self.commands.clear();
                 self.panel.show_copied_translation(found.anchor);
                 return;
@@ -272,11 +482,30 @@ impl Watcher {
 
     fn detect(&mut self) -> Option<BrowserSelection> {
         let previous = self.last_terminal.take();
-        let (window, pid, terminal) = foreground_target()?;
-        if !terminal { return self.detect_range(window, pid, false); }
-        let seq = unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+        let before = self.last_wechat.take();
+        let (window, pid, kind) = foreground_target()?;
+        if kind != TargetKind::Terminal {
+            let wechat_main = kind == TargetKind::Chat
+                && process_image(pid).is_some_and(|path| is_wechat_main_exe(&path));
+            if !wechat_main {
+                self.last_wechat = None;
+                return self.detect_range(window, pid, kind);
+            }
+            // Record every observed sequence number while WeChat's main window
+            // is foreground. Only a copy that appears after this baseline and
+            // is owned by WeChat may offer the button.
+            let seq = unsafe { GetClipboardSequenceNumber() };
+            self.last_wechat = Some((window, seq));
+            // A real text selection always wins over the clipboard shortcut.
+            if let Some(found) = self.detect_range(window, pid, kind) {
+                return Some(found);
+            }
+            return self.wechat_copy(window, pid, before, seq);
+        }
+        self.last_wechat = None;
+        let seq = unsafe { GetClipboardSequenceNumber() };
         self.last_terminal = Some((window, seq));
-        if let Some(found) = self.detect_range(window, pid, true) { return Some(found); }
+        if let Some(found) = self.detect_range(window, pid, kind) { return Some(found); }
         // Mintty may expose only a window. Never simulate Copy or read stale clipboard data.
         if !terminal_copy_current(window, pid, seq) { return None; }
         selection_element(&self.uia, window, pid, true)?;
@@ -289,11 +518,189 @@ impl Watcher {
         let mut p = POINT::default();
         unsafe { GetCursorPos(&mut p) }.ok()?;
         let anchor = RECT { left:p.x, top:p.y, right:p.x+1, bottom:p.y+1 };
-        Some(BrowserSelection { window, source: SelectionSource::Copied(seq, std::time::Instant::now()), anchor })
+        Some(BrowserSelection {
+            window,
+            kind: TargetKind::Terminal,
+            source: SelectionSource::Copied(seq, std::time::Instant::now()),
+            anchor,
+            owner: None,
+            raw: None,
+        })
     }
 
-    fn detect_range(&self, window: HWND, pid: u32, terminal: bool) -> Option<BrowserSelection> {
-        let document = selection_element(&self.uia, window, pid, terminal)?;
+    /// Offers translation for Unicode text that WeChat's main window itself put
+    /// on the clipboard while it was foreground. Only the owner, process, format
+    /// and sequence number are inspected here; the text is read after the click.
+    /// No key is simulated and the clipboard is never opened before the click.
+    fn wechat_copy(
+        &self,
+        window: HWND,
+        pid: u32,
+        before: Option<(HWND, u32)>,
+        seq: u32,
+    ) -> Option<BrowserSelection> {
+        // Keep the button at the copy point instead of following the pointer,
+        // and drop it once the copy is too old.
+        if let Some(old) = self
+            .selection
+            .as_ref()
+            .filter(|selection| selection.window == window && selection.kind == TargetKind::Chat)
+        {
+            if let SelectionSource::WeChatCopy(ticket) = &old.source {
+                if ticket.seq == seq && !copy_expired(ticket.since, std::time::Instant::now()) {
+                    return Some(old.clone());
+                }
+            }
+        }
+        // The sequence number must have changed after this window became
+        // foreground, so old content and copies made elsewhere never qualify.
+        if !fresh_copy(before, window, seq) {
+            return None;
+        }
+        let owner = unsafe { GetClipboardOwner() }.ok()?;
+        if !copy_owner_ok(window, owner, pid, seq) {
+            return None;
+        }
+        let mut point = POINT::default();
+        unsafe { GetCursorPos(&mut point) }.ok()?;
+        let anchor = RECT {
+            left: point.x,
+            top: point.y,
+            right: point.x + 1,
+            bottom: point.y + 1,
+        };
+        Some(BrowserSelection {
+            window,
+            kind: TargetKind::Chat,
+            source: SelectionSource::WeChatCopy(CopyTicket {
+                owner,
+                pid,
+                seq,
+                since: std::time::Instant::now(),
+            }),
+            anchor,
+            owner: None,
+            raw: None,
+        })
+    }
+
+    /// Chat apps keep keyboard focus in the input box while the mouse selects a
+    /// message, so the selection is taken from the element under the cursor. Only
+    /// metadata (element role, process, rectangles, range endpoints) is probed
+    /// here; no text is read until the user clicks the button.
+    fn detect_chat_range(&mut self, window: HWND, pid: u32) -> Option<BrowserSelection> {
+        let mut point = POINT::default();
+        unsafe { GetCursorPos(&mut point) }.ok()?;
+        // The point must physically belong to the chat window. A point over our
+        // own no-activate panel means the user is aiming at the button, not
+        // starting a new selection, so keep the button in place.
+        let under = unsafe { WindowFromPoint(point) };
+        let top = unsafe { GetAncestor(under, GA_ROOT) };
+        if top != window {
+            return self.same_window_selection(window, top);
+        }
+        let main_path = process_image(pid)?;
+        if !is_chat_exe(&main_path) { return None; }
+        let root = unsafe { self.uia.ElementFromHandle(window) }.ok()?;
+        let hit = unsafe { self.uia.ElementFromPoint(point) }.ok()?;
+        let Ok(hit_pid) = (unsafe { hit.CurrentProcessId() }) else { return None; };
+        let hit_pid = hit_pid as u32;
+        if hit_pid == unsafe { GetCurrentProcessId() } {
+            return self.keep_chat_selection(window);
+        }
+        if !chat_provider_ok(&main_path, pid, hit_pid) { return None; }
+        let Ok(hit_rect) = (unsafe { hit.CurrentBoundingRectangle() }) else { return None; };
+        if is_wechat_main_exe(&main_path)
+            && unsafe { hit.CurrentControlType() }.ok() == Some(UIA_WindowControlTypeId)
+        {
+            return self.detect_raw_chat_range(window, pid, &main_path, &root, point);
+        }
+        let (element, range, anchor) = chat_selection(&self.uia, &hit, &root, &hit_rect)?;
+        if !chat_focus_allows(&self.uia, &main_path, pid, &anchor) { return None; }
+        Some(BrowserSelection {
+            window,
+            kind: TargetKind::Chat,
+            source: SelectionSource::Range(element, range),
+            anchor,
+            owner: None,
+            raw: None,
+        })
+    }
+
+    /// WeChat 4.2 draws its main window itself: a point query returns only the
+    /// root Window, which has no TextPattern, while the RawView below it still
+    /// describes the messages. Look a bounded distance and breadth down that
+    /// RawView for a visible, non-edit, non-password message control whose
+    /// selection is painted at the cursor. Every node must belong to a provider
+    /// accepted for this WeChat window. No text is read here.
+    fn detect_raw_chat_range(
+        &mut self,
+        window: HWND,
+        pid: u32,
+        main_path: &str,
+        raw_root: &IUIAutomationElement,
+        point: POINT,
+    ) -> Option<BrowserSelection> {
+        if !self.raw_due() {
+            return self.keep_chat_selection(window);
+        }
+        let (element, range, anchor) =
+            raw_chat_selection(&self.uia, raw_root, main_path, pid, point)?;
+        if !chat_focus_allows(&self.uia, main_path, pid, &anchor) {
+            return None;
+        }
+        Some(BrowserSelection {
+            window,
+            kind: TargetKind::Chat,
+            source: SelectionSource::Range(element, range),
+            anchor,
+            owner: None,
+            raw: Some(point),
+        })
+    }
+
+    /// Rate-limits the RawView fallback without slowing the ordinary paths.
+    fn raw_due(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        if self
+            .raw_probe
+            .is_some_and(|last| now.duration_since(last) < RAW_RETRY)
+        {
+            return false;
+        }
+        self.raw_probe = Some(now);
+        true
+    }
+
+    /// Keeps the current chat selection while the cursor is over the panel.
+    fn same_window_selection(&self, window: HWND, top: HWND) -> Option<BrowserSelection> {
+        let mut owner = 0u32;
+        unsafe { GetWindowThreadProcessId(top, Some(&mut owner)) };
+        if owner != unsafe { GetCurrentProcessId() } {
+            return None;
+        }
+        self.keep_chat_selection(window)
+    }
+
+    fn keep_chat_selection(&self, window: HWND) -> Option<BrowserSelection> {
+        self.selection.clone().filter(|selection| {
+            selection.window == window && selection.kind == TargetKind::Chat
+                && matches!(selection.source, SelectionSource::Range(..))
+        })
+    }
+
+    fn detect_range(&mut self, window: HWND, pid: u32, kind: TargetKind) -> Option<BrowserSelection> {
+        if kind == TargetKind::Chat { return self.detect_chat_range(window, pid); }
+        let terminal = kind == TargetKind::Terminal;
+        // Keep the same renderer or verified root owner through the click.
+        let owner = match kind {
+            TargetKind::WeChatBrowser => Some(wechat_renderer_main(window, pid)?),
+            _ => None,
+        };
+        let document = match kind {
+            TargetKind::WeChatBrowser => selection_element_wechat(&self.uia, window, pid),
+            _ => selection_element(&self.uia, window, pid, terminal),
+        }?;
         let pattern: IUIAutomationTextPattern =
             unsafe { document.GetCurrentPattern(UIA_TextPatternId) }
                 .ok()?
@@ -319,8 +726,11 @@ impl Watcher {
             let anchor = unsafe { range_rect(&range) }?;
             return Some(BrowserSelection {
                 window,
+                kind,
                 source: SelectionSource::Range(document, range),
                 anchor,
+                owner,
+                raw: None,
             });
         }
         None
@@ -342,7 +752,8 @@ impl Watcher {
         let Some(text) = (match &selection.source {
             SelectionSource::Range(_, range) => unsafe { range.GetText(MAX_UIA_TEXT) }.ok().map(|text| text.to_string()),
             SelectionSource::Copied(seq, _) if command.is_none() => read_terminal_copy(selection.window, *seq),
-            SelectionSource::Copied(..) => None,
+            SelectionSource::WeChatCopy(ticket) if command.is_none() => read_wechat_copy(&self.uia, &selection, ticket),
+            SelectionSource::Copied(..) | SelectionSource::WeChatCopy(..) => None,
         })
         else {
             beep();
@@ -407,7 +818,7 @@ impl Watcher {
             self.dismiss();
             return;
         };
-        if !still_selected(&self.uia, &selection) {
+        if !result_current(&self.uia, &selection) {
             self.dismiss();
             return;
         }
@@ -463,6 +874,8 @@ impl Watcher {
         self.panel.hide();
         self.selection = None;
         self.answer = None;
+        // A failed probe also dismisses the panel. Keep its timestamp so an
+        // empty selection cannot trigger a full tree walk every timer tick.
         if let Some(job) = self.job.take() {
             std::thread::spawn(move || {
                 let _ = wubi_ai_proto::win::call(Request::Cancel { id: job.id }, CALL_TIMEOUT);
@@ -553,6 +966,8 @@ fn run() {
                 job: None,
                 commands: enabled_commands(),
                 last_terminal: None,
+                last_wechat: None,
+                raw_probe: None,
             });
         });
     }
@@ -717,7 +1132,11 @@ fn hotkey_name(setting: u32) -> String {
     if setting & settings::HOTKEY_ALT != 0 {
         parts.push("Alt".to_owned());
     }
-    parts.push(char::from_u32(setting & 0xff).unwrap_or('?').to_string());
+    let vk = setting & 0xff;
+    parts.push(match vk {
+        0x70..=0x87 => format!("F{}", vk - 0x6f),
+        _ => char::from_u32(vk).unwrap_or('?').to_string(),
+    });
     parts.join("+")
 }
 
@@ -906,7 +1325,23 @@ fn terminal_exe(path: &str) -> bool {
     ["WindowsTerminal.exe", "WindowsTerminalPreview.exe", "mintty.exe"].iter().any(|n| name.eq_ignore_ascii_case(n))
 }
 
-fn foreground_target() -> Option<(HWND, u32, bool)> {
+/// The selection path an executable image uses. A WeChat renderer is still
+/// provisional: `foreground_target` must also prove window ownership.
+fn target_kind(path: &str) -> Option<TargetKind> {
+    if terminal_exe(path) {
+        Some(TargetKind::Terminal)
+    } else if is_browser_exe(path) {
+        Some(TargetKind::Browser)
+    } else if is_chat_exe(path) {
+        Some(TargetKind::Chat)
+    } else if is_wechat_renderer_exe(path) {
+        Some(TargetKind::WeChatBrowser)
+    } else {
+        None
+    }
+}
+
+fn foreground_target() -> Option<(HWND, u32, TargetKind)> {
     let window = unsafe { GetForegroundWindow() };
     if window.is_invalid() {
         return None;
@@ -919,17 +1354,177 @@ fn foreground_target() -> Option<(HWND, u32, bool)> {
         return None;
     }
     let path = process_image(pid)?;
-    let terminal = terminal_exe(&path);
-    (terminal || is_browser_exe(&path)).then_some((window, pid, terminal))
+    let kind = target_kind(&path)?;
+    if kind == TargetKind::WeChatBrowser {
+        // Reject renderers hosted by unrelated applications.
+        wechat_renderer_main(window, pid)?;
+    }
+    Some((window, pid, kind))
 }
 
 fn fresh_copy(previous: Option<(HWND, u32)>, window: HWND, seq: u32) -> bool {
     previous.is_some_and(|(w, n)| w == window && n != 0 && seq != 0 && seq != n)
 }
 
+/// Whether two clipboard tickets describe the same manual copy. The sequence
+/// number only identifies the copy together with its owner and process.
+fn same_copy(first: &CopyTicket, second: &CopyTicket) -> bool {
+    first.owner == second.owner && first.pid == second.pid && first.seq == second.seq
+}
+
+fn copy_expired(since: std::time::Instant, now: std::time::Instant) -> bool {
+    now.duration_since(since) >= WECHAT_COPY_TTL
+}
+
+/// The clipboard must still belong to the same process, still hold Unicode
+/// text, still carry the same sequence number, and the same window must still
+/// be foreground. Nothing is read here.
+fn copy_owner_ok(window: HWND, owner: HWND, pid: u32, seq: u32) -> bool {
+    if owner.is_invalid() || pid == 0 || seq == 0 {
+        return false;
+    }
+    unsafe {
+        let mut actual = 0u32;
+        GetWindowThreadProcessId(owner, Some(&mut actual));
+        GetForegroundWindow() == window
+            && actual == pid
+            && GetClipboardOwner().is_ok_and(|current| current == owner)
+            && GetClipboardSequenceNumber() == seq
+            && IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok()
+    }
+}
+
+/// Click-time focus requirements for manually copied WeChat text. Keyboard
+/// focus must stay in the chat app, report non-password explicitly (unknown
+/// sensitivity fails closed), and be visible. Focus may sit in the chat input
+/// only when the copied point is outside that input. TextPattern is not
+/// required because the copied message itself may be self-drawn.
+fn copied_focus_allowed(
+    facts: FocusFacts,
+    offscreen: bool,
+    anchor: &RECT,
+    edit: Option<&RECT>,
+) -> bool {
+    if !facts.same_process || facts.is_password != Some(false) || offscreen {
+        return false;
+    }
+    facts.control_type != UIA_EditControlTypeId.0
+        || edit.is_some_and(|edit| !rect_intersects(edit, anchor))
+}
+
+fn wechat_focus_safe(uia: &IUIAutomation, main_path: &str, pid: u32, anchor: &RECT) -> bool {
+    let Ok(focused) = (unsafe { uia.GetFocusedElement() }) else {
+        return false;
+    };
+    let focused_pid = unsafe { focused.CurrentProcessId() }.ok().unwrap_or(0) as u32;
+    let Ok(control_type) = (unsafe { focused.CurrentControlType() }) else {
+        return false;
+    };
+    let Ok(offscreen) = (unsafe { focused.CurrentIsOffscreen() }) else {
+        return false;
+    };
+    let facts = FocusFacts {
+        same_process: chat_provider_ok(main_path, pid, focused_pid),
+        control_type: control_type.0,
+        is_password: unsafe { focused.CurrentIsPassword() }
+            .ok()
+            .map(|value| value.as_bool()),
+    };
+    let edit = if facts.control_type == UIA_EditControlTypeId.0 {
+        unsafe { focused.CurrentBoundingRectangle() }.ok()
+    } else {
+        None
+    };
+    copied_focus_allowed(facts, offscreen.as_bool(), anchor, edit.as_ref())
+}
+
+/// Re-verifies the foreground WeChat main window, its process, the clipboard
+/// owner and sequence number, the copy's age, and a safe focus before the
+/// copied text may be read.
+fn wechat_copy_still_selected(
+    uia: &IUIAutomation,
+    selection: &BrowserSelection,
+    ticket: &CopyTicket,
+) -> bool {
+    !copy_expired(ticket.since, std::time::Instant::now())
+        && wechat_context_current(uia, selection, ticket)
+}
+
+// The offer expires after eight seconds, not the user's accepted translation.
+// No clipboard text is read while waiting for or displaying a result.
+fn result_current(uia: &IUIAutomation, selection: &BrowserSelection) -> bool {
+    match &selection.source {
+        SelectionSource::WeChatCopy(ticket) => wechat_context_current(uia, selection, ticket),
+        _ => still_selected(uia, selection),
+    }
+}
+
+fn wechat_context_current(
+    uia: &IUIAutomation,
+    selection: &BrowserSelection,
+    ticket: &CopyTicket,
+) -> bool {
+    if unsafe { GetForegroundWindow() } != selection.window {
+        return false;
+    }
+    let Some((window, pid, kind)) = foreground_target() else {
+        return false;
+    };
+    if window != selection.window || kind != TargetKind::Chat || pid != ticket.pid {
+        return false;
+    }
+    let Some(main_path) = process_image(pid) else {
+        return false;
+    };
+    is_wechat_main_exe(&main_path)
+        && copy_owner_ok(window, ticket.owner, pid, ticket.seq)
+        && wechat_focus_safe(uia, &main_path, pid, &selection.anchor)
+}
+
+/// Reads the clicked manual copy, bounded by the protocol text limit. The
+/// clipboard is opened only here, and every identity check is repeated while
+/// it is held so a replaced copy can never be sent to the model.
+fn read_wechat_copy(
+    uia: &IUIAutomation,
+    selection: &BrowserSelection,
+    ticket: &CopyTicket,
+) -> Option<String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::{DataExchange::GetClipboardData, Memory::GlobalSize};
+    if !wechat_copy_still_selected(uia, selection, ticket) {
+        return None;
+    }
+    unsafe {
+        OpenClipboard(None).ok()?;
+        let result = (|| {
+            // Never call into another application's UIA while holding the clipboard.
+            if !copy_owner_ok(selection.window, ticket.owner, ticket.pid, ticket.seq) {
+                return None;
+            }
+            let handle = HGLOBAL(GetClipboardData(CF_UNICODETEXT).ok()?.0);
+            let len = GlobalSize(handle) / 2;
+            if len == 0 {
+                return None;
+            }
+            let data = GlobalLock(handle).cast::<u16>();
+            if data.is_null() {
+                return None;
+            }
+            // Never materialise more than the limit plus a possible terminator.
+            let text = decode_copy(std::slice::from_raw_parts(
+                data,
+                len.min(MAX_UIA_TEXT as usize),
+            ));
+            let _ = GlobalUnlock(handle);
+            text
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
 fn terminal_copy_current(window: HWND, pid: u32, seq: u32) -> bool {
     use windows::Win32::System::DataExchange::*;
-    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
     unsafe {
         let Ok(owner) = GetClipboardOwner() else { return false; };
         let mut actual = 0;
@@ -948,8 +1543,8 @@ fn decode_copy(units: &[u16]) -> Option<String> {
 fn read_terminal_copy(window: HWND, seq: u32) -> Option<String> {
     use windows::Win32::System::{DataExchange::GetClipboardData, Memory::GlobalSize};
     use windows::Win32::Foundation::HGLOBAL;
-    let (current, pid, true) = foreground_target()? else { return None; };
-    if window != current { return None; }
+    let (current, pid, kind) = foreground_target()?;
+    if kind != TargetKind::Terminal || window != current { return None; }
     unsafe {
         OpenClipboard(None).ok()?;
         let result = (|| {
@@ -983,6 +1578,35 @@ fn selection_element(uia: &IUIAutomation, window: HWND, pid: u32, terminal: bool
     (document_allowed(document_facts(&document)?) && focus_allowed(focused_facts(uia, pid)?)).then_some(document)
 }
 
+/// The page document inside a WeChat renderer window. The window's UIA root and
+/// the document provider must both belong to WeChat's renderer image, the
+/// document must be a non-password page, and keyboard focus must stay in that
+/// same renderer outside editable controls.
+fn selection_element_wechat(
+    uia: &IUIAutomation,
+    window: HWND,
+    pid: u32,
+) -> Option<IUIAutomationElement> {
+    let renderer = process_image(pid)?;
+    if !is_wechat_renderer_exe(&renderer) {
+        return None;
+    }
+    let root = unsafe { uia.ElementFromHandle(window) }.ok()?;
+    if unsafe { root.CurrentProcessId() }.ok()? != pid as i32 {
+        return None;
+    }
+    let document = find_document_where(uia, &root, |element| {
+        unsafe { element.CurrentProcessId() }
+            .ok()
+            .and_then(|pid| process_image(pid as u32))
+            .is_some_and(|path| path.eq_ignore_ascii_case(&renderer))
+    })?;
+    if !document_allowed(document_facts(&document)?) {
+        return None;
+    }
+    focus_allowed(focused_facts_wechat(uia, &renderer)?).then_some(document)
+}
+
 fn process_image(pid: u32) -> Option<String> {
     let handle: HANDLE =
         unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
@@ -1009,11 +1633,20 @@ fn find_document(
     root: &IUIAutomationElement,
     pid: u32,
 ) -> Option<IUIAutomationElement> {
-    let same_process = |element: &IUIAutomationElement| {
+    find_document_where(uia, root, |element| {
         unsafe { element.CurrentProcessId() }.ok() == Some(pid as i32)
-    };
+    })
+}
+
+/// The nearest descendant Document accepted by `owned`. The predicate receives
+/// every candidate before its text or selection is touched.
+fn find_document_where(
+    uia: &IUIAutomation,
+    root: &IUIAutomationElement,
+    owned: impl Fn(&IUIAutomationElement) -> bool,
+) -> Option<IUIAutomationElement> {
     if unsafe { root.CurrentControlType() }.ok() == Some(UIA_DocumentControlTypeId) {
-        return same_process(root).then(|| root.clone());
+        return owned(root).then(|| root.clone());
     }
     let condition = unsafe {
         uia.CreatePropertyCondition(
@@ -1023,7 +1656,7 @@ fn find_document(
     }
     .ok()?;
     let document = unsafe { root.FindFirst(TreeScope_Descendants, &condition) }.ok()?;
-    same_process(&document).then_some(document)
+    owned(&document).then_some(document)
 }
 
 /// Reads the document's negative safety facts. No text is touched.
@@ -1049,6 +1682,22 @@ fn focused_facts(uia: &IUIAutomation, pid: u32) -> Option<FocusFacts> {
     })
 }
 
+/// Focus facts for a WeChat renderer window: the provider must belong to the
+/// renderer image (Chromium splits accessibility across same-image helpers).
+fn focused_facts_wechat(uia: &IUIAutomation, renderer: &str) -> Option<FocusFacts> {
+    let focused = unsafe { uia.GetFocusedElement() }.ok()?;
+    let pid = unsafe { focused.CurrentProcessId() }.ok()? as u32;
+    Some(FocusFacts {
+        same_process: pid != 0
+            && process_image(pid)
+                .is_some_and(|path| path.eq_ignore_ascii_case(renderer)),
+        control_type: unsafe { focused.CurrentControlType() }.ok()?.0,
+        is_password: unsafe { focused.CurrentIsPassword() }
+            .ok()
+            .map(|v| v.as_bool()),
+    })
+}
+
 fn same_document(
     uia: &IUIAutomation,
     first: &IUIAutomationElement,
@@ -1057,27 +1706,481 @@ fn same_document(
     unsafe { uia.CompareElements(first, second) }.is_ok_and(|same| same.as_bool())
 }
 
+/// The TextPattern a chat element actually implements.
+fn text_pattern(element: &IUIAutomationElement) -> Option<IUIAutomationTextPattern> {
+    unsafe { element.GetCurrentPattern(UIA_TextPatternId) }
+        .ok()?
+        .cast()
+        .ok()
+}
+
+/// The element's single, non-empty text selection, still without reading text.
+fn selected_range(element: &IUIAutomationElement) -> Option<IUIAutomationTextRange> {
+    let pattern = text_pattern(element)?;
+    let ranges = unsafe { pattern.GetSelection() }.ok()?;
+    if unsafe { ranges.Length() }.ok()? != 1 {
+        return None;
+    }
+    let range = unsafe { ranges.GetElement(0) }.ok()?;
+    let order = unsafe {
+        range.CompareEndpoints(
+            TextPatternRangeEndpoint_Start,
+            &range,
+            TextPatternRangeEndpoint_End,
+        )
+    }
+    .ok()?;
+    (order < 0).then_some(range)
+}
+
+/// Walks from the mouse-hit element up to the window root and only then picks
+/// the nearest candidate with a TextPattern selection. The whole ancestor chain
+/// is inspected first, so a Text node inside an edit or rich-text control can
+/// never be mistaken for message text merely because the hit itself looks safe.
+/// The selection must also be painted over the hit element: a page-wide
+/// provider may otherwise return a selection made in the chat input while the
+/// pointer rests on a message.
+fn chat_selection(
+    uia: &IUIAutomation,
+    hit: &IUIAutomationElement,
+    root: &IUIAutomationElement,
+    hit_rect: &RECT,
+) -> Option<(IUIAutomationElement, IUIAutomationTextRange, RECT)> {
+    let walker = unsafe { uia.ControlViewWalker() }.ok()?;
+    let mut chain = Vec::new();
+    let mut current = hit.clone();
+    let mut reached_root = false;
+    // Deep DOM ancestry is normal in Electron chats, so allow a generous walk.
+    for _ in 0..64 {
+        let control_type = unsafe { current.CurrentControlType() }.ok()?.0;
+        let is_password = unsafe { current.CurrentIsPassword() }
+            .ok()
+            .map(|value| value.as_bool());
+        if control_type == UIA_EditControlTypeId.0 || is_password == Some(true) {
+            return None;
+        }
+        reached_root = same_document(uia, &current, root);
+        chain.push((current.clone(), control_type, is_password));
+        if reached_root {
+            break;
+        }
+        let Ok(parent) = (unsafe { walker.GetParentElement(&current) }) else {
+            return None;
+        };
+        if parent.as_raw().is_null() {
+            return None;
+        }
+        current = parent;
+    }
+    if !reached_root {
+        return None;
+    }
+    chain.into_iter().find_map(|(element, control_type, is_password)| {
+        let facts = ChatFacts {
+            same_app: true,
+            control_type,
+            is_password,
+        };
+        if !chat_source_allowed(facts) {
+            return None;
+        }
+        let range = selected_range(&element)?;
+        let anchor = unsafe { range_anchor(&range, hit_rect) }?;
+        Some((element, range, anchor))
+    })
+}
+
+/// A small square around the cursor. A selection made in the chat input cannot
+/// be attributed to a message merely because both live in the same window: part
+/// of the message's selection must be painted on or next to this square.
+fn point_rect(point: POINT) -> RECT {
+    RECT {
+        left: point.x - RAW_POINT_RADIUS,
+        top: point.y - RAW_POINT_RADIUS,
+        right: point.x + RAW_POINT_RADIUS + 1,
+        bottom: point.y + RAW_POINT_RADIUS + 1,
+    }
+}
+
+/// Whether a half-open element rectangle really contains the cursor. Empty or
+/// inverted rectangles never contain it.
+fn rect_covers_point(rect: &RECT, point: POINT) -> bool {
+    rect.left < rect.right
+        && rect.top < rect.bottom
+        && point.x >= rect.left
+        && point.x < rect.right
+        && point.y >= rect.top
+        && point.y < rect.bottom
+}
+
+/// Safety gate for entering one RawView node. Edit controls, password fields
+/// and anything not visibly on screen are never entered, so their descendants
+/// are never considered either.
+fn raw_walk_allowed(control_type: i32, is_password: Option<bool>, offscreen: bool) -> bool {
+    !offscreen
+        && is_password != Some(true)
+        && control_type != UIA_EditControlTypeId.0
+}
+
+/// A RawView node may donate text only if it is a known message control, visible
+/// and still neither editable nor password-protected. The root Window itself is
+/// never a candidate because its control type is not in the message allowlist.
+fn raw_candidate_allowed(facts: ChatFacts, offscreen: bool) -> bool {
+    !offscreen && chat_source_allowed(facts)
+}
+
+/// The bounded depth-first RawView fallback for WeChat's self-drawn window.
+/// Every visited node must belong to a provider accepted for this WeChat window,
+/// and no candidate is touched until it is visible, covers the cursor, is not an
+/// edit or password field, and paints a selection over the cursor. No text is
+/// read here.
+fn raw_chat_selection(
+    uia: &IUIAutomation,
+    raw_root: &IUIAutomationElement,
+    main_path: &str,
+    main_pid: u32,
+    point: POINT,
+) -> Option<(IUIAutomationElement, IUIAutomationTextRange, RECT)> {
+    let walker = unsafe { uia.RawViewWalker() }.ok()?;
+    let near = point_rect(point);
+    let mut providers: HashMap<u32, bool> = HashMap::new();
+    let mut stack: Vec<(IUIAutomationElement, usize)> =
+        raw_children(&walker, raw_root, RAW_MAX_NODES)
+            .into_iter()
+            .rev()
+            .map(|child| (child, 1))
+            .collect();
+    let mut visited = 0usize;
+    while let Some((element, depth)) = stack.pop() {
+        if visited >= RAW_MAX_NODES {
+            break;
+        }
+        visited += 1;
+        let Ok(pid) = (unsafe { element.CurrentProcessId() }) else {
+            continue;
+        };
+        let pid = pid as u32;
+        if pid == 0 {
+            continue;
+        }
+        let provider_ok = *providers
+            .entry(pid)
+            .or_insert_with(|| chat_provider_ok(main_path, main_pid, pid));
+        if !provider_ok {
+            continue;
+        }
+        let Ok(control_type) = (unsafe { element.CurrentControlType() }) else {
+            continue;
+        };
+        let Ok(password) = (unsafe { element.CurrentIsPassword() }) else {
+            continue;
+        };
+        let Ok(offscreen) = (unsafe { element.CurrentIsOffscreen() }) else {
+            continue;
+        };
+        let control_type = control_type.0;
+        let password = Some(password.as_bool());
+        let offscreen = offscreen.as_bool();
+        if !raw_walk_allowed(control_type, password, offscreen) {
+            continue;
+        }
+        let rect = unsafe { element.CurrentBoundingRectangle() }.ok();
+        let at_point = rect
+            .as_ref()
+            .is_some_and(|rect| rect_covers_point(rect, point));
+        let facts = ChatFacts {
+            same_app: true,
+            control_type,
+            is_password: password,
+        };
+        if at_point && raw_candidate_allowed(facts, offscreen) {
+            if let Some(range) = selected_range(&element) {
+                if let Some(anchor) = unsafe { range_anchor(&range, &near) } {
+                    return Some((element, range, anchor));
+                }
+            }
+        }
+        if depth < RAW_MAX_DEPTH && raw_descend_allowed(rect.as_ref(), point) {
+            let remaining = RAW_MAX_NODES.saturating_sub(visited + stack.len());
+            if remaining == 0 {
+                break;
+            }
+            let mut children = raw_children(&walker, &element, remaining);
+            children.reverse();
+            stack.extend(children.into_iter().map(|child| (child, depth + 1)));
+        }
+    }
+    None
+}
+
+/// Descend only through elements painted at the cursor. A rectangle that was
+/// queried but is empty or misses the cursor proves nothing below it can be
+/// there; an unavailable rectangle is still walked, because the eventual
+/// candidate must itself prove coverage before any selection is inspected.
+fn raw_descend_allowed(rect: Option<&RECT>, point: POINT) -> bool {
+    match rect {
+        Some(rect) if rect.left < rect.right && rect.top < rect.bottom => {
+            rect_covers_point(rect, point)
+        }
+        _ => true,
+    }
+}
+
+/// Reads at most `limit` RawView children, so one node with a huge sibling list
+/// cannot exceed the global node budget.
+fn raw_children(
+    walker: &IUIAutomationTreeWalker,
+    parent: &IUIAutomationElement,
+    limit: usize,
+) -> Vec<IUIAutomationElement> {
+    let mut children = Vec::new();
+    let Ok(mut child) = (unsafe { walker.GetFirstChildElement(parent) }) else {
+        return children;
+    };
+    while !child.as_raw().is_null() && children.len() < limit {
+        children.push(child.clone());
+        let Ok(next) = (unsafe { walker.GetNextSiblingElement(&child) }) else {
+            break;
+        };
+        child = next;
+    }
+    children
+}
+
+/// Keyboard focus usually stays in the chat input after selecting a message.
+/// That is accepted only when the focused control is not a password field and
+/// the selected rectangle lies outside a focused edit box, so a selection made
+/// inside an edit or rich-text control is never treated as message text.
+fn chat_focus_allows(uia: &IUIAutomation, main_path: &str, pid: u32, anchor: &RECT) -> bool {
+    let Ok(focused) = (unsafe { uia.GetFocusedElement() }) else {
+        return false;
+    };
+    let focused_pid = unsafe { focused.CurrentProcessId() }
+        .ok()
+        .unwrap_or(0) as u32;
+    if !chat_provider_ok(main_path, pid, focused_pid) {
+        // Focus is not in the chat app; the mouse anchor still gates the path.
+        return true;
+    }
+    if unsafe { focused.CurrentIsPassword() }.is_ok_and(|value| value.as_bool()) {
+        return false;
+    }
+    if unsafe { focused.CurrentControlType() }.ok() != Some(UIA_EditControlTypeId) {
+        return true;
+    }
+    let Ok(edit) = (unsafe { focused.CurrentBoundingRectangle() }) else {
+        return false;
+    };
+    !rect_intersects(&edit, anchor)
+}
+
+/// Whether the stored element is still inside the window's control view.
+fn descends_from(
+    uia: &IUIAutomation,
+    element: &IUIAutomationElement,
+    root: &IUIAutomationElement,
+) -> bool {
+    let Ok(walker) = (unsafe { uia.ControlViewWalker() }) else {
+        return false;
+    };
+    let mut current = element.clone();
+    for _ in 0..64 {
+        if same_document(uia, &current, root) {
+            return true;
+        }
+        let Ok(parent) = (unsafe { walker.GetParentElement(&current) }) else {
+            return false;
+        };
+        if parent.as_raw().is_null() {
+            return false;
+        }
+        current = parent;
+    }
+    false
+}
+
+/// Confirms the still-foreground chat window, the same selection provider, the
+/// same range endpoints, and that focus has not moved into the selection.
+fn chat_still_selected(
+    uia: &IUIAutomation,
+    selection: &BrowserSelection,
+    element: &IUIAutomationElement,
+    range: &IUIAutomationTextRange,
+    pid: u32,
+) -> bool {
+    let Some(main_path) = process_image(pid) else {
+        return false;
+    };
+    let Ok(element_pid) = (unsafe { element.CurrentProcessId() }) else {
+        return false;
+    };
+    if !chat_provider_ok(&main_path, pid, element_pid as u32) {
+        return false;
+    }
+    if unsafe { element.CurrentIsOffscreen() }.is_ok_and(|value| value.as_bool()) {
+        return false;
+    }
+    if unsafe { element.CurrentIsPassword() }.is_ok_and(|value| value.as_bool()) {
+        return false;
+    }
+    if !chat_focus_allows(uia, &main_path, pid, &selection.anchor) {
+        return false;
+    }
+    let Ok(root) = (unsafe { uia.ElementFromHandle(selection.window) }) else {
+        return false;
+    };
+    if !descends_from(uia, element, &root) {
+        return false;
+    }
+    let Some(current) = selected_range(element) else {
+        return false;
+    };
+    let (Ok(start), Ok(end)) = (
+        unsafe {
+            current.CompareEndpoints(
+                TextPatternRangeEndpoint_Start,
+                range,
+                TextPatternRangeEndpoint_Start,
+            )
+        },
+        unsafe {
+            current.CompareEndpoints(
+                TextPatternRangeEndpoint_End,
+                range,
+                TextPatternRangeEndpoint_End,
+            )
+        },
+    ) else {
+        return false;
+    };
+    selection_matches(true, true, start, end, true)
+}
+
+/// Re-runs the same bounded, safety-checked RawView search at the original
+/// cursor point, then requires the identical element and both selection
+/// endpoints. This is the click-time re-verification for WeChat's main window;
+/// it never falls back to the Window itself or to an unchecked provider.
+fn raw_chat_still_selected(
+    uia: &IUIAutomation,
+    selection: &BrowserSelection,
+    element: &IUIAutomationElement,
+    range: &IUIAutomationTextRange,
+    pid: u32,
+    point: POINT,
+) -> bool {
+    let Some(main_path) = process_image(pid) else {
+        return false;
+    };
+    if !is_wechat_main_exe(&main_path) {
+        return false;
+    }
+    if unsafe { element.CurrentIsOffscreen() }.is_ok_and(|value| value.as_bool()) {
+        return false;
+    }
+    if unsafe { element.CurrentIsPassword() }.is_ok_and(|value| value.as_bool()) {
+        return false;
+    }
+    if !chat_focus_allows(uia, &main_path, pid, &selection.anchor) {
+        return false;
+    }
+    let Ok(root) = (unsafe { uia.ElementFromHandle(selection.window) }) else {
+        return false;
+    };
+    let Some((found, current, _)) = raw_chat_selection(uia, &root, &main_path, pid, point) else {
+        return false;
+    };
+    if !same_document(uia, &found, element) {
+        return false;
+    }
+    let (Ok(start), Ok(end)) = (
+        unsafe {
+            current.CompareEndpoints(
+                TextPatternRangeEndpoint_Start,
+                range,
+                TextPatternRangeEndpoint_Start,
+            )
+        },
+        unsafe {
+            current.CompareEndpoints(
+                TextPatternRangeEndpoint_End,
+                range,
+                TextPatternRangeEndpoint_End,
+            )
+        },
+    ) else {
+        return false;
+    };
+    selection_matches(true, true, start, end, true)
+}
+
 /// True while the clicked selection is still the same page selection.
 fn still_selected(uia: &IUIAutomation, selection: &BrowserSelection) -> bool {
     if unsafe { GetForegroundWindow() } != selection.window {
         return false;
     }
-    let Some((window, pid, terminal)) = foreground_target() else {
+    let Some((window, pid, kind)) = foreground_target() else {
         return false;
     };
     if window != selection.window {
         return false;
     }
+    if selection.kind == TargetKind::Chat {
+        if kind != TargetKind::Chat {
+            return false;
+        }
+        if let SelectionSource::WeChatCopy(ticket) = &selection.source {
+            return wechat_copy_still_selected(uia, selection, ticket);
+        }
+        let SelectionSource::Range(element, range) = &selection.source else {
+            return false;
+        };
+        return match selection.raw {
+            Some(point) => raw_chat_still_selected(uia, selection, element, range, pid, point),
+            None => chat_still_selected(uia, selection, element, range, pid),
+        };
+    }
+    if selection.kind == TargetKind::WeChatBrowser {
+        let SelectionSource::Range(element, range) = &selection.source else {
+            return false;
+        };
+        if kind != TargetKind::WeChatBrowser {
+            return false;
+        }
+        // Both the root owner and the selected document must still match.
+        let Some(owner) = wechat_renderer_main(window, pid) else {
+            return false;
+        };
+        if selection.owner != Some(owner) {
+            return false;
+        }
+        let Some(document) = selection_element_wechat(uia, window, pid) else {
+            return false;
+        };
+        return same_document(uia, &document, element)
+            && range_still_selected(&document, range, false);
+    }
     let (original, selected) = match &selection.source {
-        SelectionSource::Copied(seq, _) => return terminal && terminal_copy_current(window, pid, *seq)
-            && selection_element(uia, window, pid, true).is_some(),
+        SelectionSource::Copied(seq, _) => {
+            return kind == TargetKind::Terminal
+                && terminal_copy_current(window, pid, *seq)
+                && selection_element(uia, window, pid, true).is_some()
+        }
+        SelectionSource::WeChatCopy(_) => return false,
         SelectionSource::Range(element, range) => (element, range),
     };
+    let terminal = kind == TargetKind::Terminal;
     let Some(document) = selection_element(uia, window, pid, terminal) else { return false; };
-    let same = same_document(uia, &document, original);
-    if !same {
-        return false;
-    }
+    same_document(uia, &document, original)
+        && range_still_selected(&document, selected, terminal)
+}
+
+/// Re-reads the document's selection and requires both range endpoints to be
+/// unchanged. No text is read here.
+fn range_still_selected(
+    document: &IUIAutomationElement,
+    selected: &IUIAutomationTextRange,
+    terminal: bool,
+) -> bool {
     let Some(pattern) = (unsafe { document.GetCurrentPattern(UIA_TextPatternId) })
         .ok()
         .and_then(|pattern| pattern.cast::<IUIAutomationTextPattern>().ok())
@@ -1114,12 +2217,15 @@ fn still_selected(uia: &IUIAutomation, selection: &BrowserSelection) -> bool {
     ) else {
         return false;
     };
-    selection_matches(true, same, start, end, true)
+    selection_matches(true, true, start, end, true)
 }
 
-/// The bounding rectangle of the first visible piece of `range`. The caller
-/// has an STA and frees the returned array immediately.
-unsafe fn range_rect(range: &IUIAutomationTextRange) -> Option<RECT> {
+/// Runs `read` over the range's (x, y, width, height) quadruples. The caller
+/// has an STA and the returned array is released immediately.
+unsafe fn with_rect_values<T>(
+    range: &IUIAutomationTextRange,
+    read: impl FnOnce(&[f64]) -> Option<T>,
+) -> Option<T> {
     let array = unsafe { range.GetBoundingRectangles() }.ok()?;
     if array.is_null() {
         return None;
@@ -1129,7 +2235,7 @@ unsafe fn range_rect(range: &IUIAutomationTextRange) -> Option<RECT> {
         let _ = unsafe { SafeArrayDestroy(array) };
         return None;
     }
-    let rect = (|| {
+    let result = (|| {
         let lower = unsafe { SafeArrayGetLBound(array, 1) }.ok()?;
         let upper = unsafe { SafeArrayGetUBound(array, 1) }.ok()?;
         let count = upper.checked_sub(lower)?.checked_add(1)?;
@@ -1137,11 +2243,29 @@ unsafe fn range_rect(range: &IUIAutomationTextRange) -> Option<RECT> {
             return None;
         }
         let values = unsafe { std::slice::from_raw_parts(data as *const f64, count as usize) };
-        first_rect(values)
+        read(values)
     })();
     let _ = unsafe { SafeArrayUnaccessData(array) };
     let _ = unsafe { SafeArrayDestroy(array) };
-    rect
+    result
+}
+
+/// The bounding rectangle of the first visible piece of `range`.
+unsafe fn range_rect(range: &IUIAutomationTextRange) -> Option<RECT> {
+    unsafe { with_rect_values(range, first_rect) }
+}
+
+/// The first painted piece of `range` that overlaps `near`, used to anchor a
+/// chat selection at the mouse and to prove it is painted over the hit element.
+unsafe fn range_anchor(range: &IUIAutomationTextRange, near: &RECT) -> Option<RECT> {
+    unsafe {
+        with_rect_values(range, |values| {
+            values.chunks_exact(4).find_map(|quad| {
+                let rect = first_rect(quad)?;
+                rect_intersects(&rect, near).then_some(rect)
+            })
+        })
+    }
 }
 
 /// UIA returns quadruples of (x, y, width, height) in screen pixels.
@@ -1292,11 +2416,20 @@ mod tests {
         );
         let setting = settings::DEFAULT_SCREENSHOT_HOTKEY;
         let (mods, key) = global_hotkey_parts(setting);
-        assert_eq!(key, 0x41);
-        assert_eq!(mods, MOD_ALT);
-        assert!(screenshot_tip(true, setting).contains("Alt+A"));
+        assert_eq!(key, 0x71);
+        assert_eq!(mods, MOD_CONTROL | MOD_SHIFT);
+        assert!(screenshot_tip(true, setting).contains("Ctrl+Shift+F2"));
         assert!(screenshot_tip(false, setting).contains("不可用"));
         assert!(screenshot_tip(false, setting).contains("右键选择统一截图"));
+        assert_eq!(
+            hotkey_name(settings::HOTKEY_CTRL | 0x7b),
+            "Ctrl+F12",
+            "function keys are named, not shown as a control character"
+        );
+        assert_eq!(
+            hotkey_name(settings::HOTKEY_CTRL | settings::HOTKEY_SHIFT | b'J' as u32),
+            "Ctrl+Shift+J"
+        );
     }
 
     #[test]
@@ -1313,6 +2446,397 @@ mod tests {
         assert_eq!(decode_copy(&[65, 0, 66]).as_deref(), Some("A"));
         for bad in [&[32,0][..], &[65], &[0xd800,0]] { assert!(decode_copy(bad).is_none()); }
         assert!(decode_copy(&vec![65; MAX_TEXT+2]).is_none());
+    }
+
+    #[test]
+    fn manual_wechat_copies_need_the_same_owner_process_and_sequence() {
+        let ticket = CopyTicket {
+            owner: HWND(7 as _),
+            pid: 42,
+            seq: 9,
+            since: std::time::Instant::now(),
+        };
+        assert!(same_copy(&ticket, &ticket.clone()));
+        assert!(!same_copy(
+            &ticket,
+            &CopyTicket {
+                owner: HWND(8 as _),
+                ..ticket.clone()
+            }
+        ));
+        assert!(!same_copy(
+            &ticket,
+            &CopyTicket {
+                pid: 43,
+                ..ticket.clone()
+            }
+        ));
+        assert!(!same_copy(
+            &ticket,
+            &CopyTicket {
+                seq: 10,
+                ..ticket.clone()
+            }
+        ));
+        // A copy expires on its own even while the same content stays put.
+        let now = std::time::Instant::now();
+        assert!(!copy_expired(now, now));
+        assert!(!copy_expired(
+            now,
+            now + WECHAT_COPY_TTL - Duration::from_millis(1)
+        ));
+        assert!(copy_expired(now, now + WECHAT_COPY_TTL));
+        assert!(WECHAT_COPY_TTL >= Duration::from_secs(5));
+        assert!(WECHAT_COPY_TTL <= Duration::from_secs(30));
+    }
+
+    #[test]
+    fn copied_wechat_focus_requires_explicit_non_password_and_safe_visibility() {
+        let anchor = RECT {
+            left: 200,
+            top: 200,
+            right: 201,
+            bottom: 201,
+        };
+        let input = RECT {
+            left: 0,
+            top: 300,
+            right: 900,
+            bottom: 360,
+        };
+        let inside_input = RECT {
+            left: 200,
+            top: 320,
+            right: 201,
+            bottom: 321,
+        };
+        let base = FocusFacts {
+            same_process: true,
+            control_type: UIA_PaneControlTypeId.0,
+            is_password: Some(false),
+        };
+        assert!(copied_focus_allowed(base, false, &anchor, None));
+        // Unknown and true sensitivity both fail closed.
+        assert!(!copied_focus_allowed(
+            FocusFacts {
+                is_password: None,
+                ..base
+            },
+            false,
+            &anchor,
+            None
+        ));
+        assert!(!copied_focus_allowed(
+            FocusFacts {
+                is_password: Some(true),
+                ..base
+            },
+            false,
+            &anchor,
+            None
+        ));
+        assert!(!copied_focus_allowed(
+            FocusFacts {
+                same_process: false,
+                ..base
+            },
+            false,
+            &anchor,
+            None
+        ));
+        assert!(!copied_focus_allowed(base, true, &anchor, None));
+        let edit = FocusFacts {
+            control_type: UIA_EditControlTypeId.0,
+            ..base
+        };
+        // Edit focus is the chat input only when the copy point is outside it.
+        assert!(copied_focus_allowed(edit, false, &anchor, Some(&input)));
+        assert!(!copied_focus_allowed(
+            edit,
+            false,
+            &inside_input,
+            Some(&input)
+        ));
+        assert!(!copied_focus_allowed(edit, false, &anchor, None));
+    }
+
+    #[test]
+    fn only_known_chat_images_are_watched() {
+        assert!(is_chat_exe(
+            r"C:\Program Files\Tencent\WeChat\WeChat.exe"
+        ));
+        assert!(is_chat_exe(
+            r"C:\Program Files\Tencent\Weixin\Weixin.exe"
+        ));
+        assert!(is_chat_exe(r"C:\Program Files\Feishu\Feishu.exe"));
+        assert!(is_chat_exe("/opt/lark/LARK.EXE"));
+        assert!(!is_chat_exe("notfeishu.exe"));
+        assert!(!is_chat_exe("wechat.exe.bak"));
+        assert!(!is_chat_exe(r"C:\Windows\System32\notepad.exe"));
+        assert!(!is_chat_exe(""));
+        assert!(!is_browser_exe("weixin.exe"));
+        assert!(!is_chat_exe("chrome.exe"));
+    }
+
+    #[test]
+    fn wechat_renderers_are_neither_general_browsers_nor_chat_apps() {
+        let renderer = r"C:\Program Files\Tencent\Weixin\4.0.1\WeixinAppEx.exe";
+        assert!(is_wechat_renderer_exe(renderer));
+        assert!(is_wechat_renderer_exe(
+            r"C:\Program Files\Tencent\WeChat\WeChatAppEx.exe"
+        ));
+        assert!(is_wechat_main_exe(
+            r"C:\Program Files\Tencent\Weixin\Weixin.exe"
+        ));
+        assert!(!is_wechat_main_exe(renderer));
+        assert!(!is_wechat_renderer_exe("Weixin.exe"));
+        assert!(!is_wechat_renderer_exe("wechatappex.exe.bak"));
+        assert!(!is_browser_exe(renderer));
+        assert!(!is_chat_exe(renderer));
+        assert_eq!(target_kind(renderer), Some(TargetKind::WeChatBrowser));
+        assert_eq!(
+            target_kind(r"C:\Program Files\Tencent\WeChat\WeChatAppEx.exe"),
+            Some(TargetKind::WeChatBrowser)
+        );
+        assert_eq!(
+            target_kind(r"C:\Program Files\Tencent\Weixin\Weixin.exe"),
+            Some(TargetKind::Chat)
+        );
+        assert_eq!(
+            target_kind(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            Some(TargetKind::Browser)
+        );
+        assert_eq!(
+            target_kind(r"C:\Program Files\Feishu\Feishu.exe"),
+            Some(TargetKind::Chat)
+        );
+        assert_eq!(target_kind(r"C:\Windows\System32\notepad.exe"), None);
+    }
+
+    #[test]
+    fn wechat_renderer_providers_require_a_wechat_main_window() {
+        let main = r"C:\Program Files\Tencent\Weixin\Weixin.exe";
+        let renderer = r"C:\Program Files\Tencent\Weixin\4.0.1\WeixinAppEx.exe";
+        assert!(wechat_provider_allowed(main, renderer));
+        assert!(wechat_provider_allowed(
+            r"C:\Program Files\Tencent\WeChat\WeChat.exe",
+            r"C:\Program Files\Tencent\WeChat\WeChatAppEx.exe"
+        ));
+        // An identical image is still accepted for WeChat's own helper.
+        assert!(wechat_provider_allowed(
+            main,
+            r"c:\program files\tencent\weixin\weixin.exe"
+        ));
+        // A WeChat renderer image alone never authorises a provider.
+        assert!(!wechat_provider_allowed(
+            r"C:\Program Files\Tencent\Feishu\Feishu.exe",
+            renderer
+        ));
+        assert!(!wechat_provider_allowed(
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            renderer
+        ));
+        assert!(!wechat_provider_allowed(main, ""));
+        assert!(!wechat_provider_allowed(
+            main,
+            r"C:\Program Files\Tencent\Weixin\Weixin.exe.bak"
+        ));
+        assert!(!wechat_provider_allowed(
+            main,
+            r"C:\Program Files\Tencent\WeChat\WeChat.exe"
+        ));
+        assert!(!wechat_provider_allowed("", renderer));
+    }
+
+    fn chat(control_type: i32, password: Option<bool>) -> ChatFacts {
+        ChatFacts {
+            same_app: true,
+            control_type,
+            is_password: password,
+        }
+    }
+
+    #[test]
+    fn chat_message_providers_fail_closed_on_editable_or_password_controls() {
+        assert!(chat_source_allowed(chat(
+            UIA_DocumentControlTypeId.0,
+            Some(false)
+        )));
+        assert!(chat_source_allowed(chat(UIA_TextControlTypeId.0, None)));
+        assert!(chat_source_allowed(chat(UIA_PaneControlTypeId.0, None)));
+        assert!(chat_source_allowed(chat(UIA_GroupControlTypeId.0, Some(false))));
+        assert!(chat_source_allowed(chat(
+            UIA_CustomControlTypeId.0,
+            Some(false)
+        )));
+        assert!(!chat_source_allowed(chat(UIA_TextControlTypeId.0, Some(true))));
+        assert!(!chat_source_allowed(chat(
+            UIA_EditControlTypeId.0,
+            Some(false)
+        )));
+        assert!(!chat_source_allowed(chat(
+            UIA_DocumentControlTypeId.0 + 1,
+            None
+        )));
+        let mut helper = chat(UIA_TextControlTypeId.0, None);
+        helper.same_app = false;
+        assert!(!chat_source_allowed(helper));
+    }
+
+    #[test]
+    fn a_selection_inside_the_focused_edit_box_is_not_message_text() {
+        let edit = RECT {
+            left: 0,
+            top: 0,
+            right: 100,
+            bottom: 100,
+        };
+        assert!(rect_intersects(
+            &edit,
+            &RECT {
+                left: 10,
+                top: 10,
+                right: 20,
+                bottom: 20
+            }
+        ));
+        assert!(!rect_intersects(
+            &edit,
+            &RECT {
+                left: 0,
+                top: 200,
+                right: 100,
+                bottom: 220
+            }
+        ));
+        // Touching edges and empty rectangles never count as overlap.
+        assert!(!rect_intersects(
+            &edit,
+            &RECT {
+                left: 100,
+                top: 100,
+                right: 200,
+                bottom: 200
+            }
+        ));
+        assert!(!rect_intersects(&edit, &RECT::default()));
+    }
+
+    #[test]
+    fn raw_view_fallback_is_bounded_in_depth_nodes_and_frequency() {
+        assert!(RAW_MAX_DEPTH <= 8);
+        assert!(RAW_MAX_NODES <= 256);
+        assert!(RAW_RETRY >= Duration::from_millis(500));
+        assert!(RAW_POINT_RADIUS >= 1 && RAW_POINT_RADIUS <= 4);
+    }
+
+    #[test]
+    fn raw_walk_never_enters_edits_passwords_or_offscreen_nodes() {
+        assert!(raw_walk_allowed(UIA_WindowControlTypeId.0, None, false));
+        assert!(raw_walk_allowed(UIA_PaneControlTypeId.0, Some(false), false));
+        assert!(raw_walk_allowed(UIA_TextControlTypeId.0, None, false));
+        assert!(!raw_walk_allowed(UIA_EditControlTypeId.0, Some(false), false));
+        assert!(!raw_walk_allowed(UIA_EditControlTypeId.0, None, false));
+        assert!(!raw_walk_allowed(UIA_TextControlTypeId.0, Some(true), false));
+        assert!(!raw_walk_allowed(UIA_TextControlTypeId.0, None, true));
+        assert!(!raw_walk_allowed(UIA_WindowControlTypeId.0, Some(true), false));
+    }
+
+    #[test]
+    fn raw_candidates_are_visible_known_message_controls_only() {
+        assert!(raw_candidate_allowed(chat(UIA_TextControlTypeId.0, None), false));
+        assert!(raw_candidate_allowed(chat(UIA_PaneControlTypeId.0, None), false));
+        assert!(raw_candidate_allowed(
+            chat(UIA_DocumentControlTypeId.0, Some(false)),
+            false
+        ));
+        // The Window itself and unknown roles never donate text.
+        assert!(!raw_candidate_allowed(
+            chat(UIA_WindowControlTypeId.0, Some(false)),
+            false
+        ));
+        assert!(!raw_candidate_allowed(
+            chat(UIA_TextControlTypeId.0 + 1, None),
+            false
+        ));
+        // Editable, password-protected, offscreen and foreign nodes all fail.
+        assert!(!raw_candidate_allowed(
+            chat(UIA_EditControlTypeId.0, Some(false)),
+            false
+        ));
+        assert!(!raw_candidate_allowed(
+            chat(UIA_TextControlTypeId.0, Some(true)),
+            false
+        ));
+        assert!(!raw_candidate_allowed(chat(UIA_TextControlTypeId.0, None), true));
+        let mut foreign = chat(UIA_TextControlTypeId.0, None);
+        foreign.same_app = false;
+        assert!(!raw_candidate_allowed(foreign, false));
+    }
+
+    #[test]
+    fn a_raw_candidate_must_cover_the_cursor_and_select_text_next_to_it() {
+        let point = POINT { x: 120, y: 80 };
+        let near = point_rect(point);
+        let message = RECT {
+            left: 100,
+            top: 60,
+            right: 400,
+            bottom: 100,
+        };
+        assert!(rect_covers_point(&message, point));
+        assert!(!rect_covers_point(
+            &RECT {
+                left: 0,
+                top: 0,
+                right: 120,
+                bottom: 80
+            },
+            point
+        ));
+        assert!(!rect_covers_point(&RECT::default(), point));
+        // The selection must be painted at the cursor, not somewhere else.
+        assert!(rect_intersects(
+            &near,
+            &RECT {
+                left: 100,
+                top: 70,
+                right: 130,
+                bottom: 90
+            }
+        ));
+        assert!(!rect_intersects(
+            &near,
+            &RECT {
+                left: 200,
+                top: 70,
+                right: 230,
+                bottom: 90
+            }
+        ));
+    }
+
+    #[test]
+    fn raw_descent_is_pruned_to_rectangles_that_cover_the_cursor() {
+        let point = POINT { x: 120, y: 80 };
+        let covering = RECT {
+            left: 0,
+            top: 0,
+            right: 400,
+            bottom: 300,
+        };
+        let elsewhere = RECT {
+            left: 300,
+            top: 0,
+            right: 400,
+            bottom: 300,
+        };
+        assert!(raw_descend_allowed(Some(&covering), point));
+        assert!(!raw_descend_allowed(Some(&elsewhere), point));
+        // Unknown and empty rectangles are still walked; any candidate found
+        // below them must prove coverage again before its selection is touched.
+        assert!(raw_descend_allowed(None, point));
+        assert!(raw_descend_allowed(Some(&RECT::default()), point));
     }
 
     #[test]

@@ -2200,6 +2200,8 @@ fn build_at_scale(hwnd: HWND, scale: f32) -> i32 {
     ui.begin_card("截图识别", "浅色原生截图工具", 6);
     ui.label("为截图识字选择 Paddle 模型文件；Qwen 视觉理解另选独立的投影 GGUF。");
     ui.hotkey(ID_SCREEN_HOTKEY, "全局截图快捷键");
+    ui.label("默认 Ctrl+Shift+F2；支持 F1–F24。修改后重启常驻服务生效。");
+    ui.label("旧版默认 Alt+A 会自动迁移；自定义组合保留。注册失败不抢占，仍可用托盘“统一截图”。");
     for (label, edit_id, browse_id) in [
         ("识字模型", ID_AI_OCR_MODEL, ID_AI_OCR_MODEL_BROWSE),
         (
@@ -3560,6 +3562,17 @@ fn ai_management_center_has_status_rows_operations_and_idle_choice() {
     assert_eq!(idle_index(600), 5);
     assert_eq!(idle_index(15), 2, "an unknown value shows the 60 s default");
     close_test_window(hwnd, name, module);
+}
+
+#[test]
+fn default_screenshot_hotkey_round_trips_through_the_hotkey_control() {
+    let key = wubi_ime_core::config::DEFAULT_SCREENSHOT_HOTKEY;
+    assert_eq!(from_hotkey_control(to_hotkey_control(key)), key);
+    assert_eq!(to_hotkey_control(key) & 0xff, 0x71);
+    assert!(valid_global_hotkey(key));
+    let custom = HOTKEY_CTRL | HOTKEY_SHIFT | 'J' as u32;
+    assert_eq!(from_hotkey_control(to_hotkey_control(custom)), custom);
+    assert!(valid_global_hotkey(custom));
 }
 
 #[test]

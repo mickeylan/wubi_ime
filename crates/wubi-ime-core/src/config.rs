@@ -71,6 +71,14 @@ pub const HOTKEY_CTRL: u32 = 0x100;
 pub const HOTKEY_SHIFT: u32 = 0x200;
 pub const HOTKEY_ALT: u32 = 0x400;
 
+/// Ctrl+Shift+F2. Alt+A collided with WeChat's screenshot shortcut and is no
+/// longer the default.
+pub const DEFAULT_SCREENSHOT_HOTKEY: u32 = HOTKEY_CTRL | HOTKEY_SHIFT | 0x71;
+/// The previous default. Configurations saved before the change (the settings
+/// app writes every value) are migrated to [`DEFAULT_SCREENSHOT_HOTKEY`], while
+/// any other explicit choice is kept.
+pub const LEGACY_SCREENSHOT_HOTKEY: u32 = HOTKEY_ALT | 'A' as u32;
+
 /// GGUF model file for the AI process (REG_SZ; replica's own).
 pub const AI_MODEL_PATH: &str = "AiModelPath";
 /// Keep the model on the CPU even when a GPU backend is installed.
@@ -98,12 +106,21 @@ pub fn valid_hotkey(key: u32) -> bool {
         && (matches!(vk, 0x30..=0x39) || matches!(vk, 0x41..=0x5A))
 }
 
-/// A global hotkey needs at least one modifier and a letter or digit.
+/// A global hotkey needs at least one modifier and a letter, digit, or F1–F24.
 pub fn valid_global_hotkey(key: u32) -> bool {
     let vk = key & 0xFF;
     key & !0x7FF == 0
         && key & (HOTKEY_CTRL | HOTKEY_SHIFT | HOTKEY_ALT) != 0
-        && (matches!(vk, 0x30..=0x39) || matches!(vk, 0x41..=0x5A))
+        && (matches!(vk, 0x30..=0x39) || matches!(vk, 0x41..=0x5A) || matches!(vk, 0x70..=0x87))
+}
+
+/// Resolves the stored screenshot hotkey. Missing, malformed, and the previous
+/// Alt+A default all become [`DEFAULT_SCREENSHOT_HOTKEY`]; every other valid
+/// custom combination is preserved.
+pub fn resolve_screenshot_hotkey(stored: Option<u32>) -> u32 {
+    stored
+        .filter(|&key| valid_global_hotkey(key) && key != LEGACY_SCREENSHOT_HOTKEY)
+        .unwrap_or(DEFAULT_SCREENSHOT_HOTKEY)
 }
 
 pub const MIN_CANDIDATES: u32 = 3;
@@ -182,7 +199,7 @@ impl Default for Config {
             ai_hotkey_enabled: true,
             ai_translate_key: HOTKEY_CTRL | HOTKEY_SHIFT | 'T' as u32,
             ai_commit_key: HOTKEY_CTRL | HOTKEY_SHIFT | 'Y' as u32,
-            screenshot_hotkey: HOTKEY_ALT | 'A' as u32,
+            screenshot_hotkey: DEFAULT_SCREENSHOT_HOTKEY,
             english_enabled: true,
             english_raw: true,
             english_candidates: true,
@@ -257,9 +274,7 @@ impl Config {
             ai_commit_key: get(AI_COMMIT_KEY)
                 .filter(|&k| valid_hotkey(k))
                 .unwrap_or(d.ai_commit_key),
-            screenshot_hotkey: get(SCREENSHOT_HOTKEY)
-                .filter(|&k| valid_global_hotkey(k))
-                .unwrap_or(d.screenshot_hotkey),
+            screenshot_hotkey: resolve_screenshot_hotkey(get(SCREENSHOT_HOTKEY)),
             english_enabled: flag(ENGLISH_ENABLE, d.english_enabled),
             english_raw: flag(ENGLISH_RAW, d.english_raw),
             english_candidates: flag(ENGLISH_CANDIDATES, d.english_candidates),
@@ -395,6 +410,45 @@ mod tests {
             _ => None,
         });
         assert_eq!(bad, Config::default());
+    }
+
+    #[test]
+    fn screenshot_hotkey_defaults_and_legacy_value_migrate_but_custom_keys_stay() {
+        assert_eq!(
+            Config::default().screenshot_hotkey,
+            HOTKEY_CTRL | HOTKEY_SHIFT | 0x71
+        );
+        assert_eq!(
+            resolve_screenshot_hotkey(None),
+            DEFAULT_SCREENSHOT_HOTKEY
+        );
+        assert_eq!(
+            resolve_screenshot_hotkey(Some(LEGACY_SCREENSHOT_HOTKEY)),
+            DEFAULT_SCREENSHOT_HOTKEY,
+            "a previously saved default must not keep the WeChat collision"
+        );
+        for custom in [
+            HOTKEY_CTRL | HOTKEY_SHIFT | 'J' as u32,
+            HOTKEY_CTRL | HOTKEY_ALT | 'A' as u32,
+            HOTKEY_ALT | 0x7B,
+        ] {
+            assert_eq!(resolve_screenshot_hotkey(Some(custom)), custom);
+        }
+        assert_eq!(
+            resolve_screenshot_hotkey(Some(HOTKEY_ALT | 0x01)),
+            DEFAULT_SCREENSHOT_HOTKEY,
+            "malformed values fall back to the default"
+        );
+        assert!(valid_global_hotkey(HOTKEY_CTRL | 0x70));
+        assert!(valid_global_hotkey(HOTKEY_CTRL | 0x87));
+        assert!(!valid_global_hotkey(HOTKEY_CTRL | 0x88));
+        let migrated = Config::from_values(|name| {
+            (name == SCREENSHOT_HOTKEY).then_some(LEGACY_SCREENSHOT_HOTKEY)
+        });
+        assert_eq!(migrated.screenshot_hotkey, DEFAULT_SCREENSHOT_HOTKEY);
+        let custom = HOTKEY_CTRL | HOTKEY_SHIFT | 'J' as u32;
+        let kept = Config::from_values(|name| (name == SCREENSHOT_HOTKEY).then_some(custom));
+        assert_eq!(kept.screenshot_hotkey, custom);
     }
 
     #[test]
