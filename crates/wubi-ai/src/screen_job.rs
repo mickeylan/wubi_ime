@@ -23,6 +23,45 @@ fn unload_due(idle: Duration, limit: Option<Duration>) -> bool {
     limit.is_some_and(|limit| idle >= limit)
 }
 
+/// Why a resident image cache should be dropped. Both services share the same
+/// idle setting, and the settings page promises that turning AI off or changing
+/// the configured files also releases the cache, even when the timer is off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Release {
+    Keep,
+    AiDisabled,
+    Reconfigured,
+    Idle,
+}
+
+fn release_reason(
+    enabled: bool,
+    matches_config: bool,
+    idle: Duration,
+    limit: Option<Duration>,
+) -> Release {
+    if !enabled {
+        return Release::AiDisabled;
+    }
+    if !matches_config {
+        return Release::Reconfigured;
+    }
+    if unload_due(idle, limit) {
+        return Release::Idle;
+    }
+    Release::Keep
+}
+
+/// Whether the resident pair is still exactly what the settings name. A
+/// cleared or replaced path releases the old cache instead of leaving a model
+/// resident that the next screenshot would silently replace.
+fn matches_config(vision: bool, model: &Path, projector: &Path) -> bool {
+    let purpose = if vision { Purpose::Vision } else { Purpose::Ocr };
+    configured_paths(purpose).is_some_and(|(current_model, current_projector)| {
+        current_model == model && current_projector == projector
+    })
+}
+
 /// The real cache owned by the inference thread. `purpose` and the file fields
 /// describe only a resident cache; `failure` records a failed manual load for
 /// one purpose without hiding a cache that is still resident for the other.
@@ -97,6 +136,14 @@ fn publish_cache(state: ModelState, error: Option<ErrorCode>) {
     status.model_path = info.as_ref().map(|cache| cache.model.clone());
     status.projector_path = info.as_ref().map(|cache| cache.projector.clone());
     if state == ModelState::Ready || state == ModelState::Running {
+        clear_failure(&mut status, purpose);
+    }
+}
+
+/// A success for one purpose proves nothing about the other: a failed vision
+/// load must stay visible until vision itself succeeds or the cache is cleared.
+fn clear_failure(status: &mut ImageStatus, purpose: Option<Purpose>) {
+    if status.failure.is_some_and(|(failed, _)| Some(failed) == purpose) {
         status.failure = None;
     }
 }
@@ -195,12 +242,29 @@ pub fn dispatch(job: impl FnOnce() + Send + 'static) {
                         last_job = Instant::now();
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        // Jobs run inline on this thread, so the cache is idle
-                        // whenever this branch is reached.
-                        if unload_due(last_job.elapsed(), limit) {
-                            ocr::clear_cache();
-                            publish_idle();
-                            last_job = Instant::now();
+                        // Jobs run inline on this thread, so no inference is
+                        // running here. A manual operation starts on the command
+                        // thread and may not have queued its job yet; never
+                        // release a cache out from under it.
+                        if management_active().load(Ordering::Acquire)
+                            || queued_jobs().load(Ordering::Acquire) != 0
+                        {
+                            continue;
+                        }
+                        if let Some(cache) = ocr::cache_info() {
+                            let matches =
+                                matches_config(cache.vision, &cache.model, &cache.projector);
+                            if release_reason(
+                                settings::enabled(),
+                                matches,
+                                last_job.elapsed(),
+                                limit,
+                            ) != Release::Keep
+                            {
+                                ocr::clear_cache();
+                                publish_idle();
+                                last_job = Instant::now();
+                            }
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -759,6 +823,54 @@ mod tests {
             !unload_due(Duration::from_secs(86_400), None),
             "0 disables automatic release"
         );
+    }
+
+    #[test]
+    fn disabling_ai_or_changing_files_releases_a_resident_cache() {
+        let idle = Duration::from_secs(1);
+        let limit = Some(Duration::from_secs(60));
+        assert_eq!(release_reason(true, true, idle, limit), Release::Keep);
+        assert_eq!(
+            release_reason(true, true, Duration::from_secs(60), limit),
+            Release::Idle
+        );
+        assert_eq!(
+            release_reason(true, false, idle, limit),
+            Release::Reconfigured
+        );
+        assert_eq!(release_reason(false, true, idle, limit), Release::AiDisabled);
+        assert_eq!(
+            release_reason(false, true, idle, None),
+            Release::AiDisabled,
+            "0 disables the timer, not the explicit release paths"
+        );
+        assert_eq!(
+            release_reason(true, false, idle, None),
+            Release::Reconfigured,
+            "a replaced or cleared file releases even without a timer"
+        );
+        assert_eq!(
+            release_reason(true, true, Duration::from_secs(86_400), None),
+            Release::Keep
+        );
+    }
+
+    #[test]
+    fn a_successful_purpose_keeps_the_other_purposes_failure_visible() {
+        let mut status = ImageStatus {
+            failure: Some((Purpose::Vision, ErrorCode::Failed)),
+            ..ImageStatus::default()
+        };
+        clear_failure(&mut status, Some(Purpose::Ocr));
+        assert_eq!(
+            status.failure,
+            Some((Purpose::Vision, ErrorCode::Failed)),
+            "an OCR success says nothing about the failed vision projector"
+        );
+        clear_failure(&mut status, None);
+        assert_eq!(status.failure, Some((Purpose::Vision, ErrorCode::Failed)));
+        clear_failure(&mut status, Some(Purpose::Vision));
+        assert_eq!(status.failure, None);
     }
 
     #[test]

@@ -22,15 +22,13 @@ const MAX_NEW_TOKENS: usize = 4096;
 const REPEAT_PENALTY: f32 = 1.05;
 const PENALTY_LAST_N: i32 = 64;
 
-/// Begin-of-sentence, user and assistant markers from the model's chat template.
-const BOS: &str = "<｜hy_begin▁of▁sentence｜>";
-const USER: &str = "<｜hy_User｜>";
-const ASSISTANT: &str = "<｜hy_Assistant｜>";
-
 #[derive(Debug)]
 pub enum TranslateError {
     /// The prompt does not fit in the context.
     TooLong,
+    /// The configured template does not fit the loaded model. This is kept
+    /// separate from a decode failure so the management UI can diagnose it.
+    Template(String),
     /// Tokenising or decoding failed inside llama.cpp, or the deadline passed.
     Failed(String),
 }
@@ -39,6 +37,7 @@ impl std::fmt::Display for TranslateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::TooLong => f.write_str("text too long for the context"),
+            Self::Template(why) => write!(f, "translation template rejected: {why}"),
             Self::Failed(why) => write!(f, "translation failed: {why}"),
         }
     }
@@ -106,8 +105,55 @@ impl Translator {
         deadline: Instant,
         cancelled: &AtomicBool,
     ) -> Result<String, TranslateError> {
-        let prompt = chat_prompt(&user_message(target, text));
+        let template = crate::settings::hy_mt_template();
+        self.validate_template(&template)?;
+        let prompt = chat_prompt_with(&template, &user_message(target, text));
         self.complete(&prompt, deadline, cancelled, true)
+    }
+
+    /// The configured markers must each be one literal token of this model's
+    /// vocabulary. That is the actual GGUF tokenizer, so a different Hy-MT
+    /// version is diagnosed here instead of silently producing garbage.
+    fn validate_template(
+        &self,
+        template: &crate::settings::HyMtTemplate,
+    ) -> Result<(), TranslateError> {
+        for marker in [&template.bos, &template.user, &template.assistant] {
+            if !self.is_single_token(marker) {
+                return Err(TranslateError::Template(format!(
+                    "marker {marker:?} is not a single token in this model"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn is_single_token(&self, marker: &str) -> bool {
+        let Ok(tokens) = self.tokenize(marker) else {
+            return false;
+        };
+        if tokens.len() != 1 {
+            return false;
+        }
+        let mut piece = [0 as c_char; 512];
+        let n = unsafe {
+            (self.api.llama_token_to_piece)(
+                self.vocab,
+                tokens[0],
+                piece.as_mut_ptr(),
+                piece.len() as i32,
+                0,
+                true,
+            )
+        };
+        n > 0
+            && n as usize <= piece.len()
+            && String::from_utf8_lossy(
+                &piece[..n as usize]
+                    .iter()
+                    .map(|&b| b as u8)
+                    .collect::<Vec<_>>(),
+            ) == marker
     }
 
     /// Completes an already-wrapped chat prompt. Used by the mutually-exclusive
@@ -314,9 +360,35 @@ pub fn user_message(target: &Target, text: &str) -> String {
     )
 }
 
-/// One user turn in the model's chat template, ready for the assistant reply.
-pub fn chat_prompt(user: &str) -> String {
-    format!("{BOS}{USER}{user}{ASSISTANT}")
+/// One user turn in a Hy-MT chat template, ready for the assistant reply.
+pub fn chat_prompt_with(template: &crate::settings::HyMtTemplate, user: &str) -> String {
+    format!(
+        "{}{}{}{}",
+        template.bos, template.user, user, template.assistant
+    )
+}
+
+/// The fixed bidirectional sample only checks the script of the reply, never
+/// translation quality. A template mismatch usually surfaces as the wrong
+/// script or as empty output, so this fails loudly instead of reporting pass.
+pub fn check_bidirectional_sample(english: &str, chinese: &str) -> Result<(), &'static str> {
+    let english = english.trim();
+    let chinese = chinese.trim();
+    if english.is_empty() || chinese.is_empty() {
+        return Err("empty output");
+    }
+    let has_ascii_letter = english.chars().any(|c| c.is_ascii_alphabetic());
+    if !has_ascii_letter || english.chars().any(is_han) {
+        return Err("English direction did not return English text");
+    }
+    if !chinese.chars().any(is_han) {
+        return Err("Chinese direction did not return Chinese text");
+    }
+    Ok(())
+}
+
+fn is_han(c: char) -> bool {
+    matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF)
 }
 
 /// Qwen3.5 text-only, non-thinking translation prompt. Keep this separate from
@@ -353,7 +425,7 @@ mod tests {
         assert!(prompt.contains("<|im_start|>user\n将以下文本翻译为英语"));
         assert!(prompt.contains("\n\n你好<|im_end|>\n"));
         assert!(prompt.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
-        assert!(!prompt.contains(BOS));
+        assert!(!prompt.contains(wubi_ai_proto::HY_MT_BOS));
         let prompt = qwen_translation_prompt(&Target::Lang("日语".into()), "hello").unwrap();
         assert!(prompt.contains("翻译为日语"));
         assert!(qwen_translation_prompt(&Target::Auto, "hello").unwrap().contains("翻译为中文"));
@@ -369,10 +441,40 @@ mod tests {
 
     #[test]
     fn prompt_follows_the_hy_mt_template() {
-        let prompt = chat_prompt(&user_message(&Target::Auto, "你好"));
+        let prompt = chat_prompt_with(
+            &crate::settings::HyMtTemplate::default(),
+            &user_message(&Target::Auto, "你好"),
+        );
         assert_eq!(
             prompt,
             "<｜hy_begin▁of▁sentence｜><｜hy_User｜>将以下文本翻译为英语，注意只需要输出翻译后的结果，不要额外解释：\n\n你好<｜hy_Assistant｜>"
         );
+    }
+
+    #[test]
+    fn explicit_markers_replace_only_the_hy_mt_scaffolding() {
+        let template = crate::settings::HyMtTemplate {
+            bos: "<b>".into(),
+            user: "<u>".into(),
+            assistant: "<a>".into(),
+        };
+        let prompt = chat_prompt_with(
+            &template,
+            &user_message(&Target::Lang("日语".into()), "hello"),
+        );
+        assert_eq!(
+            prompt,
+            "<b><u>将以下文本翻译为日语，注意只需要输出翻译后的结果，不要额外解释：\n\nhello<a>"
+        );
+        assert!(!prompt.contains(wubi_ai_proto::HY_MT_BOS));
+    }
+
+    #[test]
+    fn fixed_bidirectional_samples_require_the_expected_script() {
+        assert_eq!(check_bidirectional_sample("Hello", "你好"), Ok(()));
+        assert!(check_bidirectional_sample("", "你好").is_err());
+        assert!(check_bidirectional_sample("你好", "你好").is_err());
+        assert!(check_bidirectional_sample("Hello", "hello").is_err());
+        assert!(check_bidirectional_sample("123", "你好").is_err());
     }
 }

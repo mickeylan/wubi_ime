@@ -14,12 +14,16 @@
 // panel for both selection paths. Each process registers its own window class.
 #[path = "../../wubi-tsf/src/ai_panel.rs"]
 mod ai_panel;
+mod annotate;
 mod browser;
 #[path = "../../wubi-tsf/src/fullscreen.rs"]
 mod fullscreen;
 mod general;
 mod gpu;
+mod image_file;
 mod llama;
+mod longshot;
+mod markdown;
 mod ocr;
 mod screen_job;
 mod screen_png;
@@ -119,7 +123,12 @@ fn main() -> ExitCode {
     llama::set_verbose(args.verbose);
     match &args.mode {
         Mode::Screen(task) => match screenshot::run(task, args.dll_dir.clone()) {
-            Ok(()) => ExitCode::SUCCESS,
+            Ok(()) => {
+                // Pinned images own their own threads; a direct invocation must
+                // stay alive until the user closes them.
+                screenshot::wait_for_pins();
+                ExitCode::SUCCESS
+            },
             Err(e) => {
                 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR};
                 unsafe {

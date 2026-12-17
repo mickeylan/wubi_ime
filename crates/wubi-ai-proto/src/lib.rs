@@ -28,7 +28,15 @@ pub const MAX_MODEL_NAME: usize = 1024;
 /// compiled in, not sent by clients: no user text or file path crosses the
 /// management request at all.
 pub const TEST_TRANSLATION_TEXT: &str = "合成测试：你好";
+/// The reverse direction for the fixed bidirectional translation check.
+pub const TEST_TRANSLATION_TEXT_EN: &str = "Synthetic test: hello";
 pub const TEST_GENERAL_INSTRUCTION: &str = "合成测试：只回复“好”。";
+
+/// Default Hy-MT3 chat-template markers. They are the markers documented for
+/// the shipped 1.8B model; none of them is assumed to fit another Hy-MT version.
+pub const HY_MT_BOS: &str = "<｜hy_begin▁of▁sentence｜>";
+pub const HY_MT_USER: &str = "<｜hy_User｜>";
+pub const HY_MT_ASSISTANT: &str = "<｜hy_Assistant｜>";
 
 const KIND_PING: u8 = 1;
 const KIND_TRANSLATE: u8 = 2;

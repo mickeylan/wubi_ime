@@ -32,8 +32,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
-    RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD, REG_SZ, RRF_RT_REG_DWORD,
-    RRF_RT_REG_SZ,
+    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD, REG_SZ,
+    RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST,
@@ -57,14 +57,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage,
     RegisterClassExW, SendMessageW, SetForegroundWindow, SetProcessDPIAware, SetWindowPos,
     SetWindowTextW, ShowWindow, TranslateMessage, UnregisterClassW, BM_GETCHECK, BM_SETCHECK,
-    BN_CLICKED, BS_AUTOCHECKBOX, BS_OWNERDRAW, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING,
-    CB_GETCURSEL, CB_GETDROPPEDSTATE, CB_SETCURSEL, CW_USEDEFAULT, EN_CHANGE, ES_AUTOHSCROLL,
-    ES_READONLY, GA_PARENT, GET_ANCESTOR_FLAGS, HMENU, HWND_TOP, IDC_ARROW, IDOK, IsWindow,
+    BN_CLICKED, BS_AUTOCHECKBOX, BS_GROUPBOX, BS_OWNERDRAW, CBN_SELCHANGE, CBS_DROPDOWNLIST,
+    CB_ADDSTRING, CB_GETCURSEL, CB_GETDROPPEDSTATE, CB_SETCURSEL, CW_USEDEFAULT, EN_CHANGE,
+    ES_AUTOHSCROLL, ES_READONLY, GA_PARENT, GET_ANCESTOR_FLAGS, HMENU, HWND_BOTTOM, HWND_TOP,
+    IDC_ARROW, IDOK, IsWindow,
     KillTimer, SetTimer, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK,
     MB_OKCANCEL, MSG, SB_BOTTOM,
     SB_HORZ, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK,
     SB_TOP, SB_VERT, SCROLLBAR_COMMAND, SCROLLINFO, SIF_DISABLENOSCROLL, SIF_PAGE, SIF_POS,
-    SIF_RANGE, SIF_TRACKPOS, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SIF_RANGE, SIF_TRACKPOS, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER,
     SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WHEEL_DELTA, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
     WM_DRAWITEM, WM_ERASEBKGND, WM_HSCROLL, WM_KEYDOWN, WM_MOUSEWHEEL, WM_NEXTDLGCTL, WM_NOTIFY,
@@ -154,6 +156,15 @@ const ID_AI_TEST_TRANSLATION: i32 = 191;
 const ID_AI_TEST_GENERAL: i32 = 192;
 const ID_AI_TEST_OCR: i32 = 193;
 const ID_AI_TEST_VISION: i32 = 194;
+const ID_AI_HYMT_BOS: i32 = 195;
+const ID_AI_HYMT_USER: i32 = 196;
+const ID_AI_HYMT_ASSISTANT: i32 = 197;
+const ID_AI_HYMT_SAVE: i32 = 198;
+const ID_AI_HYMT_RESET: i32 = 199;
+const ID_AI_HYMT_STATE: i32 = 200;
+const AI_HYMT_BOS: &str = "AiHyMtBosMarker";
+const AI_HYMT_USER: &str = "AiHyMtUserMarker";
+const AI_HYMT_ASSISTANT: &str = "AiHyMtAssistantMarker";
 
 const AI_STATUS_TIMER: usize = 1;
 const AI_STATUS_INTERVAL_MS: u32 = 3_000;
@@ -1272,6 +1283,106 @@ fn show_model(hwnd: HWND, model: &str, cpu_only: bool) {
     }
 }
 
+fn hy_mt_marker_valid(marker: &str) -> bool {
+    !marker.is_empty()
+        && marker.len() <= 128
+        && !marker.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+const HY_MT_FIELDS: [(i32, &str); 3] = [
+    (ID_AI_HYMT_BOS, AI_HYMT_BOS),
+    (ID_AI_HYMT_USER, AI_HYMT_USER),
+    (ID_AI_HYMT_ASSISTANT, AI_HYMT_ASSISTANT),
+];
+
+/// Shows whether the built-in Hy-MT3 markers or explicit overrides are stored.
+/// The values themselves are never logged or sent anywhere.
+fn show_hy_mt_template(hwnd: HWND) {
+    let mut configured = false;
+    for (id, name) in HY_MT_FIELDS {
+        let value = read_string(name).unwrap_or_default();
+        configured |= !value.is_empty();
+        unsafe {
+            let _ = SetWindowTextW(item(hwnd, id), &HSTRING::from(value));
+        }
+    }
+    set_text(
+        hwnd,
+        ID_AI_HYMT_STATE,
+        if configured {
+            "使用已保存的自定义标记；翻译时按所选模型词表校验，失败会明确提示。"
+        } else {
+            "使用内置 Hy-MT3 1.8B 默认模板；不套用其他 Hy-MT 版本的约定。"
+        },
+    );
+}
+
+fn delete_registry_value(name: &str) -> bool {
+    unsafe {
+        RegDeleteKeyValueW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(KEY),
+            &HSTRING::from(name),
+        )
+        .is_ok()
+    }
+}
+
+/// Empty fields restore the built-in defaults. A partial or malformed set is
+/// rejected as a whole so a half-edited template never becomes active.
+fn save_hy_mt_template(hwnd: HWND) {
+    let values: Vec<String> = HY_MT_FIELDS
+        .iter()
+        .map(|(id, _)| ui::window_text(item(hwnd, *id)))
+        .collect();
+    let all_empty = values.iter().all(|value| value.trim().is_empty());
+    if all_empty {
+        for (_, name) in HY_MT_FIELDS {
+            let _ = delete_registry_value(name);
+        }
+        set_text(hwnd, ID_AI_HYMT_STATE, "已恢复内置 Hy-MT3 默认模板。");
+        return;
+    }
+    let values: Vec<&str> = values
+        .iter()
+        .map(|value| value.trim())
+        .collect();
+    if values.iter().any(|value| !hy_mt_marker_valid(value)) {
+        unsafe {
+            MessageBoxW(
+                Some(hwnd),
+                w!("三个标记都必须填写为不含空白或控制字符的单个标记（最多 128 字节）。留空可恢复默认。"),
+                &HSTRING::from(TITLE),
+                MB_OK | MB_ICONWARNING,
+            );
+        }
+        return;
+    }
+    let mut saved = true;
+    for ((_, name), value) in HY_MT_FIELDS.iter().zip(values) {
+        saved &= save_string(name, value);
+    }
+    set_text(
+        hwnd,
+        ID_AI_HYMT_STATE,
+        if saved {
+            "模板已保存；下一次翻译会按模型词表校验，建议再运行双向样例测试。"
+        } else {
+            "模板保存失败，原值未完整替换；请重试或恢复默认模板。"
+        },
+    );
+}
+
+fn reset_hy_mt_template(hwnd: HWND) {
+    for (_, name) in HY_MT_FIELDS {
+        let _ = delete_registry_value(name);
+    }
+    for (id, _) in HY_MT_FIELDS {
+        set_text(hwnd, id, "");
+    }
+    set_text(hwnd, ID_AI_HYMT_STATE, "已恢复内置 Hy-MT3 默认模板。");
+}
+
 /// The management center's last completed probe, tagged with the generation
 /// that produced it so a path change can discard a stale background result.
 fn probe_result() -> &'static Mutex<Option<(u64, model_center::Report)>> {
@@ -1874,7 +1985,9 @@ fn build_at_scale(hwnd: HWND, scale: f32) -> i32 {
 
     // AI management center. Kept inside the existing AI page so later status
     // and operation controls can extend the same rows without a new window.
+    // The controls are framed as their own group for faster scanning.
     ui.y += 6;
+    let manage_top = ui.y - 4;
     ui.control(
         w!("STATIC"),
         "AI 管理中心",
@@ -1898,6 +2011,46 @@ fn build_at_scale(hwnd: HWND, scale: f32) -> i32 {
         ui.fonts.small,
     );
     ui.y += 26;
+    ui.label("Hy-MT3 翻译模板标记：留空即使用内置默认；不自动套用其他 Hy-MT 版本。");
+    for (id, label, initial) in [
+        (ID_AI_HYMT_BOS, "BOS", wubi_ai_proto::HY_MT_BOS),
+        (ID_AI_HYMT_USER, "用户", wubi_ai_proto::HY_MT_USER),
+        (ID_AI_HYMT_ASSISTANT, "助手", wubi_ai_proto::HY_MT_ASSISTANT),
+    ] {
+        ui.control(
+            w!("STATIC"),
+            label,
+            WINDOW_STYLE(0),
+            0,
+            (INNER_X, ui.y + 4, 70, 22),
+            ui.fonts.body,
+        );
+        ui.control(
+            w!("EDIT"),
+            initial,
+            WINDOW_STYLE(ES_AUTOHSCROLL as u32) | WS_BORDER | WS_TABSTOP,
+            id,
+            (INNER_X + 70, ui.y, INNER_WIDTH - 70, 28),
+            ui.fonts.body,
+        );
+        ui.y += 34;
+    }
+    ui.button(ID_AI_HYMT_SAVE, "保存模板", (INNER_X, ui.y, 110, 30));
+    ui.button(
+        ID_AI_HYMT_RESET,
+        "恢复默认模板",
+        (INNER_X + 120, ui.y, 140, 30),
+    );
+    ui.y += 34;
+    ui.control(
+        w!("STATIC"),
+        "",
+        WINDOW_STYLE(0),
+        ID_AI_HYMT_STATE,
+        (INNER_X, ui.y, INNER_WIDTH, 20),
+        ui.fonts.small,
+    );
+    ui.y += 28;
     for (id, role, height) in [
         (
             ID_AI_META_TRANSLATION,
@@ -1993,6 +2146,26 @@ fn build_at_scale(hwnd: HWND, scale: f32) -> i32 {
     );
     ui.y += 24;
     ui.label("状态与操作均在后台执行，不阻塞界面；图像模型由截图进程按需装卸，截图进行中不排队。");
+    let group = ui.control(
+        w!("BUTTON"),
+        "",
+        WINDOW_STYLE(BS_GROUPBOX as u32),
+        0,
+        (INNER_X - 8, manage_top, INNER_WIDTH + 16, ui.y - manage_top),
+        ui.fonts.body,
+    );
+    // The frame is a visual separator only; it must sit behind its controls.
+    unsafe {
+        let _ = SetWindowPos(
+            group,
+            Some(HWND_BOTTOM),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
     ui.end_card();
 
     ui.begin_card("AI 指令", "通用文本处理", 5);
@@ -2102,6 +2275,7 @@ fn build_at_scale(hwnd: HWND, scale: f32) -> i32 {
     }
     let initial = CONFIG.with(|config| config.borrow().clone());
     show_config(hwnd, &initial);
+    show_hy_mt_template(hwnd);
     unsafe {
         let _ = SetWindowTextW(
             item(hwnd, ID_AI_GENERAL_MODEL),
@@ -2736,6 +2910,14 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
     }
     if code == BN_CLICKED && id == ID_AI_BROWSE {
         choose_model(hwnd);
+        return;
+    }
+    if code == BN_CLICKED && id == ID_AI_HYMT_SAVE {
+        save_hy_mt_template(hwnd);
+        return;
+    }
+    if code == BN_CLICKED && id == ID_AI_HYMT_RESET {
+        reset_hy_mt_template(hwnd);
         return;
     }
     if code == BN_CLICKED && id == ID_AI_PROBE {

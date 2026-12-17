@@ -186,6 +186,51 @@ impl<R: Read + Seek> Reader<R> {
         }
     }
 
+    /// Scans a tokenizer vocabulary but retains only bounded, special-looking
+    /// strings. The full array is still traversed within the file limits.
+    fn token_strings(&mut self, kind: u32) -> Result<Option<Vec<String>>, ReadError> {
+        if kind != 9 {
+            self.skip_value(kind)?;
+            return Ok(None);
+        }
+        let element = self.u32()?;
+        let count = self.u64()?;
+        if count > MAX_ARRAY_ELEMENTS {
+            return Err(ReadError::TooLarge("数组元素过多"));
+        }
+        if element == 9 {
+            return Err(ReadError::NestedArray);
+        }
+        if element != 8 {
+            let size = scalar_size(element).ok_or(ReadError::BadValueType(element))?;
+            let bytes = size
+                .checked_mul(count)
+                .ok_or(ReadError::TooLarge("数组长度溢出"))?;
+            self.skip(bytes)?;
+            return Ok(None);
+        }
+        let mut tokens = Vec::new();
+        for _ in 0..count {
+            let len = self.u64()?;
+            if len > MAX_STRING_BYTES {
+                return Err(ReadError::TooLarge("字符串值超过 64 MiB"));
+            }
+            let candidate = tokens.len() < 512 && len <= 512;
+            if candidate {
+                let len = usize::try_from(len).map_err(|_| ReadError::TooLarge("字符串字段过长"))?;
+                let mut bytes = vec![0; len];
+                self.read_exact(&mut bytes)?;
+                let token = String::from_utf8_lossy(&bytes).into_owned();
+                if token.starts_with('<') || token.contains('｜') {
+                    tokens.push(token);
+                }
+            } else {
+                self.skip(len)?;
+            }
+        }
+        Ok(Some(tokens))
+    }
+
     fn skip_value(&mut self, kind: u32) -> Result<(), ReadError> {
         match kind {
             0 | 1 | 7 => self.skip(1),
@@ -248,6 +293,9 @@ enum Field {
     ImageSize,
     PatchSize,
     HasVisionEncoder,
+    ChatTemplate,
+    SpecialToken,
+    Tokens,
     Other,
 }
 
@@ -266,6 +314,12 @@ fn field(key: &str) -> Field {
         "clip.vision.image_size" => Field::ImageSize,
         "clip.vision.patch_size" => Field::PatchSize,
         "clip.has_vision_encoder" => Field::HasVisionEncoder,
+        "tokenizer.chat_template" => Field::ChatTemplate,
+        "tokenizer.ggml.bos_token"
+        | "tokenizer.ggml.eos_token"
+        | "tokenizer.ggml.unknown_token"
+        | "tokenizer.ggml.padding_token" => Field::SpecialToken,
+        "tokenizer.ggml.tokens" => Field::Tokens,
         _ if key.ends_with(".context_length") => Field::ContextLength,
         _ if key.ends_with(".embedding_length") => Field::EmbeddingLength,
         _ if key.ends_with(".block_count") => Field::BlockCount,
@@ -291,6 +345,8 @@ struct Raw {
     image_size: Option<u64>,
     patch_size: Option<u64>,
     has_vision_encoder: Option<bool>,
+    chat_template: Option<String>,
+    special_tokens: Vec<String>,
     clip_seen: bool,
 }
 
@@ -355,6 +411,11 @@ pub struct Metadata {
     pub split_count: Option<u64>,
     pub split_no: Option<u64>,
     pub projector: Option<Projector>,
+    /// The model's embedded chat template, when it declares one.
+    pub chat_template: Option<String>,
+    /// Literal special tokens that begin with `<` or use full-width bars. The
+    /// tokens array is bounded so a huge vocabulary cannot be retained.
+    pub special_tokens: Vec<String>,
 }
 
 impl Metadata {
@@ -368,6 +429,39 @@ impl Metadata {
             || self.projector.as_ref().is_some_and(|projector| {
                 projector.projector_type.is_some() || projector.projection_dim.is_some()
             })
+    }
+
+    /// Compares the model's embedded template and literal special tokens with
+    /// the original Hy-MT3 markers. It never derives a new template from a file
+    /// name or from another Hy-MT version.
+    pub fn hy_mt_template_diagnosis(&self) -> String {
+        if self.chat_template.is_none() && self.special_tokens.is_empty() {
+            return "未内嵌可读的聊天模板或特殊标记，无法确认 Hy-MT3 模板兼容性；翻译前会按实际词表校验并阻止不匹配的标记，不猜测 7B 约定。".to_owned();
+        }
+        let markers = [
+            ("BOS", wubi_ai_proto::HY_MT_BOS),
+            ("用户", wubi_ai_proto::HY_MT_USER),
+            ("助手", wubi_ai_proto::HY_MT_ASSISTANT),
+        ];
+        let mut missing = Vec::new();
+        for (label, marker) in markers {
+            let in_template = self
+                .chat_template
+                .as_deref()
+                .is_some_and(|template| template.contains(marker));
+            let in_tokens = self.special_tokens.iter().any(|token| token == marker);
+            if !in_template && !in_tokens {
+                missing.push(label);
+            }
+        }
+        if missing.is_empty() {
+            "内嵌模板或特殊标记包含内置 Hy-MT3 三个标记；未解析模板语法，加载后仍按实际词表和固定双向样例校验。".to_owned()
+        } else {
+            format!(
+                "内嵌模板/特殊标记缺少内置标记（{}）；可能不是 Hy-MT3 1.8B 格式。不猜测定制，请恢复默认模板或选择匹配模型。",
+                missing.join("、")
+            )
+        }
     }
 
     pub fn summary(&self) -> String {
@@ -508,6 +602,17 @@ pub fn probe_reader<R: Read + Seek>(
             Field::ImageSize => raw.image_size = reader.number(kind)?,
             Field::PatchSize => raw.patch_size = reader.number(kind)?,
             Field::HasVisionEncoder => raw.has_vision_encoder = reader.boolean(kind)?,
+            Field::ChatTemplate => raw.chat_template = reader.text(kind, MAX_TEXT_BYTES)?,
+            Field::SpecialToken => {
+                if let Some(token) = reader.text(kind, MAX_TEXT_BYTES)? {
+                    raw.special_tokens.push(token);
+                }
+            }
+            Field::Tokens => {
+                if let Some(tokens) = reader.token_strings(kind)? {
+                    raw.special_tokens.extend(tokens);
+                }
+            }
             Field::Other => reader.skip_value(kind)?,
         }
     }
@@ -536,6 +641,8 @@ pub fn probe_reader<R: Read + Seek>(
         split_count: raw.split_count,
         split_no: raw.split_no,
         projector,
+        chat_template: raw.chat_template,
+        special_tokens: raw.special_tokens,
     })
 }
 
@@ -694,6 +801,9 @@ impl SlotReport {
             }
             FileState::Ready(metadata) => {
                 lines.push(format!("{}：{}", role.model_label(), metadata.summary()));
+                if role == Role::Translation {
+                    lines.push(format!("Hy-MT3 模板：{}", metadata.hy_mt_template_diagnosis()));
+                }
             }
         }
         if let Some(projector) = &self.projector {
@@ -1270,6 +1380,40 @@ mod tests {
         };
         assert_eq!(broken.warning_count(), 1);
         assert!(broken.state().contains("1 项"));
+    }
+
+    #[test]
+    fn hy_mt_template_is_checked_against_the_embedded_template_and_tokens() {
+        let markers = [
+            wubi_ai_proto::HY_MT_BOS,
+            wubi_ai_proto::HY_MT_USER,
+            wubi_ai_proto::HY_MT_ASSISTANT,
+        ];
+        let template = format!("{{{{ bos_token }}}}{}{}{{{{ eos_token }}}}", markers[1], markers[2]);
+        let bytes = Builder::new(2, 3)
+            .string("general.architecture", "hy_mt")
+            .string("tokenizer.chat_template", &template)
+            .string_array("tokenizer.ggml.tokens", &["hello", markers[0], markers[1], markers[2]])
+            .finish();
+        let metadata = parse(&bytes).unwrap();
+        let text = screen_states(Role::Translation, FileState::Ready(metadata), None)
+            .text(Role::Translation);
+        assert!(text.contains("Hy-MT3 模板："));
+        assert!(text.contains("包含内置 Hy-MT3 三个标记"));
+
+        let bytes = Builder::new(2, 3)
+            .string("general.architecture", "hy_mt")
+            .string("tokenizer.chat_template", &template)
+            .finish();
+        let metadata = parse(&bytes).unwrap();
+        let diagnosis = metadata.hy_mt_template_diagnosis();
+        assert!(diagnosis.contains("缺少内置标记（BOS）"));
+        assert!(diagnosis.contains("不猜测定制"));
+
+        let metadata = parse(&Builder::new(1, 3).finish()).unwrap();
+        assert!(metadata
+            .hy_mt_template_diagnosis()
+            .contains("无法确认 Hy-MT3 模板兼容性"));
     }
 
     #[test]

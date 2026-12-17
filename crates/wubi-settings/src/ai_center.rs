@@ -166,16 +166,29 @@ pub fn manage_text(
     elapsed_ms: u32,
 ) -> String {
     let role = role_name(purpose);
+    let is_test = action == ManageAction::Test;
     let action = action_name(action);
     let elapsed = elapsed_text(elapsed_ms);
     match error {
         Some(ErrorCode::Unsupported) => format!(
             "{role} {action}：当前服务不托管该用途（图像模型在截图进程），未执行。耗时 {elapsed}。"
         ),
-        Some(code) => format!(
-            "{role} {action}失败：{}。耗时 {elapsed}。",
-            error_text(code)
-        ),
+        Some(code) => {
+            // A failed fixed bilingual sample may be a template mismatch rather
+            // than a broken model, so name the actionable next step.
+            let hint = if is_test
+                && purpose == Purpose::Translation
+                && matches!(code, ErrorCode::Failed)
+            {
+                "（固定双向样例失败；若为其他 Hy-MT 版本，请检测元数据并恢复默认模板）"
+            } else {
+                ""
+            };
+            format!(
+                "{role} {action}失败：{}{hint}。耗时 {elapsed}。",
+                error_text(code)
+            )
+        }
         None if state == ModelState::Failed => {
             format!("{role} {action}失败：模型未就绪。耗时 {elapsed}。")
         }
@@ -188,7 +201,19 @@ pub fn manage_text(
                 ModelState::Unloading => "卸载中",
                 ModelState::Failed => "失败",
             };
-            format!("{role} {action}完成：{state}。耗时 {elapsed}。")
+            // A synthetic sample proves the load and one inference call ran; it
+            // does not prove the output is correct or that the projector is a
+            // compatibility match, so it must not read as an unqualified pass.
+            let caveat = match (is_test, purpose) {
+                (true, Purpose::Translation) => {
+                    "（固定中英双向样例，仅检查非空与输出语种，未校验翻译质量或模板完全一致）"
+                }
+                (true, _) => {
+                    "（合成样例，仅验证加载与一次推理可执行，未校验输出内容或投影匹配）"
+                }
+                (false, _) => "",
+            };
+            format!("{role} {action}完成：{state}{caveat}。耗时 {elapsed}。")
         }
     }
 }
@@ -360,5 +385,52 @@ mod tests {
         );
         assert!(failed.contains("失败"));
         assert!(failed.contains("42 毫秒"));
+    }
+
+    #[test]
+    fn a_synthetic_test_never_reads_as_a_verified_model_match() {
+        let text = manage_text(
+            Purpose::Vision,
+            ManageAction::Test,
+            ModelState::Ready,
+            None,
+            900,
+        );
+        assert!(text.contains("视觉理解 样例测试完成"));
+        assert!(text.contains("合成样例"));
+        assert!(text.contains("未校验输出内容或投影匹配"));
+        // Load keeps its plain wording: it asserts only that a load happened.
+        let load = manage_text(
+            Purpose::Vision,
+            ManageAction::Load,
+            ModelState::Ready,
+            None,
+            900,
+        );
+        assert!(load.contains("加载完成"));
+        assert!(!load.contains("合成样例"));
+    }
+
+    #[test]
+    fn translation_sample_reports_both_directions_and_a_template_hint_on_failure() {
+        let done = manage_text(
+            Purpose::Translation,
+            ManageAction::Test,
+            ModelState::Ready,
+            None,
+            1_200,
+        );
+        assert!(done.contains("翻译 样例测试完成"));
+        assert!(done.contains("固定中英双向样例"));
+        assert!(done.contains("未校验翻译质量"));
+
+        let failed = manage_text(
+            Purpose::Translation,
+            ManageAction::Test,
+            ModelState::Failed,
+            Some(ErrorCode::Failed),
+            1_200,
+        );
+        assert!(failed.contains("恢复默认模板"));
     }
 }

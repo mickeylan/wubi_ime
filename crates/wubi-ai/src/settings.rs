@@ -31,6 +31,65 @@ pub const IDLE_SECONDS_VALUES: [u32; 6] = [0, 30, 60, 120, 300, 600];
 pub const DEFAULT_IDLE_SECONDS: u32 = 60;
 /// Used when the settings do not name a model file (`DEFAULT_AI_MODEL`).
 pub const DEFAULT_MODEL: &str = r"E:\Users\Administrator\Downloads\Hy-MT3-1.8B-Q8_0.gguf";
+/// Optional Hy-MT3 marker overrides. Missing or invalid values fall back to the
+/// compiled-in 1.8B template; no other model's convention is guessed.
+pub const HY_MT_BOS_MARKER: &str = "AiHyMtBosMarker";
+pub const HY_MT_USER_MARKER: &str = "AiHyMtUserMarker";
+pub const HY_MT_ASSISTANT_MARKER: &str = "AiHyMtAssistantMarker";
+
+/// The exact chat-template markers used for a Hy-MT translation model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HyMtTemplate {
+    pub bos: String,
+    pub user: String,
+    pub assistant: String,
+}
+
+impl Default for HyMtTemplate {
+    fn default() -> Self {
+        Self {
+            bos: wubi_ai_proto::HY_MT_BOS.to_owned(),
+            user: wubi_ai_proto::HY_MT_USER.to_owned(),
+            assistant: wubi_ai_proto::HY_MT_ASSISTANT.to_owned(),
+        }
+    }
+}
+
+/// A marker must be a single printable literal; it is never trimmed or edited.
+/// The actual model vocabulary decides later whether it is one special token.
+pub fn valid_hy_mt_marker(marker: &str) -> bool {
+    !marker.is_empty()
+        && marker.len() <= 128
+        && !marker.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+pub fn parse_hy_mt_template(
+    bos: Option<&str>,
+    user: Option<&str>,
+    assistant: Option<&str>,
+) -> HyMtTemplate {
+    let default = HyMtTemplate::default();
+    let pick = |value: Option<&str>, fallback: String| {
+        value
+            .filter(|value| valid_hy_mt_marker(value))
+            .map_or(fallback, str::to_owned)
+    };
+    HyMtTemplate {
+        bos: pick(bos, default.bos),
+        user: pick(user, default.user),
+        assistant: pick(assistant, default.assistant),
+    }
+}
+
+/// Reads overrides from the settings key. An absent or malformed override keeps
+/// the original template for that marker instead of failing translation.
+pub fn hy_mt_template() -> HyMtTemplate {
+    parse_hy_mt_template(
+        read_string(HY_MT_BOS_MARKER).as_deref(),
+        read_string(HY_MT_USER_MARKER).as_deref(),
+        read_string(HY_MT_ASSISTANT_MARKER).as_deref(),
+    )
+}
 
 pub(crate) fn read_string(name: &str) -> Option<String> {
     let mut buf = vec![0u16; 1024];
@@ -146,5 +205,19 @@ mod tests {
             parse_idle_seconds(None),
             Some(Duration::from_secs(DEFAULT_IDLE_SECONDS as u64))
         );
+    }
+
+    #[test]
+    fn absent_or_malformed_template_overrides_keep_the_original_markers() {
+        assert_eq!(parse_hy_mt_template(None, None, None), HyMtTemplate::default());
+        assert_eq!(
+            parse_hy_mt_template(Some(""), Some("has space"), Some("<x>\n")),
+            HyMtTemplate::default(),
+            "a malformed override must not become a guessed template"
+        );
+        let custom = parse_hy_mt_template(Some("<a>"), Some("<b>"), None);
+        assert_eq!(custom.bos, "<a>");
+        assert_eq!(custom.user, "<b>");
+        assert_eq!(custom.assistant, wubi_ai_proto::HY_MT_ASSISTANT);
     }
 }

@@ -1030,12 +1030,32 @@ fn run_management(
     let result = {
         let loaded = model.as_mut().expect("loaded above");
         let result = match purpose {
-            Purpose::Translation => loaded.translator.translate(
-                &Target::Auto,
-                wubi_ai_proto::TEST_TRANSLATION_TEXT,
-                deadline,
-                cancelled,
-            ),
+            // Both fixed directions run before this can report success. The
+            // check is only non-empty plus expected script; it makes no claim
+            // about translation quality or projector/template compatibility.
+            Purpose::Translation => loaded
+                .translator
+                .translate(
+                    &Target::Lang("英语".into()),
+                    wubi_ai_proto::TEST_TRANSLATION_TEXT,
+                    deadline,
+                    cancelled,
+                )
+                .and_then(|english| {
+                    loaded
+                        .translator
+                        .translate(
+                            &Target::Lang("中文".into()),
+                            wubi_ai_proto::TEST_TRANSLATION_TEXT_EN,
+                            deadline,
+                            cancelled,
+                        )
+                        .and_then(|chinese| {
+                            crate::translate::check_bidirectional_sample(&english, &chinese)
+                                .map(|()| english)
+                                .map_err(|why| TranslateError::Failed(why.into()))
+                        })
+                }),
             Purpose::General => crate::general::prompt(wubi_ai_proto::TEST_GENERAL_INSTRUCTION)
                 .map_err(|_| TranslateError::Failed("synthetic prompt rejected".into()))
                 .and_then(|prompt| loaded.translator.complete(&prompt, deadline, cancelled, false)),
@@ -1086,7 +1106,7 @@ fn run_management(
                 error: Some(ErrorCode::TooLong),
             }
         }
-        Err(TranslateError::Failed(_)) => {
+        Err(TranslateError::Template(_) | TranslateError::Failed(_)) => {
             if cancelled.load(Ordering::Acquire) {
                 // Cancellation does not invalidate the loaded cache.
                 publish(shared, Status::Ready, None, Some(&target), None);
@@ -1456,7 +1476,9 @@ fn worker(dll_dir: PathBuf, shared: Arc<Shared>, rx: Receiver<Msg>) {
                         loaded.last_used = Instant::now();
                         let outcome = call.map_err(|e| match e {
                             TranslateError::TooLong => ErrorCode::TooLong,
-                            TranslateError::Failed(_) => ErrorCode::Failed,
+                            TranslateError::Template(_) | TranslateError::Failed(_) => {
+                                ErrorCode::Failed
+                            }
                         });
                         if outcome.is_ok() || cancelled.load(Ordering::Acquire) {
                             publish(&shared, Status::Ready, None, Some(&loaded.target), None);

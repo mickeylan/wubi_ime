@@ -535,9 +535,21 @@ fn last_reply() -> &'static Mutex<Option<Reply>> {
     LAST.get_or_init(|| Mutex::new(None))
 }
 
-fn active_manage() -> &'static Mutex<Option<(u32, Arc<AtomicBool>)>> {
-    static ACTIVE: OnceLock<Mutex<Option<(u32, Arc<AtomicBool>)>>> = OnceLock::new();
+fn active_manage() -> &'static Mutex<Option<(u32, Arc<AtomicBool>, Purpose, ManageAction)>> {
+    static ACTIVE: OnceLock<Mutex<Option<(u32, Arc<AtomicBool>, Purpose, ManageAction)>>> =
+        OnceLock::new();
     ACTIVE.get_or_init(|| Mutex::new(None))
+}
+
+/// The manual operation that currently owns the worker, if any. Status uses it
+/// to show that purpose's real phase instead of a generic "worker busy" note;
+/// the operation itself is not queried, so this never blocks a screenshot.
+fn active_operation() -> Option<(Purpose, ManageAction)> {
+    active_manage().lock().ok().and_then(|active| {
+        active
+            .as_ref()
+            .map(|(_, _, purpose, action)| (*purpose, *action))
+    })
 }
 
 fn remember(reply: &Reply) {
@@ -682,11 +694,12 @@ fn cached_reply() -> Option<Reply> {
 /// no running process is reported as `ScreenshotWorkerNotRunning`.
 pub fn status(ai_enabled: bool) -> ScreenStatus {
     if busy_flag().swap(true, Ordering::AcqRel) {
-        return status_from(
+        return status_from_operation(
             cached_reply().as_ref(),
             ai_enabled,
             worker_present().load(Ordering::Acquire),
             true,
+            active_operation(),
         );
     }
     let result = exchange(
@@ -701,11 +714,12 @@ pub fn status(ai_enabled: bool) -> ScreenStatus {
         Err(ExchangeError::Unavailable) => {
             status_from(cached_reply().as_ref(), ai_enabled, false, false)
         }
-        Err(_) => status_from(
+        Err(_) => status_from_operation(
             cached_reply().as_ref(),
             ai_enabled,
             worker_present().load(Ordering::Acquire),
             true,
+            active_operation(),
         ),
     }
 }
@@ -720,7 +734,7 @@ pub fn manage(purpose: Purpose, action: ManageAction, id: u32) -> ScreenOutcome 
     }
     let flag = Arc::new(AtomicBool::new(false));
     if let Ok(mut active) = active_manage().lock() {
-        *active = Some((id, flag.clone()));
+        *active = Some((id, flag.clone(), purpose, action));
     }
     let method = match action {
         ManageAction::Load | ManageAction::Test => true,
@@ -735,7 +749,7 @@ pub fn manage(purpose: Purpose, action: ManageAction, id: u32) -> ScreenOutcome 
     if let Ok(mut active) = active_manage().lock() {
         if active
             .as_ref()
-            .is_some_and(|(active_id, _)| *active_id == id)
+            .is_some_and(|(active_id, _, _, _)| *active_id == id)
         {
             *active = None;
         }
@@ -776,7 +790,7 @@ pub fn manage(purpose: Purpose, action: ManageAction, id: u32) -> ScreenOutcome 
 /// forwards one cancel byte to the worker, so its inference stops promptly.
 pub fn cancel(id: u32) {
     if let Ok(active) = active_manage().lock() {
-        if let Some((active_id, flag)) = active.as_ref() {
+        if let Some((active_id, flag, _, _)) = active.as_ref() {
             if *active_id == id {
                 flag.store(true, Ordering::Release);
             }
@@ -916,6 +930,21 @@ fn status_from(
     worker_running: bool,
     busy: bool,
 ) -> ScreenStatus {
+    status_from_operation(reply, ai_enabled, worker_running, busy, None)
+}
+
+/// `manual` is the operation that currently owns the worker. While it runs the
+/// live cache cannot be sampled, so showing the generic "worker busy" note
+/// would hide the very transition the user just asked for. The targeted
+/// purpose instead shows `Loading` (load/test) or `Unloading` (unload); the
+/// other purpose keeps the explicit "could not sample" note.
+fn status_from_operation(
+    reply: Option<&Reply>,
+    ai_enabled: bool,
+    worker_running: bool,
+    busy: bool,
+    manual: Option<(Purpose, ManageAction)>,
+) -> ScreenStatus {
     let snapshots = std::array::from_fn(|index| {
         let purpose = [Purpose::Ocr, Purpose::Vision][index];
         let configured = reply.is_some_and(|reply| {
@@ -946,6 +975,20 @@ fn status_from(
             model = None;
             model_bytes = None;
         }
+        let manual_state = manual
+            .filter(|(target, _)| *target == purpose && worker_running && busy)
+            .map(|(_, action)| match action {
+                ManageAction::Unload => ModelState::Unloading,
+                ManageAction::Load | ManageAction::Test => ModelState::Loading,
+            });
+        if let Some(manual) = manual_state {
+            // The file name belongs to the previous cache, not to the file the
+            // operation is working on, so it must not be shown as fact here.
+            state = manual;
+            error = None;
+            model = None;
+            model_bytes = None;
+        }
         if state == ModelState::Failed && error.is_none() {
             error = Some(ErrorCode::Failed);
         }
@@ -959,6 +1002,8 @@ fn status_from(
             StatusNote::AiDisabled
         } else if !worker_running {
             StatusNote::ScreenshotWorkerNotRunning
+        } else if manual_state.is_some() {
+            StatusNote::None
         } else if busy {
             StatusNote::ScreenshotWorkerBusy
         } else if state == ModelState::NotLoaded && !configured {
@@ -1052,6 +1097,49 @@ mod tests {
             assert_eq!(snapshot.note, StatusNote::ScreenshotWorkerBusy);
         }
         assert!(status.busy);
+    }
+
+    #[test]
+    fn a_manual_operation_shows_its_own_phase_and_not_a_screenshot_busy_note() {
+        let load = status_from_operation(
+            Some(&reply()),
+            true,
+            true,
+            true,
+            Some((Purpose::Ocr, ManageAction::Load)),
+        );
+        // The target purpose is loading; the cached file name belongs to the
+        // previous cache and must not be presented as the file in flight.
+        assert_eq!(load.snapshots[0].state, ModelState::Loading);
+        assert_eq!(load.snapshots[0].note, StatusNote::None);
+        assert_eq!(load.snapshots[0].error, None);
+        assert_eq!(load.snapshots[0].model, None);
+        // The other purpose still cannot be sampled.
+        assert_eq!(load.snapshots[1].note, StatusNote::ScreenshotWorkerBusy);
+
+        let unload = status_from_operation(
+            Some(&reply()),
+            true,
+            true,
+            true,
+            Some((Purpose::Vision, ManageAction::Unload)),
+        );
+        assert_eq!(unload.snapshots[1].state, ModelState::Unloading);
+        assert_eq!(unload.snapshots[1].note, StatusNote::None);
+
+        // Without a live worker there is nothing to operate on, so the explicit
+        // "not running" fact wins over an optimistic phase.
+        let stopped = status_from_operation(
+            None,
+            true,
+            false,
+            true,
+            Some((Purpose::Ocr, ManageAction::Load)),
+        );
+        assert_eq!(
+            stopped.snapshots[0].note,
+            StatusNote::ScreenshotWorkerNotRunning
+        );
     }
 
     #[test]
