@@ -374,9 +374,11 @@ impl Watcher {
             let result = match wubi_ai_proto::win::call(request, CALL_TIMEOUT) {
                 Ok(Response::Text { text, .. }) => Ok(text),
                 Ok(Response::Error { code, .. }) => Err(code),
-                Ok(Response::Pong { .. }) | Ok(Response::Released { .. }) | Err(_) => {
-                    Err(ErrorCode::Failed)
-                }
+                Ok(Response::Pong { .. })
+                | Ok(Response::Released { .. })
+                | Ok(Response::Status { .. })
+                | Ok(Response::Managed { .. })
+                | Err(_) => Err(ErrorCode::Failed),
             };
             if tx.send(result).is_err() {
                 return;
@@ -473,8 +475,6 @@ thread_local! {
     static WATCHER: std::cell::RefCell<Option<Watcher>> = const { std::cell::RefCell::new(None) };
     static HOTKEY_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SCREEN_HOTKEY_SETTING: std::cell::Cell<u32> = const { std::cell::Cell::new(settings::DEFAULT_SCREENSHOT_HOTKEY) };
-    // All tray and hotkey launches share this message thread, including legacy modes.
-    static SCREEN_CHILD: std::cell::RefCell<Option<std::thread::JoinHandle<Option<std::process::Child>>>> = const { std::cell::RefCell::new(None) };
 }
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
@@ -804,6 +804,7 @@ fn tray_action(command: usize) -> Option<(&'static str, Option<&'static str>)> {
 }
 
 /// A pure single-flight gate, also testable without spawning a real process.
+#[cfg(test)]
 fn launch_if_idle<T>(
     slot: &mut Option<T>,
     finished: impl FnOnce(&mut T) -> bool,
@@ -827,29 +828,18 @@ fn launch_tray_action(command: usize) {
     else {
         return;
     };
-    let mut command = std::process::Command::new(dir.join(program));
-    command.current_dir(dir);
     if let Some(mode) = mode {
-        let Some(index) = crate::SCREEN_MODES.iter().position(|&m| m == mode) else { return };
-        SCREEN_CHILD.with_borrow_mut(|slot| {
-            if slot.as_ref().is_some_and(|handle| !handle.is_finished()) { return; }
-            let previous = slot.take().and_then(|handle| handle.join().ok().flatten());
-            launch_if_idle(slot, |handle| handle.is_finished(), || {
-                std::thread::Builder::new().spawn(move || {
-                    use std::io::{Read, Write};
-                    use std::process::Stdio;
-                    let mut child = match previous.and_then(|mut c| c.try_wait().ok()?.is_none().then_some(c)) {
-                        Some(child) => child,
-                        _ => command.arg("--screen-worker").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().ok()?,
-                    };
-                    child.stdin.as_mut()?.write_all(&[index as u8]).ok()?;
-                    let mut done = [0];
-                    child.stdout.as_mut()?.read_exact(&mut done).ok()?;
-                    (done == *b"!").then_some(child)
-                }).ok()
-            });
+        let Some(index) = crate::SCREEN_MODES.iter().position(|&m| m == mode) else {
+            return;
+        };
+        // The worker process is shared by screenshots and management. The
+        // launch is off the message thread so the tray stays responsive.
+        let _ = std::thread::Builder::new().spawn(move || {
+            crate::screen_worker::run_mode(index);
         });
     } else {
+        let mut command = std::process::Command::new(dir.join(program));
+        command.current_dir(dir);
         let _ = command.spawn();
     }
 }

@@ -77,6 +77,17 @@ pub const AI_MODEL_PATH: &str = "AiModelPath";
 pub const AI_CPU_ONLY: &str = "AiCpuOnly";
 /// Model used when [`AI_MODEL_PATH`] is not set.
 pub const DEFAULT_AI_MODEL: &str = r"E:\Users\Administrator\Downloads\Hy-MT3-1.8B-Q8_0.gguf";
+/// Seconds an on-demand model may stay unused before it is freed. `0` never
+/// frees it automatically. Both the AI service and the screenshot worker read
+/// this same value.
+pub const AI_IDLE_SECONDS: &str = "AiIdleSeconds";
+/// Accepted choices, shown in the settings combo in this order.
+pub const AI_IDLE_SECONDS_VALUES: [u32; 6] = [0, 30, 60, 120, 300, 600];
+pub const DEFAULT_AI_IDLE_SECONDS: u32 = 60;
+
+pub fn valid_ai_idle_seconds(seconds: u32) -> bool {
+    AI_IDLE_SECONDS_VALUES.contains(&seconds)
+}
 
 /// A hotkey needs Ctrl (Alt combinations reach the text service as system
 /// keys, if at all) and a letter or digit.
@@ -124,6 +135,7 @@ pub struct Config {
     pub association_size: u32,
     pub ai_enabled: bool,
     pub ai_cpu_only: bool,
+    pub ai_idle_seconds: u32,
     pub ai_hotkey_enabled: bool,
     pub ai_translate_key: u32,
     pub ai_commit_key: u32,
@@ -166,6 +178,7 @@ impl Default for Config {
             association_size: 5,
             ai_enabled: true,
             ai_cpu_only: false,
+            ai_idle_seconds: DEFAULT_AI_IDLE_SECONDS,
             ai_hotkey_enabled: true,
             ai_translate_key: HOTKEY_CTRL | HOTKEY_SHIFT | 'T' as u32,
             ai_commit_key: HOTKEY_CTRL | HOTKEY_SHIFT | 'Y' as u32,
@@ -234,6 +247,9 @@ impl Config {
                 .unwrap_or(d.association_size),
             ai_enabled: flag(AI_ENABLE, d.ai_enabled),
             ai_cpu_only: flag(AI_CPU_ONLY, d.ai_cpu_only),
+            ai_idle_seconds: get(AI_IDLE_SECONDS)
+                .filter(|&seconds| valid_ai_idle_seconds(seconds))
+                .unwrap_or(d.ai_idle_seconds),
             ai_hotkey_enabled: flag(AI_HOTKEY_ENABLE, d.ai_hotkey_enabled),
             ai_translate_key: get(AI_TRANSLATE_KEY)
                 .filter(|&k| valid_hotkey(k))
@@ -284,6 +300,7 @@ impl Config {
             (ASSOCIATION_SIZE, self.association_size),
             (AI_ENABLE, self.ai_enabled as u32),
             (AI_CPU_ONLY, self.ai_cpu_only as u32),
+            (AI_IDLE_SECONDS, self.ai_idle_seconds),
             (AI_HOTKEY_ENABLE, self.ai_hotkey_enabled as u32),
             (AI_TRANSLATE_KEY, self.ai_translate_key),
             (AI_COMMIT_KEY, self.ai_commit_key),
@@ -378,6 +395,27 @@ mod tests {
             _ => None,
         });
         assert_eq!(bad, Config::default());
+    }
+
+    #[test]
+    fn idle_seconds_accept_only_the_offered_choices() {
+        for seconds in AI_IDLE_SECONDS_VALUES {
+            let config = Config::from_values(|name| (name == AI_IDLE_SECONDS).then_some(seconds));
+            assert_eq!(config.ai_idle_seconds, seconds);
+        }
+        for seconds in [1, 15, 59, 61, 3600, u32::MAX] {
+            let config = Config::from_values(|name| (name == AI_IDLE_SECONDS).then_some(seconds));
+            assert_eq!(config.ai_idle_seconds, DEFAULT_AI_IDLE_SECONDS);
+        }
+        assert_eq!(
+            Config::from_values(|_| None).ai_idle_seconds,
+            DEFAULT_AI_IDLE_SECONDS
+        );
+        let stored: HashMap<_, _> = Config::default().values().into_iter().collect();
+        assert_eq!(
+            stored.get(AI_IDLE_SECONDS).copied(),
+            Some(DEFAULT_AI_IDLE_SECONDS)
+        );
     }
 
     #[test]

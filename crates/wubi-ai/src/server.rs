@@ -3,8 +3,9 @@
 //! keystroke-driven client never waits behind an older translation.
 //!
 //! The model is loaded by the first translation rather than at startup, reused
-//! for later ones, and freed again after [`IDLE_UNLOAD`] without a request, so
-//! an idle IME holds no model memory or VRAM.
+//! for later ones, and freed again after the idle period configured in the
+//! settings (`AiIdleSeconds`, 60 s by default) without a request, so an idle
+//! IME holds no model memory or VRAM.
 
 use std::fs::File;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
@@ -28,9 +29,12 @@ use windows::Win32::System::Pipes::{
 };
 use windows::core::HSTRING;
 use wubi_ai_proto::win::CurrentUser;
-use wubi_ai_proto::{ErrorCode, Request, Response, Target, read_request, write_response};
+use wubi_ai_proto::{
+    ErrorCode, ManageAction, MemoryBasis, ModelState, Purpose, Request, Response, StatusNote,
+    StatusSnapshot, Target, read_request, write_response,
+};
 
-use crate::gpu::{self, GpuMemory};
+use crate::gpu::{self, GpuMemory, ProcessVram};
 use crate::settings;
 use crate::translate::{TranslateError, Translator};
 
@@ -40,20 +44,34 @@ const JOB_DEADLINE: Duration = Duration::from_secs(60);
 /// How often the worker re-reads the AI switch and model path, so a change in
 /// the settings app swaps or frees the model without a restart.
 const SETTINGS_POLL: Duration = Duration::from_secs(5);
-/// A loaded model is freed (and its VRAM returned) after this long unused.
+/// The default idle deadline, kept for the unit tests that state the original
+/// 60-second contract. Production reads `AiIdleSeconds` through the settings.
+#[cfg(test)]
 const IDLE_UNLOAD: Duration = Duration::from_secs(60);
 const MAX_INSTANCES: u32 = 8;
 const BUFFER: u32 = 64 * 1024;
 /// How long the settings app waits for the release button to be acknowledged.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Upper bound for one manual load/unload/test. The caller must allow at least
+/// this much; a manual load can be slower than an ordinary translation.
+const MANAGE_TIMEOUT: Duration = Duration::from_secs(120);
+/// The fixed synthetic test is deliberately short.
+const TEST_DEADLINE: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Status {
     /// AI is on and a usable model is configured, but nothing is loaded: the
     /// next translation loads it.
     Idle,
     Loading,
     Ready,
+    /// A request is generating on the loaded model.
+    Running,
+    /// The loaded model is being freed.
+    Unloading,
+    /// The last load or generation for this purpose failed; a new request or
+    /// a manual load may retry it.
+    Failed,
     NoModel,
 }
 
@@ -91,6 +109,15 @@ fn general_model() -> Option<TargetModel> {
         kind: ModelKind::General,
         gpu_layers: gpu_layers(settings::cpu_only()),
     })
+}
+
+impl TargetModel {
+    fn purpose(&self) -> Purpose {
+        match self.kind {
+            ModelKind::Translation => Purpose::Translation,
+            ModelKind::General => Purpose::General,
+        }
+    }
 }
 
 /// Conservative opt-in via the configured general-model filename, not a claim
@@ -185,9 +212,15 @@ fn load_with_fallback<T>(
     })
 }
 
-/// Whether a model idle for `idle` should be freed.
+/// Whether a model idle for `idle` should be freed under the default deadline.
+#[cfg(test)]
 fn idle_expired(idle: Duration) -> bool {
     idle >= IDLE_UNLOAD
+}
+
+/// The configured deadline: `None` means automatic release is off.
+fn idle_expired_with(idle: Duration, limit: Option<Duration>) -> bool {
+    limit.is_some_and(|limit| idle >= limit)
 }
 
 /// A loaded model kept for the next translation. A resident model (large,
@@ -199,12 +232,56 @@ struct Loaded {
     resident: bool,
 }
 
+/// What the status reader may show about the one cache. It is updated together
+/// with `status` through `publish`, so a snapshot never mixes two transitions.
+#[derive(Clone, Default)]
+struct Detail {
+    activity: Option<Purpose>,
+    model: Option<LoadedInfo>,
+    failure: Option<Failure>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LoadedInfo {
+    purpose: Purpose,
+    /// File name only; the management protocol never receives a full path.
+    file: Option<String>,
+    bytes: Option<u64>,
+}
+
+impl LoadedInfo {
+    fn new(target: &TargetModel) -> Self {
+        let file = target
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+        let bytes = file
+            .as_ref()
+            .and_then(|_| std::fs::metadata(&target.path).ok())
+            .map(|metadata| metadata.len());
+        Self {
+            purpose: target.purpose(),
+            file,
+            bytes,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Failure {
+    purpose: Purpose,
+    code: ErrorCode,
+}
+
 struct Shared {
     status: Mutex<Status>,
     busy: AtomicBool,
     /// Request ID and cooperative stop flag. Cancellation never affects a
     /// different (including subsequently reused) request ID after this is cleared.
     active: Mutex<Option<(u32, Arc<AtomicBool>)>>,
+    detail: Mutex<Detail>,
 }
 
 enum Msg {
@@ -218,6 +295,20 @@ enum Msg {
     },
     /// Free the model now; the next translation loads it again.
     Release { reply: Sender<()> },
+    /// Manual load/unload/test. Runs on the same worker and cache as jobs.
+    Manage {
+        id: u32,
+        purpose: Purpose,
+        action: ManageAction,
+        cancelled: Arc<AtomicBool>,
+        reply: Sender<ManageOutcome>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ManageOutcome {
+    state: ModelState,
+    error: Option<ErrorCode>,
 }
 
 enum Work {
@@ -227,8 +318,20 @@ enum Work {
 
 /// Whether an idle model should be freed. Resident models wait for an explicit
 /// release or a settings change instead.
+#[cfg(test)]
 fn unload_due(resident: bool, idle: Duration) -> bool {
     !resident && idle_expired(idle)
+}
+
+/// The worker's actual rule: never free while a request is pending or running,
+/// never free a resident (preloaded) model, and honour the configured deadline.
+fn unload_due_with(
+    resident: bool,
+    idle: Duration,
+    limit: Option<Duration>,
+    busy: bool,
+) -> bool {
+    !busy && !resident && idle_expired_with(idle, limit)
 }
 
 /// Whether the startup/reload path may load the model before it is needed.
@@ -238,6 +341,209 @@ fn may_preload(released: bool, allowed: bool) -> bool {
 
 fn model_bytes(target: &TargetModel) -> u64 {
     std::fs::metadata(&target.path).map_or(0, |file| file.len())
+}
+
+fn load_failure_code(target: &TargetModel) -> ErrorCode {
+    if target.path.is_file() {
+        ErrorCode::Failed
+    } else {
+        ErrorCode::NoModel
+    }
+}
+
+/// Publishes a status transition and its detail under one lock order. Readers
+/// take `status` before `detail`, so they never observe a cache entry without
+/// the state that explains it.
+fn publish(
+    shared: &Shared,
+    status: Status,
+    activity: Option<Purpose>,
+    current: Option<&TargetModel>,
+    failure: Option<Failure>,
+) {
+    // Resolve the file facts before locking so a slow disk does not block
+    // status readers.
+    let model = current.map(LoadedInfo::new);
+    let mut status_guard = shared.status.lock().unwrap();
+    let mut detail = shared.detail.lock().unwrap();
+    *status_guard = status;
+    detail.activity = activity;
+    detail.model = model;
+    detail.failure = failure;
+}
+
+/// Frees the resident model on the worker thread and shows `Unloading` while
+/// the call may still be returning memory. The caller publishes the final
+/// idle/no-model state afterwards.
+fn unload_cache(shared: &Shared, model: &mut Option<Loaded>) {
+    if let Some(loaded) = model.take() {
+        publish(
+            shared,
+            Status::Unloading,
+            Some(loaded.target.purpose()),
+            Some(&loaded.target),
+            None,
+        );
+        drop(loaded);
+    }
+}
+
+fn model_ready(shared: &Shared) -> bool {
+    matches!(*shared.status.lock().unwrap(), Status::Ready | Status::Running)
+}
+
+/// Starts a management or release operation. Loading, inference and unloading
+/// are mutually exclusive with every other request.
+fn begin_operation(shared: &Shared) -> Result<(), ErrorCode> {
+    match *shared.status.lock().unwrap() {
+        Status::Loading => return Err(ErrorCode::Loading),
+        Status::Running | Status::Unloading => return Err(ErrorCode::Busy),
+        _ => {}
+    }
+    if shared.busy.swap(true, Ordering::AcqRel) {
+        return Err(ErrorCode::Busy);
+    }
+    Ok(())
+}
+
+/// Whether a new job may start. `Failed` is deliberately allowed: the user can
+/// retry after a load or generation error.
+fn job_may_start(status: Status) -> Result<(), ErrorCode> {
+    match status {
+        Status::Ready | Status::Idle | Status::Failed => Ok(()),
+        Status::Loading => Err(ErrorCode::Loading),
+        Status::Running | Status::Unloading => Err(ErrorCode::Busy),
+        Status::NoModel => Err(ErrorCode::NoModel),
+    }
+}
+
+fn model_state_for(purpose: Purpose, status: Status, detail: &Detail) -> ModelState {
+    let active = detail.activity == Some(purpose);
+    match status {
+        Status::Loading if active => return ModelState::Loading,
+        Status::Running if active => return ModelState::Running,
+        Status::Unloading if active => return ModelState::Unloading,
+        _ => {}
+    }
+    // A failure belongs to one purpose. It must not hide a model that is still
+    // loaded and usable for the other purpose.
+    if detail
+        .failure
+        .is_some_and(|failure| failure.purpose == purpose)
+    {
+        return ModelState::Failed;
+    }
+    if detail
+        .model
+        .as_ref()
+        .is_some_and(|model| model.purpose == purpose)
+    {
+        return ModelState::Ready;
+    }
+    ModelState::NotLoaded
+}
+
+/// Pure mapping from one real cache state to the four purpose snapshots.
+/// `usage` is `None` when DXGI could not measure this process; the protocol
+/// then carries no number at all rather than zero.
+fn snapshots_for(
+    status: Status,
+    detail: &Detail,
+    usage: Option<ProcessVram>,
+    ai_enabled: bool,
+    general_configured: bool,
+) -> [StatusSnapshot; 4] {
+    let (memory_basis, process_vram, adapter_total) = match usage {
+        Some(usage) => (
+            MemoryBasis::ProcessLocal,
+            Some(usage.used),
+            Some(usage.adapter_total),
+        ),
+        None => (MemoryBasis::Unavailable, None, None),
+    };
+    std::array::from_fn(|index| {
+        let purpose = Purpose::ALL[index];
+        let state = model_state_for(purpose, status, detail);
+        let current = detail
+            .model
+            .as_ref()
+            .filter(|model| model.purpose == purpose);
+        let error = if state == ModelState::Failed {
+            detail
+                .failure
+                .filter(|failure| failure.purpose == purpose)
+                .map(|failure| failure.code)
+        } else {
+            None
+        };
+        // A live cache wins over a configuration note: after the user clears
+        // the general path, the old model stays resident until the worker
+        // notices, and the panel must not say "not configured" while showing
+        // that loaded file.
+        let idle = matches!(state, ModelState::NotLoaded | ModelState::Failed);
+        let note = if !ai_enabled {
+            StatusNote::AiDisabled
+        } else if purpose.has_vision_files() {
+            StatusNote::ImageInScreenshotProcess
+        } else if purpose == Purpose::General && !general_configured && idle {
+            StatusNote::NoModelConfigured
+        } else if error == Some(ErrorCode::NoModel) {
+            StatusNote::NoModelConfigured
+        } else {
+            StatusNote::None
+        };
+        StatusSnapshot {
+            purpose,
+            state,
+            note,
+            error,
+            memory_basis,
+            model: current.and_then(|model| model.file.clone()),
+            model_bytes: current.and_then(|model| model.bytes),
+            process_vram,
+            adapter_total,
+        }
+    })
+}
+
+fn current_state(shared: &Shared, purpose: Purpose) -> ModelState {
+    // Hold the status lock while copying the detail: `publish` updates both
+    // under the same lock order, so one snapshot never mixes two transitions.
+    let status_guard = shared.status.lock().unwrap();
+    let status = *status_guard;
+    let detail = shared.detail.lock().unwrap().clone();
+    drop(status_guard);
+    model_state_for(purpose, status, &detail)
+}
+
+/// Replaces the two image purposes with the screenshot worker's real cache.
+/// The screenshot cache never lives in this process; this is a bounded query,
+/// not a second copy of the model.
+fn merge_screen(
+    mut snapshots: [StatusSnapshot; 4],
+    screen: crate::screen_worker::ScreenStatus,
+) -> [StatusSnapshot; 4] {
+    snapshots[Purpose::Ocr as usize] = screen.snapshots[0].clone();
+    snapshots[Purpose::Vision as usize] = screen.snapshots[1].clone();
+    snapshots
+}
+
+fn status_response(shared: &Shared) -> Response {
+    let status_guard = shared.status.lock().unwrap();
+    let status = *status_guard;
+    let detail = shared.detail.lock().unwrap().clone();
+    drop(status_guard);
+    let snapshots = snapshots_for(
+        status,
+        &detail,
+        gpu::process_usage(),
+        settings::enabled(),
+        settings::general_model_path().is_some(),
+    );
+    let screen = crate::screen_worker::status(settings::enabled());
+    Response::Status {
+        snapshots: merge_screen(snapshots, screen),
+    }
 }
 
 fn load_model(
@@ -342,6 +648,7 @@ pub fn serve(dll_dir: PathBuf) -> Result<(), String> {
         status: Mutex::new(Status::Idle),
         busy: AtomicBool::new(false),
         active: Mutex::new(None),
+        detail: Mutex::new(Detail::default()),
     });
     let (tx, rx) = mpsc::channel();
     {
@@ -401,8 +708,14 @@ pub fn serve(dll_dir: PathBuf) -> Result<(), String> {
 fn handle_client(mut pipe: File, shared: &Shared, tx: &Sender<Msg>) {
     let response = match read_request(&mut pipe) {
         Ok(Request::Ping) => Response::Pong {
-            model_ready: *shared.status.lock().unwrap() == Status::Ready,
+            model_ready: model_ready(shared),
         },
+        Ok(Request::Status) => status_response(shared),
+        Ok(Request::Manage {
+            id,
+            purpose,
+            action,
+        }) => manage(shared, tx, id, purpose, action),
         Ok(Request::Translate { id, target, text }) => {
             match submit(shared, tx, id, Work::Translate { target, text }) {
                 Ok(text) => Response::Text { id, text },
@@ -443,17 +756,12 @@ fn handle_client(mut pipe: File, shared: &Shared, tx: &Sender<Msg>) {
 /// Frees the model on the owning worker thread. A running translation cannot be
 /// interrupted, so it is reported as busy instead of queued behind it.
 fn release(shared: &Shared, tx: &Sender<Msg>) -> Response {
-    {
-        let status = *shared.status.lock().unwrap();
-        if shared.busy.load(Ordering::Acquire) || status == Status::Loading {
-            return Response::Error {
-                id: 0,
-                code: ErrorCode::Busy,
-            };
-        }
+    if let Err(code) = begin_operation(shared) {
+        return Response::Error { id: 0, code };
     }
     let (reply, answer) = mpsc::channel();
     if tx.send(Msg::Release { reply }).is_err() {
+        shared.busy.store(false, Ordering::Release);
         return Response::Error {
             id: 0,
             code: ErrorCode::Failed,
@@ -461,10 +769,348 @@ fn release(shared: &Shared, tx: &Sender<Msg>) -> Response {
     }
     match answer.recv_timeout(RELEASE_TIMEOUT) {
         Ok(()) => Response::Released { model_ready: false },
+        // The worker still owns the operation; it clears `busy` when done.
         Err(_) => Response::Error {
             id: 0,
             code: ErrorCode::Failed,
         },
+    }
+}
+
+/// Manual load/unload/test for one purpose. The request carries no path or
+/// text; the server reads only its own configured model files.
+fn manage(
+    shared: &Shared,
+    tx: &Sender<Msg>,
+    id: u32,
+    purpose: Purpose,
+    action: ManageAction,
+) -> Response {
+    let started = Instant::now();
+    let elapsed = || started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+    if purpose.has_vision_files() {
+        // The image cache belongs to the screenshot worker. Route the manual
+        // operation there; this service never loads a second copy.
+        let outcome = crate::screen_worker::manage(purpose, action, id);
+        return Response::Managed {
+            id,
+            purpose,
+            state: outcome.state,
+            error: outcome.error,
+            elapsed_ms: outcome.elapsed_ms,
+        };
+    }
+    if let Err(code) = begin_operation(shared) {
+        return Response::Managed {
+            id,
+            purpose,
+            state: current_state(shared, purpose),
+            error: Some(code),
+            elapsed_ms: elapsed(),
+        };
+    }
+    let cancelled = Arc::new(AtomicBool::new(false));
+    *shared.active.lock().unwrap() = Some((id, cancelled.clone()));
+    let (reply, answer) = mpsc::channel();
+    if tx
+        .send(Msg::Manage {
+            id,
+            purpose,
+            action,
+            cancelled,
+            reply,
+        })
+        .is_err()
+    {
+        *shared.active.lock().unwrap() = None;
+        shared.busy.store(false, Ordering::Release);
+        return Response::Managed {
+            id,
+            purpose,
+            state: current_state(shared, purpose),
+            error: Some(ErrorCode::Failed),
+            elapsed_ms: elapsed(),
+        };
+    }
+    match answer.recv_timeout(MANAGE_TIMEOUT) {
+        Ok(outcome) => Response::Managed {
+            id,
+            purpose,
+            state: outcome.state,
+            error: outcome.error,
+            elapsed_ms: elapsed(),
+        },
+        // The worker still owns the operation; it clears `busy` when done.
+        Err(_) => Response::Managed {
+            id,
+            purpose,
+            state: current_state(shared, purpose),
+            error: Some(ErrorCode::Failed),
+            elapsed_ms: elapsed(),
+        },
+    }
+}
+
+/// Runs one management action on the worker thread. The text service hosts
+/// translation and general text models; OCR and vision caches belong to the
+/// screenshot worker and are reported as unsupported here instead of being
+/// guessed or silently duplicated.
+fn run_management(
+    shared: &Shared,
+    model: &mut Option<Loaded>,
+    failed: &mut Option<TargetModel>,
+    released: &mut bool,
+    purpose: Purpose,
+    action: ManageAction,
+    cancelled: &AtomicBool,
+    api: Option<&'static crate::llama::Api>,
+    gpu_backend: bool,
+) -> ManageOutcome {
+    if purpose.has_vision_files() {
+        return ManageOutcome {
+            state: ModelState::NotLoaded,
+            error: Some(ErrorCode::Unsupported),
+        };
+    }
+    let want = match purpose {
+        Purpose::Translation => Some(translation_model()),
+        Purpose::General => general_model(),
+        Purpose::Ocr | Purpose::Vision => unreachable!(),
+    };
+    let final_idle = if settings::enabled() && api.is_some() {
+        Status::Idle
+    } else {
+        Status::NoModel
+    };
+
+    if action == ManageAction::Unload {
+        let matching = model
+            .as_ref()
+            .is_some_and(|loaded| loaded.target.purpose() == purpose);
+        if matching {
+            unload_cache(shared, model);
+            *released = true;
+            publish(shared, final_idle, None, None, None);
+        } else if current_state(shared, purpose) == ModelState::Failed {
+            // A failed load leaves no cache; unloading clears the error so the
+            // next explicit load starts clean. Another purpose's loaded model
+            // stays resident and visible.
+            if failed
+                .as_ref()
+                .is_some_and(|target| target.purpose() == purpose)
+            {
+                *failed = None;
+            }
+            let current = model.as_ref().map(|loaded| &loaded.target);
+            let status = if current.is_some() {
+                Status::Ready
+            } else {
+                final_idle
+            };
+            publish(shared, status, None, current, None);
+        }
+        return ManageOutcome {
+            state: current_state(shared, purpose),
+            error: None,
+        };
+    }
+
+    let Some(want) = want else {
+        // A missing general model fails only that purpose; an already loaded
+        // translation model stays resident and must remain visible.
+        publish(
+            shared,
+            Status::Failed,
+            None,
+            model.as_ref().map(|loaded| &loaded.target),
+            Some(Failure {
+                purpose,
+                code: ErrorCode::NoModel,
+            }),
+        );
+        return ManageOutcome {
+            state: ModelState::Failed,
+            error: Some(ErrorCode::NoModel),
+        };
+    };
+    if !settings::enabled() || api.is_none() {
+        unload_cache(shared, model);
+        publish(shared, Status::NoModel, None, None, None);
+        return ManageOutcome {
+            state: ModelState::NotLoaded,
+            error: Some(ErrorCode::NoModel),
+        };
+    }
+    let api = api.expect("checked above");
+    if cancelled.load(Ordering::Acquire) {
+        return ManageOutcome {
+            state: current_state(shared, purpose),
+            error: Some(ErrorCode::Failed),
+        };
+    }
+    // An explicit load/test is a new user intent; it may retry after a manual
+    // release or a previous failure.
+    *released = false;
+
+    if model
+        .as_ref()
+        .is_none_or(|loaded| loaded.target != want)
+    {
+        unload_cache(shared, model);
+        publish(
+            shared,
+            Status::Loading,
+            Some(want.purpose()),
+            Some(&want),
+            None,
+        );
+        *failed = None;
+        let bytes = model_bytes(&want);
+        let gpu = if gpu_backend {
+            live_budget(api)
+        } else {
+            None
+        };
+        let resident = gpu::preload_allowed(want.gpu_layers == 0, gpu_backend, gpu, bytes);
+        match load_model(api, &want, resident) {
+            Some(loaded) => {
+                *model = Some(loaded);
+                *released = false;
+                publish(shared, Status::Ready, None, Some(&want), None);
+            }
+            None => {
+                *failed = Some(want.clone());
+                let code = load_failure_code(&want);
+                publish(
+                    shared,
+                    Status::Failed,
+                    None,
+                    None,
+                    Some(Failure { purpose, code }),
+                );
+                return ManageOutcome {
+                    state: ModelState::Failed,
+                    error: Some(code),
+                };
+            }
+        }
+    } else {
+        // Reusing the cache is still activity: a manual load must not be
+        // followed immediately by the idle timer freeing it.
+        if let Some(loaded) = model.as_mut() {
+            loaded.last_used = Instant::now();
+        }
+        publish(shared, Status::Ready, None, Some(&want), None);
+    }
+
+    *released = false;
+    if action == ManageAction::Load {
+        return ManageOutcome {
+            state: ModelState::Ready,
+            error: None,
+        };
+    }
+
+    // Test uses a compiled-in sample; no client text is involved.
+    let cache_purpose = model
+        .as_ref()
+        .map_or(purpose, |loaded| loaded.target.purpose());
+    let target = model
+        .as_ref()
+        .map(|loaded| loaded.target.clone())
+        .expect("loaded above");
+    publish(
+        shared,
+        Status::Running,
+        Some(cache_purpose),
+        Some(&target),
+        None,
+    );
+    let deadline = Instant::now() + TEST_DEADLINE;
+    let result = {
+        let loaded = model.as_mut().expect("loaded above");
+        let result = match purpose {
+            Purpose::Translation => loaded.translator.translate(
+                &Target::Auto,
+                wubi_ai_proto::TEST_TRANSLATION_TEXT,
+                deadline,
+                cancelled,
+            ),
+            Purpose::General => crate::general::prompt(wubi_ai_proto::TEST_GENERAL_INSTRUCTION)
+                .map_err(|_| TranslateError::Failed("synthetic prompt rejected".into()))
+                .and_then(|prompt| loaded.translator.complete(&prompt, deadline, cancelled, false)),
+            Purpose::Ocr | Purpose::Vision => unreachable!(),
+        };
+        // Even a failed test proves the cache was just used; keep it long
+        // enough for the user to retry before the idle timer frees it.
+        loaded.last_used = Instant::now();
+        result
+    };
+    match result {
+        Ok(text) if !text.trim().is_empty() => {
+            publish(shared, Status::Ready, None, Some(&target), None);
+            ManageOutcome {
+                state: ModelState::Ready,
+                error: None,
+            }
+        }
+        Ok(_) => {
+            publish(
+                shared,
+                Status::Failed,
+                None,
+                Some(&target),
+                Some(Failure {
+                    purpose: cache_purpose,
+                    code: ErrorCode::Failed,
+                }),
+            );
+            ManageOutcome {
+                state: ModelState::Failed,
+                error: Some(ErrorCode::Failed),
+            }
+        }
+        Err(TranslateError::TooLong) => {
+            publish(
+                shared,
+                Status::Failed,
+                None,
+                Some(&target),
+                Some(Failure {
+                    purpose: cache_purpose,
+                    code: ErrorCode::TooLong,
+                }),
+            );
+            ManageOutcome {
+                state: ModelState::Failed,
+                error: Some(ErrorCode::TooLong),
+            }
+        }
+        Err(TranslateError::Failed(_)) => {
+            if cancelled.load(Ordering::Acquire) {
+                // Cancellation does not invalidate the loaded cache.
+                publish(shared, Status::Ready, None, Some(&target), None);
+                ManageOutcome {
+                    state: ModelState::Ready,
+                    error: Some(ErrorCode::Failed),
+                }
+            } else {
+                publish(
+                    shared,
+                    Status::Failed,
+                    None,
+                    Some(&target),
+                    Some(Failure {
+                        purpose: cache_purpose,
+                        code: ErrorCode::Failed,
+                    }),
+                );
+                ManageOutcome {
+                    state: ModelState::Failed,
+                    error: Some(ErrorCode::Failed),
+                }
+            }
+        }
     }
 }
 
@@ -511,21 +1157,23 @@ fn cancel(shared: &Shared, id: u32) -> Response {
     {
         flag.store(true, Ordering::Release);
     }
+    // A manual image operation has its own ID and worker; the same Cancel
+    // request can stop it without touching the text cache.
+    crate::screen_worker::cancel(id);
     Response::Released {
-        model_ready: *shared.status.lock().unwrap() == Status::Ready,
+        model_ready: model_ready(shared),
     }
 }
 
 fn submit(shared: &Shared, tx: &Sender<Msg>, id: u32, work: Work) -> Result<String, ErrorCode> {
-    match *shared.status.lock().unwrap() {
-        // Both mean "a job may be started now": Idle loads the model on the way.
-        Status::Ready | Status::Idle => {}
-        Status::Loading => return Err(ErrorCode::Loading),
-        Status::NoModel => {
+    match job_may_start(*shared.status.lock().unwrap()) {
+        Ok(()) => {}
+        Err(ErrorCode::NoModel) => {
             // The user may have fixed the model path in settings since.
             let _ = tx.send(Msg::Reload);
             return Err(ErrorCode::NoModel);
         }
+        Err(code) => return Err(code),
     }
     if shared.busy.swap(true, Ordering::AcqRel) {
         return Err(ErrorCode::Busy);
@@ -577,7 +1225,6 @@ fn live_budget(api: &crate::llama::Api) -> Option<GpuMemory> {
 }
 
 fn worker(dll_dir: PathBuf, shared: Arc<Shared>, rx: Receiver<Msg>) {
-    let set_status = |s| *shared.status.lock().unwrap() = s;
     let api = match crate::llama::load(&dll_dir) {
         Ok(api) => Some(api),
         Err(e) => {
@@ -598,12 +1245,19 @@ fn worker(dll_dir: PathBuf, shared: Arc<Shared>, rx: Receiver<Msg>) {
     let gpu_backend =
         api.is_some_and(|api| crate::llama::devices(api).iter().any(|device| !device.2));
     loop {
+        // Every iteration re-reads the setting, so a changed deadline applies
+        // without restarting the service.
+        let idle_limit = settings::idle_seconds();
         // Wake up no later than the idle deadline of the loaded model.
         let wait = match &model {
             Some(loaded) if loaded.resident => SETTINGS_POLL,
-            Some(loaded) => IDLE_UNLOAD
-                .saturating_sub(loaded.last_used.elapsed())
-                .min(SETTINGS_POLL),
+            Some(loaded) => idle_limit
+                .map(|limit| {
+                    limit
+                        .saturating_sub(loaded.last_used.elapsed())
+                        .min(SETTINGS_POLL)
+                })
+                .unwrap_or(SETTINGS_POLL),
             None => SETTINGS_POLL,
         };
         let (msg, polled) = match rx.recv_timeout(wait.max(Duration::from_millis(50))) {
@@ -612,28 +1266,34 @@ fn worker(dll_dir: PathBuf, shared: Arc<Shared>, rx: Receiver<Msg>) {
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
         // Freeing the model here, on the worker thread that owns it, returns
-        // its weights and context memory to the driver.
-        if model
-            .as_ref()
-            .is_some_and(|loaded| unload_due(loaded.resident, loaded.last_used.elapsed()))
-        {
-            model = None;
-            set_status(Status::Idle);
+        // its weights and context memory to the driver. A pending or running
+        // request keeps it alive; a resident preload is exempt by design.
+        let busy = shared.busy.load(Ordering::Acquire);
+        if model.as_ref().is_some_and(|loaded| {
+            unload_due_with(
+                loaded.resident,
+                loaded.last_used.elapsed(),
+                idle_limit,
+                busy,
+            )
+        }) {
+            unload_cache(&shared, &mut model);
+            publish(&shared, Status::Idle, None, None, None);
         }
         match msg {
             Msg::Reload => {
                 if !settings::enabled() {
                     // Frees the VRAM while AI features are off.
-                    model = None;
+                    unload_cache(&shared, &mut model);
                     failed = None;
-                    set_status(Status::NoModel);
+                    publish(&shared, Status::NoModel, None, None, None);
                     continue;
                 }
                 // Without the llama.cpp DLLs no model can load, at any time.
                 if api.is_none() {
-                    model = None;
+                    unload_cache(&shared, &mut model);
                     failed = None;
-                    set_status(Status::NoModel);
+                    publish(&shared, Status::NoModel, None, None, None);
                     continue;
                 }
                 let hy = translation_model();
@@ -644,14 +1304,21 @@ fn worker(dll_dir: PathBuf, shared: Arc<Shared>, rx: Receiver<Msg>) {
                     gpu_backend, gpu, general.as_ref().map_or(0, model_bytes),
                 );
                 if model.as_ref().is_some_and(|loaded| loaded.target == want) {
-                    set_status(Status::Ready);
+                    publish(&shared, Status::Ready, None, Some(&want), None);
                     continue;
                 }
                 // Another file, or another CPU/GPU choice: free the old model
                 // before deciding whether to preload the new one.
-                model = None;
+                unload_cache(&shared, &mut model);
                 if polled && failed.as_ref() == Some(&want) {
-                    set_status(Status::NoModel);
+                    let code = load_failure_code(&want);
+                    publish(
+                        &shared,
+                        Status::Failed,
+                        None,
+                        None,
+                        Some(Failure { purpose: want.purpose(), code }),
+                    );
                     continue;
                 }
                 failed = None;
@@ -664,7 +1331,7 @@ fn worker(dll_dir: PathBuf, shared: Arc<Shared>, rx: Receiver<Msg>) {
                 ) {
                     // Loading here keeps the first translation fast. A request
                     // arriving meanwhile is answered `Loading`, not queued.
-                    set_status(Status::Loading);
+                    publish(&shared, Status::Loading, Some(want.purpose()), Some(&want), None);
                     model = load_with_fallback(&want, fallback.as_ref(), |candidate| {
                         let gpu = api.filter(|_| gpu_backend && hy.gpu_layers != 0).and_then(live_budget);
                         if !gpu::preload_allowed(
@@ -676,13 +1343,26 @@ fn worker(dll_dir: PathBuf, shared: Arc<Shared>, rx: Receiver<Msg>) {
                     });
                     failed = model.as_ref().is_none_or(|loaded| loaded.target != want)
                         .then(|| want.clone());
-                    set_status(if model.is_some() {
-                        Status::Ready
+                    if model.is_some() {
+                        publish(
+                            &shared,
+                            Status::Ready,
+                            None,
+                            model.as_ref().map(|loaded| &loaded.target),
+                            None,
+                        );
                     } else {
-                        Status::NoModel
-                    });
+                        let code = load_failure_code(&want);
+                        publish(
+                            &shared,
+                            Status::Failed,
+                            None,
+                            None,
+                            Some(Failure { purpose: want.purpose(), code }),
+                        );
+                    }
                 } else {
-                    set_status(Status::Idle);
+                    publish(&shared, Status::Idle, None, None, None);
                 }
             }
             Msg::Job {
@@ -703,8 +1383,8 @@ fn worker(dll_dir: PathBuf, shared: Arc<Shared>, rx: Receiver<Msg>) {
                 if let Some(want) = &want {
                     if model.as_ref().is_none_or(|loaded| loaded.target != *want) {
                         // Translation and general models are mutually exclusive.
-                        drop(model.take());
-                        set_status(Status::Loading);
+                        unload_cache(&shared, &mut model);
+                        publish(&shared, Status::Loading, Some(want.purpose()), Some(want), None);
                         let fallback = matches!(&work, Work::Translate { .. }).then_some(&hy);
                         model = load_with_fallback(want, fallback, |candidate| {
                             if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
@@ -725,18 +1405,39 @@ fn worker(dll_dir: PathBuf, shared: Arc<Shared>, rx: Receiver<Msg>) {
                         });
                         failed = model.as_ref().is_none_or(|loaded| loaded.target != *want)
                             .then(|| want.clone());
-                        set_status(if model.is_some() {
-                            Status::Ready
+                        if model.is_some() {
+                            publish(
+                                &shared,
+                                Status::Ready,
+                                None,
+                                model.as_ref().map(|loaded| &loaded.target),
+                                None,
+                            );
                         } else {
-                            Status::NoModel
-                        });
+                            let code = load_failure_code(want);
+                            publish(
+                                &shared,
+                                Status::Failed,
+                                None,
+                                None,
+                                Some(Failure { purpose: want.purpose(), code }),
+                            );
+                        }
                     }
                 } else {
-                    model = None;
-                    set_status(Status::NoModel);
+                    unload_cache(&shared, &mut model);
+                    publish(&shared, Status::NoModel, None, None, None);
                 }
                 let result = match model.as_mut() {
                     Some(loaded) => {
+                        let cache_purpose = loaded.target.purpose();
+                        publish(
+                            &shared,
+                            Status::Running,
+                            Some(cache_purpose),
+                            Some(&loaded.target),
+                            None,
+                        );
                         let call = match &work {
                             Work::Translate { target, text } => {
                                 if loaded.target.kind == ModelKind::General {
@@ -753,10 +1454,23 @@ fn worker(dll_dir: PathBuf, shared: Arc<Shared>, rx: Receiver<Msg>) {
                                 .complete(prompt, deadline, &cancelled, false),
                         };
                         loaded.last_used = Instant::now();
-                        call.map_err(|e| match e {
+                        let outcome = call.map_err(|e| match e {
                             TranslateError::TooLong => ErrorCode::TooLong,
                             TranslateError::Failed(_) => ErrorCode::Failed,
-                        })
+                        });
+                        if outcome.is_ok() || cancelled.load(Ordering::Acquire) {
+                            publish(&shared, Status::Ready, None, Some(&loaded.target), None);
+                        } else {
+                            let code = outcome.as_ref().err().copied().unwrap_or(ErrorCode::Failed);
+                            publish(
+                                &shared,
+                                Status::Failed,
+                                None,
+                                Some(&loaded.target),
+                                Some(Failure { purpose: cache_purpose, code }),
+                            );
+                        }
+                        outcome
                     }
                     None => Err(ErrorCode::NoModel),
                 };
@@ -773,15 +1487,51 @@ fn worker(dll_dir: PathBuf, shared: Arc<Shared>, rx: Receiver<Msg>) {
             }
             Msg::Release { reply } => {
                 // Drop on this thread so llama.cpp returns the VRAM here.
-                model = None;
+                unload_cache(&shared, &mut model);
                 failed = None;
                 released = true;
-                set_status(if settings::enabled() && api.is_some() {
-                    Status::Idle
-                } else {
-                    Status::NoModel
-                });
+                publish(
+                    &shared,
+                    if settings::enabled() && api.is_some() {
+                        Status::Idle
+                    } else {
+                        Status::NoModel
+                    },
+                    None,
+                    None,
+                    None,
+                );
+                shared.busy.store(false, Ordering::Release);
                 let _ = reply.send(());
+            }
+            Msg::Manage {
+                id,
+                purpose,
+                action,
+                cancelled,
+                reply,
+            } => {
+                let outcome = run_management(
+                    &shared,
+                    &mut model,
+                    &mut failed,
+                    &mut released,
+                    purpose,
+                    action,
+                    &cancelled,
+                    api,
+                    gpu_backend,
+                );
+                let mut active = shared.active.lock().unwrap();
+                if active
+                    .as_ref()
+                    .is_some_and(|(active_id, _)| *active_id == id)
+                {
+                    *active = None;
+                }
+                drop(active);
+                shared.busy.store(false, Ordering::Release);
+                let _ = reply.send(outcome);
             }
         }
     }
@@ -819,6 +1569,46 @@ mod tests {
             "preloaded model stays"
         );
         assert!(!unload_due(false, Duration::from_secs(59)));
+    }
+
+    #[test]
+    fn configured_idle_seconds_and_busy_state_control_unloading() {
+        assert!(idle_expired_with(Duration::from_secs(30), Some(Duration::from_secs(30))));
+        assert!(!idle_expired_with(Duration::from_secs(10), Some(Duration::from_secs(30))));
+        assert!(
+            !idle_expired_with(Duration::from_secs(86_400), None),
+            "0 disables automatic release"
+        );
+        assert!(unload_due_with(
+            false,
+            Duration::from_secs(120),
+            Some(Duration::from_secs(120)),
+            false
+        ));
+        assert!(
+            !unload_due_with(
+                false,
+                Duration::from_secs(120),
+                Some(Duration::from_secs(60)),
+                true
+            ),
+            "a pending or running request keeps its model"
+        );
+        assert!(
+            !unload_due_with(
+                true,
+                Duration::from_secs(3_600),
+                Some(Duration::from_secs(30)),
+                false
+            ),
+            "a preloaded resident model is exempt from the idle deadline"
+        );
+        assert!(!unload_due_with(
+            false,
+            Duration::from_secs(3_600),
+            None,
+            false
+        ));
     }
 
     #[test]
@@ -1003,6 +1793,218 @@ mod tests {
         assert_eq!(attempts, 1, "no load is attempted after cancellation");
     }
 
+    fn shared_with(status: Status, detail: Detail) -> Shared {
+        Shared {
+            status: Mutex::new(status),
+            busy: AtomicBool::new(false),
+            active: Mutex::new(None),
+            detail: Mutex::new(detail),
+        }
+    }
+
+    fn loaded(purpose: Purpose) -> LoadedInfo {
+        LoadedInfo {
+            purpose,
+            file: Some("synthetic.gguf".into()),
+            bytes: Some(1 << 30),
+        }
+    }
+
+    #[test]
+    fn status_reports_the_real_cache_per_purpose_and_measured_memory() {
+        let detail = Detail {
+            model: Some(loaded(Purpose::General)),
+            ..Detail::default()
+        };
+        let usage = ProcessVram {
+            adapter_total: 12 << 30,
+            budget: 10 << 30,
+            used: 512 << 20,
+        };
+        let snapshots = snapshots_for(Status::Ready, &detail, Some(usage), true, true);
+        assert_eq!(snapshots[0].purpose, Purpose::Translation);
+        assert_eq!(snapshots[0].state, ModelState::NotLoaded);
+        assert_eq!(snapshots[0].model, None);
+        assert_eq!(snapshots[1].state, ModelState::Ready);
+        assert_eq!(snapshots[1].model.as_deref(), Some("synthetic.gguf"));
+        assert_eq!(snapshots[1].model_bytes, Some(1 << 30));
+        assert_eq!(snapshots[1].memory_basis, MemoryBasis::ProcessLocal);
+        assert_eq!(snapshots[1].process_vram, Some(512 << 20));
+        assert_eq!(snapshots[1].adapter_total, Some(12 << 30));
+        assert_eq!(snapshots[2].note, StatusNote::ImageInScreenshotProcess);
+        assert_eq!(snapshots[3].note, StatusNote::ImageInScreenshotProcess);
+    }
+
+    #[test]
+    fn unreadable_memory_is_unknown_never_zero() {
+        let snapshots = snapshots_for(Status::Idle, &Detail::default(), None, true, false);
+        for snapshot in &snapshots {
+            assert_eq!(snapshot.state, ModelState::NotLoaded);
+            assert_eq!(snapshot.memory_basis, MemoryBasis::Unavailable);
+            assert_eq!(snapshot.process_vram, None);
+            assert_eq!(snapshot.adapter_total, None);
+        }
+        assert_eq!(snapshots[1].note, StatusNote::NoModelConfigured);
+    }
+
+    #[test]
+    fn loading_running_unloading_and_failure_are_role_specific() {
+        let mut detail = Detail {
+            activity: Some(Purpose::Translation),
+            model: Some(loaded(Purpose::Translation)),
+            ..Detail::default()
+        };
+        let loading = snapshots_for(Status::Loading, &detail, None, true, true);
+        assert_eq!(loading[0].state, ModelState::Loading);
+        assert_eq!(loading[1].state, ModelState::NotLoaded);
+        assert_eq!(loading[0].model.as_deref(), Some("synthetic.gguf"));
+
+        let running = snapshots_for(Status::Running, &detail, None, true, true);
+        assert_eq!(running[0].state, ModelState::Running);
+        assert_eq!(running[1].state, ModelState::NotLoaded);
+
+        let unloading = snapshots_for(Status::Unloading, &detail, None, true, true);
+        assert_eq!(unloading[0].state, ModelState::Unloading);
+
+        detail.activity = None;
+        detail.model = None;
+        detail.failure = Some(Failure {
+            purpose: Purpose::Translation,
+            code: ErrorCode::NoModel,
+        });
+        let failed = snapshots_for(Status::Failed, &detail, None, true, true);
+        assert_eq!(failed[0].state, ModelState::Failed);
+        assert_eq!(failed[0].error, Some(ErrorCode::NoModel));
+        assert_eq!(failed[0].note, StatusNote::NoModelConfigured);
+        assert_eq!(failed[1].state, ModelState::NotLoaded);
+    }
+
+    #[test]
+    fn a_failed_purpose_does_not_hide_another_loaded_cache() {
+        let detail = Detail {
+            model: Some(loaded(Purpose::Translation)),
+            failure: Some(Failure {
+                purpose: Purpose::General,
+                code: ErrorCode::NoModel,
+            }),
+            ..Detail::default()
+        };
+        let snapshots = snapshots_for(Status::Failed, &detail, None, true, false);
+        assert_eq!(snapshots[0].state, ModelState::Ready);
+        assert_eq!(snapshots[0].model.as_deref(), Some("synthetic.gguf"));
+        assert_eq!(snapshots[1].state, ModelState::Failed);
+        assert_eq!(snapshots[1].error, Some(ErrorCode::NoModel));
+    }
+
+    #[test]
+    fn a_failed_cache_can_be_retried_but_busy_states_are_refused() {
+        assert_eq!(job_may_start(Status::Ready), Ok(()));
+        assert_eq!(job_may_start(Status::Idle), Ok(()));
+        assert_eq!(job_may_start(Status::Failed), Ok(()));
+        assert_eq!(job_may_start(Status::Loading), Err(ErrorCode::Loading));
+        assert_eq!(job_may_start(Status::Running), Err(ErrorCode::Busy));
+        assert_eq!(job_may_start(Status::Unloading), Err(ErrorCode::Busy));
+        assert_eq!(job_may_start(Status::NoModel), Err(ErrorCode::NoModel));
+    }
+
+    #[test]
+    fn image_purposes_never_touch_the_text_cache() {
+        let (tx, _rx) = mpsc::channel();
+        let shared = shared_with(Status::Idle, Detail::default());
+        for purpose in [Purpose::Ocr, Purpose::Vision] {
+            match manage(&shared, &tx, 9, purpose, ManageAction::Load) {
+                Response::Managed {
+                    state, error, ..
+                } => {
+                    // Unit tests never start a worker process; the request is
+                    // still routed away from this cache and fails closed.
+                    assert_eq!(state, ModelState::NotLoaded);
+                    assert_eq!(error, Some(ErrorCode::Failed));
+                }
+                other => panic!("unexpected response: {other:?}"),
+            }
+        }
+        assert!(!shared.busy.load(Ordering::Acquire));
+        assert_eq!(*shared.status.lock().unwrap(), Status::Idle);
+        assert!(shared.detail.lock().unwrap().model.is_none());
+    }
+
+    #[test]
+    fn image_snapshots_come_from_the_screenshot_worker_not_this_process() {
+        let base = snapshots_for(Status::Idle, &Detail::default(), None, true, true);
+        let image = |purpose: Purpose, state: ModelState| StatusSnapshot {
+            purpose,
+            state,
+            note: StatusNote::None,
+            error: None,
+            memory_basis: MemoryBasis::Unavailable,
+            model: Some("image.gguf".into()),
+            model_bytes: Some(1 << 20),
+            process_vram: None,
+            adapter_total: None,
+        };
+        let screen = crate::screen_worker::ScreenStatus {
+            snapshots: [
+                image(Purpose::Ocr, ModelState::Ready),
+                image(Purpose::Vision, ModelState::NotLoaded),
+            ],
+            worker_running: true,
+            busy: false,
+        };
+        let expected_translation = base[0].clone();
+        let expected_general = base[1].clone();
+        let merged = merge_screen(base, screen);
+        assert_eq!(merged[0], expected_translation);
+        assert_eq!(merged[1], expected_general);
+        assert_eq!(merged[2].state, ModelState::Ready);
+        assert_eq!(merged[2].model.as_deref(), Some("image.gguf"));
+        assert_eq!(merged[3].state, ModelState::NotLoaded);
+    }
+
+    #[test]
+    fn manual_unload_without_a_cache_is_an_idempotent_no_op() {
+        let shared = shared_with(Status::Idle, Detail::default());
+        let mut model = None;
+        let mut failed = None;
+        let mut released = false;
+        let outcome = run_management(
+            &shared,
+            &mut model,
+            &mut failed,
+            &mut released,
+            Purpose::Translation,
+            ManageAction::Unload,
+            &AtomicBool::new(false),
+            None,
+            false,
+        );
+        assert_eq!(
+            outcome,
+            ManageOutcome {
+                state: ModelState::NotLoaded,
+                error: None
+            }
+        );
+        assert!(!released, "a no-op unload must not suppress later use");
+        assert_eq!(*shared.status.lock().unwrap(), Status::Idle);
+    }
+
+    #[test]
+    fn publish_keeps_status_and_loaded_name_consistent() {
+        let shared = shared_with(Status::Idle, Detail::default());
+        let target = TargetModel {
+            path: PathBuf::from("synthetic.gguf"),
+            kind: ModelKind::Translation,
+            gpu_layers: -1,
+        };
+        publish(&shared, Status::Ready, None, Some(&target), None);
+        let detail = shared.detail.lock().unwrap().clone();
+        assert_eq!(*shared.status.lock().unwrap(), Status::Ready);
+        let model = detail.model.expect("loaded model");
+        assert_eq!(model.purpose, Purpose::Translation);
+        assert_eq!(model.file.as_deref(), Some("synthetic.gguf"));
+    }
+
     #[test]
     fn cancellation_only_flags_the_matching_active_id() {
         let flag = Arc::new(AtomicBool::new(false));
@@ -1010,6 +2012,7 @@ mod tests {
             status: Mutex::new(Status::Ready),
             busy: AtomicBool::new(true),
             active: Mutex::new(Some((42, flag.clone()))),
+            detail: Mutex::new(Detail::default()),
         };
         assert_eq!(cancel(&shared, 7), Response::Released { model_ready: true });
         assert!(!flag.load(Ordering::Acquire));

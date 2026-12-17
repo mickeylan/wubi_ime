@@ -538,9 +538,11 @@ fn start(state: &SharedState, selection: Selection, command: Option<String>) {
         let result = match wubi_ai_proto::win::call(request, CALL_TIMEOUT) {
             Ok(Response::Text { text, .. }) => Ok(text),
             Ok(Response::Error { code, .. }) => Err(code),
-            Ok(Response::Pong { .. }) | Ok(Response::Released { .. }) | Err(_) => {
-                Err(ErrorCode::Failed)
-            }
+            Ok(Response::Pong { .. })
+            | Ok(Response::Released { .. })
+            | Ok(Response::Status { .. })
+            | Ok(Response::Managed { .. })
+            | Err(_) => Err(ErrorCode::Failed),
         };
         if tx.send(result).is_err() {
             return;

@@ -23,6 +23,7 @@ mod llama;
 mod ocr;
 mod screen_job;
 mod screen_png;
+mod screen_worker;
 mod screenshot;
 mod screenshot_table;
 mod server;
@@ -90,37 +91,20 @@ fn parse_args() -> Result<Args, String> {
     Ok(args)
 }
 
-// Anonymous inherited pipes carry only a fixed command byte and completion marker.
-// Give each session a fresh Win32 message queue, retaining only the inference thread.
+// Anonymous inherited pipes carry only fixed command bytes and completion
+// markers. The worker service handles both screenshot sessions and bounded
+// management; no pixel, path or user text crosses the pipe.
 const SCREEN_MODES: [&str; 5] = ["unified", "clipboard", "ocr", "translate", "table"];
-fn screen_worker() -> ExitCode {
-    use std::io::{Read, Write};
-    let mut input = std::io::stdin().lock();
-    let mut output = std::io::stdout().lock();
-    let mut command = [0];
-    while input.read_exact(&mut command).is_ok() {
-        if command[0] != 255 { // connectivity check without creating a window
-            let Some(&mode) = SCREEN_MODES.get(command[0] as usize) else { return ExitCode::FAILURE; };
-            let session = std::thread::spawn(move || screenshot::run(mode, exe_dir()));
-            match session.join() {
-                Ok(Ok(())) => (),
-                Ok(Err(message)) => unsafe {
-                    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR};
-                    MessageBoxW(None, &windows::core::HSTRING::from(message), windows::core::w!("牧龙截图"), MB_ICONERROR);
-                },
-                Err(_) => return ExitCode::FAILURE,
-            }
-        }
-        if output.write_all(b"!").and_then(|_| output.flush()).is_err() { break; }
-    }
-    ExitCode::SUCCESS
+fn run_screen_worker() -> ExitCode {
+    screen_worker::service()
 }
 
 fn main() -> ExitCode {
     // A GUI-subsystem exe has no console; borrow the caller's for the test
     // modes. Redirected handles (pipes, files) are inherited regardless.
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--screen-worker")) {
-        return screen_worker();
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(screen_worker::WORKER_ARG))
+    {
+        return run_screen_worker();
     }
     let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     let args = match parse_args() {
@@ -182,6 +166,10 @@ fn ask(request: Request) -> ExitCode {
         Ok(Response::Released { .. }) => {
             println!("released");
             ExitCode::SUCCESS
+        }
+        Ok(Response::Status { .. }) | Ok(Response::Managed { .. }) => {
+            eprintln!("unexpected management response");
+            ExitCode::from(7)
         }
         Ok(Response::Error { code, .. }) => {
             eprintln!("server error: {code:?}");

@@ -5,10 +5,12 @@
 
 #![windows_subsystem = "windows"]
 
+mod ai_center;
 mod command_editor;
 mod editor;
 mod english_editor;
 mod icon;
+mod model_center;
 mod theme;
 mod ui;
 mod user_tables;
@@ -17,6 +19,8 @@ use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use theme::ThemeMode;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -43,33 +47,37 @@ use windows::Win32::UI::Controls::{
     TCM_ADJUSTRECT, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE, TCS_MULTILINE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_SHIFT, VK_TAB,
+    EnableWindow, GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRect, CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetAncestor,
     GetClassNameW, GetClientRect, GetDlgCtrlID, GetDlgItem, GetMessageW, GetScrollInfo,
-    GetSystemMetrics, GetWindowRect, IsDialogMessageW, LoadCursorW, MessageBoxW, PostQuitMessage,
+    GetSystemMetrics, GetWindowRect, IsDialogMessageW, LoadCursorW, MessageBoxW, PostMessageW,
+    PostQuitMessage,
     RegisterClassExW, SendMessageW, SetForegroundWindow, SetProcessDPIAware, SetWindowPos,
     SetWindowTextW, ShowWindow, TranslateMessage, UnregisterClassW, BM_GETCHECK, BM_SETCHECK,
     BN_CLICKED, BS_AUTOCHECKBOX, BS_OWNERDRAW, CBN_SELCHANGE, CBS_DROPDOWNLIST, CB_ADDSTRING,
     CB_GETCURSEL, CB_GETDROPPEDSTATE, CB_SETCURSEL, CW_USEDEFAULT, EN_CHANGE, ES_AUTOHSCROLL,
-    ES_READONLY, GA_PARENT, GET_ANCESTOR_FLAGS, HMENU, HWND_TOP, IDC_ARROW, IDOK,
-    MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_OKCANCEL, MSG, SB_BOTTOM,
+    ES_READONLY, GA_PARENT, GET_ANCESTOR_FLAGS, HMENU, HWND_TOP, IDC_ARROW, IDOK, IsWindow,
+    KillTimer, SetTimer, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK,
+    MB_OKCANCEL, MSG, SB_BOTTOM,
     SB_HORZ, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK,
     SB_TOP, SB_VERT, SCROLLBAR_COMMAND, SCROLLINFO, SIF_DISABLENOSCROLL, SIF_PAGE, SIF_POS,
     SIF_RANGE, SIF_TRACKPOS, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
     SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WHEEL_DELTA, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
     WM_DRAWITEM, WM_ERASEBKGND, WM_HSCROLL, WM_KEYDOWN, WM_MOUSEWHEEL, WM_NEXTDLGCTL, WM_NOTIFY,
-    WM_PAINT, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED, WM_VSCROLL, WNDCLASSEXW,
+    WM_PAINT, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED, WM_TIMER, WM_VSCROLL,
+    WNDCLASSEXW,
     WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CONTROLPARENT,
     WS_HSCROLL, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
-use wubi_ai_proto::{ErrorCode, Response};
+use wubi_ai_proto::{ErrorCode, ManageAction, Purpose, Response, StatusSnapshot};
 use wubi_ime_core::config::{
-    valid_global_hotkey, valid_hotkey, Config, AI_MODEL_PATH, DEFAULT_AI_MODEL, HOTKEY_ALT,
-    HOTKEY_CTRL, HOTKEY_SHIFT, KEY, MAX_CANDIDATES_LIMIT, MIN_CANDIDATES,
+    valid_global_hotkey, valid_hotkey, Config, AI_IDLE_SECONDS_VALUES, AI_MODEL_PATH,
+    DEFAULT_AI_MODEL, HOTKEY_ALT, HOTKEY_CTRL, HOTKEY_SHIFT, KEY, MAX_CANDIDATES_LIMIT,
+    MIN_CANDIDATES,
 };
 use wubi_ime_core::{CandidateOrder, EnterAction};
 const ID_ORDER: i32 = 117;
@@ -119,6 +127,39 @@ const ID_ENGLISH_EDIT: i32 = 156;
 const ID_ENGLISH_IMPORT: i32 = 157;
 const ID_ENGLISH_EXPORT: i32 = 158;
 const ID_ENGLISH_CLEAR: i32 = 159;
+const ID_AI_PROBE: i32 = 162;
+const ID_AI_PROBE_STATE: i32 = 163;
+const ID_AI_META_TRANSLATION: i32 = 164;
+const ID_AI_META_GENERAL: i32 = 165;
+const ID_AI_META_OCR: i32 = 166;
+const ID_AI_META_VISION: i32 = 167;
+const ID_AI_IDLE: i32 = 174;
+const ID_AI_STATUS_TRANSLATION: i32 = 175;
+const ID_AI_STATUS_GENERAL: i32 = 176;
+const ID_AI_STATUS_OCR: i32 = 177;
+const ID_AI_STATUS_VISION: i32 = 178;
+const ID_AI_STATUS_MEMORY: i32 = 179;
+const ID_AI_STATUS_STATE: i32 = 180;
+const ID_AI_MANAGE_STATE: i32 = 181;
+const ID_AI_REFRESH: i32 = 182;
+const ID_AI_LOAD_TRANSLATION: i32 = 183;
+const ID_AI_LOAD_GENERAL: i32 = 184;
+const ID_AI_LOAD_OCR: i32 = 185;
+const ID_AI_LOAD_VISION: i32 = 186;
+const ID_AI_UNLOAD_TRANSLATION: i32 = 187;
+const ID_AI_UNLOAD_GENERAL: i32 = 188;
+const ID_AI_UNLOAD_OCR: i32 = 189;
+const ID_AI_UNLOAD_VISION: i32 = 190;
+const ID_AI_TEST_TRANSLATION: i32 = 191;
+const ID_AI_TEST_GENERAL: i32 = 192;
+const ID_AI_TEST_OCR: i32 = 193;
+const ID_AI_TEST_VISION: i32 = 194;
+
+const AI_STATUS_TIMER: usize = 1;
+const AI_STATUS_INTERVAL_MS: u32 = 3_000;
+const WM_AI_PROBE_DONE: u32 = 0x8000 + 1;
+const WM_AI_STATUS_DONE: u32 = 0x8000 + 2;
+const WM_AI_MANAGE_DONE: u32 = 0x8000 + 3;
 
 const CLASS_NAME: PCWSTR = w!("WubiReplicaSettings");
 const TITLE: &str = "牧龙五笔 设置";
@@ -175,6 +216,16 @@ const COMBO_WIDTH: i32 = 220;
 
 /// `SS_RIGHT` from winuser.h; the bindings omit this static style.
 const SS_RIGHT_STYLE: i32 = 0x0000_0002;
+
+/// Same order as [`AI_IDLE_SECONDS_VALUES`]; the stored value is the seconds.
+const AI_IDLE_LABELS: [&str; 6] = [
+    "不自动释放（0）",
+    "30 秒",
+    "60 秒（默认）",
+    "120 秒",
+    "300 秒",
+    "600 秒",
+];
 
 /// Enter key choices in list order: Microsoft's two, then the replica's.
 const ENTER_ACTIONS: [EnterAction; 3] = [
@@ -809,6 +860,15 @@ fn select_section(hwnd: HWND, index: usize) {
         return;
     }
     ACTIVE.with(|active| active.set(index));
+    // Poll only while the AI page is visible. Leaving the page invalidates an
+    // in-flight answer so it cannot repaint a hidden page later.
+    if index == AI_SECTION {
+        start_status_timer(hwnd);
+        refresh_status(hwnd);
+    } else {
+        stop_status_timer(hwnd);
+        status_generation().fetch_add(1, Ordering::AcqRel);
+    }
     let tab = TABS.with(|tabs| tabs.borrow().tab);
     unsafe {
         if SendMessageW(tab, TCM_GETCURSEL, None, None).0 != index as isize {
@@ -1132,6 +1192,14 @@ fn auto_finalize(config: &Config) -> usize {
     }
 }
 
+/// Stored seconds to the combo index; an unknown value shows the default.
+fn idle_index(seconds: u32) -> usize {
+    AI_IDLE_SECONDS_VALUES
+        .iter()
+        .position(|value| *value == seconds)
+        .unwrap_or(2)
+}
+
 fn show_config(hwnd: HWND, config: &Config) {
     select(hwnd, ID_DEFAULT_MODE, config.default_english as usize);
     select(hwnd, ID_INPUT_MODE, config.pinyin_mix as usize);
@@ -1175,6 +1243,7 @@ fn show_config(hwnd: HWND, config: &Config) {
     );
     set_checked(hwnd, ID_AI_ENABLE, config.ai_enabled);
     set_checked(hwnd, ID_AI_CPU_ONLY, config.ai_cpu_only);
+    select(hwnd, ID_AI_IDLE, idle_index(config.ai_idle_seconds));
     set_checked(hwnd, ID_AI_HOTKEY_ENABLE, config.ai_hotkey_enabled);
     unsafe {
         SendMessageW(
@@ -1201,6 +1270,411 @@ fn show_model(hwnd: HWND, model: &str, cpu_only: bool) {
             &HSTRING::from(ai_state(model, cpu_only)),
         );
     }
+}
+
+/// The management center's last completed probe, tagged with the generation
+/// that produced it so a path change can discard a stale background result.
+fn probe_result() -> &'static Mutex<Option<(u64, model_center::Report)>> {
+    static RESULT: OnceLock<Mutex<Option<(u64, model_center::Report)>>> = OnceLock::new();
+    RESULT.get_or_init(|| Mutex::new(None))
+}
+
+fn probe_generation() -> &'static AtomicU64 {
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
+    &GENERATION
+}
+
+fn probe_running() -> &'static AtomicBool {
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    &RUNNING
+}
+
+fn set_probe_state(hwnd: HWND, text: &str) {
+    unsafe {
+        let _ = SetWindowTextW(item(hwnd, ID_AI_PROBE_STATE), &HSTRING::from(text));
+    }
+}
+
+fn meta_control(role: model_center::Role) -> i32 {
+    match role {
+        model_center::Role::Translation => ID_AI_META_TRANSLATION,
+        model_center::Role::General => ID_AI_META_GENERAL,
+        model_center::Role::Ocr => ID_AI_META_OCR,
+        model_center::Role::Vision => ID_AI_META_VISION,
+    }
+}
+
+fn apply_probe(hwnd: HWND, report: &model_center::Report) {
+    for role in model_center::Role::ALL {
+        unsafe {
+            let _ = SetWindowTextW(
+                item(hwnd, meta_control(role)),
+                &HSTRING::from(report.text(role)),
+            );
+        }
+    }
+    set_probe_state(hwnd, &report.state());
+}
+
+/// Reads the configured paths on a worker thread. Only the GGUF metadata
+/// section is touched; the model is never loaded and the UI thread never
+/// waits for the file system.
+fn start_probe(hwnd: HWND) {
+    if probe_running().swap(true, Ordering::AcqRel) {
+        set_probe_state(hwnd, "正在后台检测，请稍候…");
+        return;
+    }
+    let generation = probe_generation().fetch_add(1, Ordering::AcqRel);
+    let general = read_string(AI_GENERAL_MODEL_PATH);
+    let slots = model_center::Slots {
+        translation: Some(model_path()),
+        general: general.clone(),
+        ocr_model: read_string(AI_OCR_MODEL_PATH),
+        ocr_projector: read_string(AI_OCR_PROJECTOR_PATH),
+        vision_model: general,
+        vision_projector: read_string(AI_VISION_PROJECTOR_PATH),
+    };
+    set_probe_state(hwnd, "正在后台读取 GGUF 元数据（不加载模型）…");
+    let target = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let report = model_center::Report::probe(&slots);
+        if let Ok(mut slot) = probe_result().lock() {
+            *slot = Some((generation, report));
+        }
+        probe_running().store(false, Ordering::Release);
+        let _ = unsafe {
+            PostMessageW(
+                Some(HWND(target as *mut c_void)),
+                WM_AI_PROBE_DONE,
+                WPARAM(generation as usize),
+                LPARAM(0),
+            )
+        };
+    });
+}
+
+fn take_probe(generation: u64) -> Option<model_center::Report> {
+    let mut slot = probe_result().lock().ok()?;
+    match slot.as_ref() {
+        Some((current, _)) if *current == generation => slot.take().map(|(_, report)| report),
+        _ => None,
+    }
+}
+
+/// Invalidate a completed or in-flight probe after the selected files change.
+fn probe_stale(hwnd: HWND) {
+    probe_generation().fetch_add(1, Ordering::AcqRel);
+    set_probe_state(
+        hwnd,
+        if probe_running().load(Ordering::Acquire) {
+            "模型路径已更改；当前检测完成后请重新检测。"
+        } else {
+            "模型路径已更改；请重新检测元数据。"
+        },
+    );
+}
+
+/// The AI page index in [`SECTIONS`]. Status polling only runs while it is shown.
+const AI_SECTION: usize = 4;
+/// One manual operation may take as long as the service's own management bound.
+const MANAGE_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(125);
+
+fn status_slot() -> &'static Mutex<Option<(u64, Result<[StatusSnapshot; 4], String>)>> {
+    static RESULT: OnceLock<Mutex<Option<(u64, Result<[StatusSnapshot; 4], String>)>>> =
+        OnceLock::new();
+    RESULT.get_or_init(|| Mutex::new(None))
+}
+
+fn status_generation() -> &'static AtomicU64 {
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
+    &GENERATION
+}
+
+fn status_running() -> &'static AtomicBool {
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    &RUNNING
+}
+
+fn manage_slot() -> &'static Mutex<Option<(u64, ManageAction, Result<Response, String>)>> {
+    static RESULT: OnceLock<Mutex<Option<(u64, ManageAction, Result<Response, String>)>>> =
+        OnceLock::new();
+    RESULT.get_or_init(|| Mutex::new(None))
+}
+
+fn manage_generation() -> &'static AtomicU64 {
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
+    &GENERATION
+}
+
+fn manage_running() -> &'static AtomicBool {
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    &RUNNING
+}
+
+fn manage_sequence() -> &'static AtomicU64 {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(1);
+    &SEQUENCE
+}
+
+fn set_text(hwnd: HWND, id: i32, text: &str) {
+    unsafe {
+        let _ = SetWindowTextW(item(hwnd, id), &HSTRING::from(text));
+    }
+}
+
+fn status_control(purpose: Purpose) -> i32 {
+    match purpose {
+        Purpose::Translation => ID_AI_STATUS_TRANSLATION,
+        Purpose::General => ID_AI_STATUS_GENERAL,
+        Purpose::Ocr => ID_AI_STATUS_OCR,
+        Purpose::Vision => ID_AI_STATUS_VISION,
+    }
+}
+
+fn manage_control(purpose: Purpose, action: ManageAction) -> i32 {
+    match action {
+        ManageAction::Load => match purpose {
+            Purpose::Translation => ID_AI_LOAD_TRANSLATION,
+            Purpose::General => ID_AI_LOAD_GENERAL,
+            Purpose::Ocr => ID_AI_LOAD_OCR,
+            Purpose::Vision => ID_AI_LOAD_VISION,
+        },
+        ManageAction::Unload => match purpose {
+            Purpose::Translation => ID_AI_UNLOAD_TRANSLATION,
+            Purpose::General => ID_AI_UNLOAD_GENERAL,
+            Purpose::Ocr => ID_AI_UNLOAD_OCR,
+            Purpose::Vision => ID_AI_UNLOAD_VISION,
+        },
+        ManageAction::Test => match purpose {
+            Purpose::Translation => ID_AI_TEST_TRANSLATION,
+            Purpose::General => ID_AI_TEST_GENERAL,
+            Purpose::Ocr => ID_AI_TEST_OCR,
+            Purpose::Vision => ID_AI_TEST_VISION,
+        },
+    }
+}
+
+/// Map a button ID back to its purpose and action. The three ranges are the
+/// same order as [`Purpose::ALL`].
+fn manage_command(id: i32) -> Option<(Purpose, ManageAction)> {
+    let (base, action) = if (ID_AI_LOAD_TRANSLATION..=ID_AI_LOAD_VISION).contains(&id) {
+        (ID_AI_LOAD_TRANSLATION, ManageAction::Load)
+    } else if (ID_AI_UNLOAD_TRANSLATION..=ID_AI_UNLOAD_VISION).contains(&id) {
+        (ID_AI_UNLOAD_TRANSLATION, ManageAction::Unload)
+    } else if (ID_AI_TEST_TRANSLATION..=ID_AI_TEST_VISION).contains(&id) {
+        (ID_AI_TEST_TRANSLATION, ManageAction::Test)
+    } else {
+        return None;
+    };
+    let purpose = *Purpose::ALL.get((id - base) as usize)?;
+    Some((purpose, action))
+}
+
+fn enable_control(hwnd: HWND, id: i32, enabled: bool) {
+    let control = item(hwnd, id);
+    if !control.is_invalid() {
+        unsafe {
+            let _ = EnableWindow(control, enabled);
+        }
+    }
+}
+
+fn disable_manage_buttons(hwnd: HWND) {
+    for purpose in Purpose::ALL {
+        for action in [
+            ManageAction::Load,
+            ManageAction::Unload,
+            ManageAction::Test,
+        ] {
+            enable_control(hwnd, manage_control(purpose, action), false);
+        }
+    }
+}
+
+fn apply_status(hwnd: HWND, snapshots: &[StatusSnapshot; 4]) {
+    for snapshot in snapshots {
+        set_text(
+            hwnd,
+            status_control(snapshot.purpose),
+            &ai_center::status_text(snapshot),
+        );
+        for action in [
+            ManageAction::Load,
+            ManageAction::Unload,
+            ManageAction::Test,
+        ] {
+            enable_control(
+                hwnd,
+                manage_control(snapshot.purpose, action),
+                ai_center::action_enabled(snapshot, action),
+            );
+        }
+    }
+    set_text(hwnd, ID_AI_STATUS_MEMORY, &ai_center::memory_text(snapshots));
+    set_text(
+        hwnd,
+        ID_AI_STATUS_STATE,
+        "状态已更新：文本模型来自 AI 服务；图像模型由截图进程上报，加载或样例测试会按需启动该进程。",
+    );
+}
+
+fn apply_status_failure(hwnd: HWND) {
+    for purpose in Purpose::ALL {
+        set_text(
+            hwnd,
+            status_control(purpose),
+            &format!("{}：状态未知（本地 AI 服务未运行）。", ai_center::role_name(purpose)),
+        );
+    }
+    set_text(hwnd, ID_AI_STATUS_MEMORY, "本进程显存：服务未运行，无法读取。");
+    set_text(
+        hwnd,
+        ID_AI_STATUS_STATE,
+        "本地 AI 服务未运行；启用 AI 并启动服务后会自动刷新。",
+    );
+    disable_manage_buttons(hwnd);
+}
+
+fn take_status(generation: u64) -> Option<Result<[StatusSnapshot; 4], String>> {
+    let mut slot = status_slot().lock().ok()?;
+    match slot.as_ref() {
+        Some((current, _)) if *current == generation => slot.take().map(|(_, result)| result),
+        _ => None,
+    }
+}
+
+fn take_manage(generation: u64) -> Option<(ManageAction, Result<Response, String>)> {
+    let mut slot = manage_slot().lock().ok()?;
+    match slot.as_ref() {
+        Some((current, _, _)) if *current == generation => {
+            slot.take().map(|(_, action, result)| (action, result))
+        }
+        _ => None,
+    }
+}
+
+fn post_if_alive(target: isize, msg: u32, generation: u64) {
+    let window = HWND(target as *mut c_void);
+    if unsafe { IsWindow(Some(window)).as_bool() } {
+        let _ = unsafe {
+            PostMessageW(
+                Some(window),
+                msg,
+                WPARAM(generation as usize),
+                LPARAM(0),
+            )
+        };
+    }
+}
+
+fn start_status_timer(hwnd: HWND) {
+    unsafe {
+        SetTimer(
+            Some(hwnd),
+            AI_STATUS_TIMER,
+            AI_STATUS_INTERVAL_MS,
+            None,
+        );
+    }
+}
+
+fn stop_status_timer(hwnd: HWND) {
+    unsafe {
+        let _ = KillTimer(Some(hwnd), AI_STATUS_TIMER);
+    }
+}
+
+/// Ask the service for its real cache state. Only one request may be in
+/// flight; a skipped attempt is covered by the next timer tick. The pipe call
+/// and the VRAM read happen on a worker thread, never on the UI thread.
+fn refresh_status(hwnd: HWND) {
+    if ACTIVE.with(Cell::get) != AI_SECTION {
+        return;
+    }
+    if status_running().swap(true, Ordering::AcqRel) {
+        set_text(hwnd, ID_AI_STATUS_STATE, "正在后台读取服务状态，请稍候…");
+        return;
+    }
+    let generation = status_generation().load(Ordering::Acquire);
+    set_text(hwnd, ID_AI_STATUS_STATE, "正在读取服务状态…");
+    let target = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let result = wubi_ai_proto::win::call(
+            wubi_ai_proto::Request::Status,
+            std::time::Duration::from_secs(3),
+        )
+        .map_err(|error| error.to_string())
+        .and_then(|response| match response {
+            Response::Status { snapshots } => Ok(snapshots),
+            _ => Err("本地 AI 服务返回了意外响应。".to_owned()),
+        });
+        if let Ok(mut slot) = status_slot().lock() {
+            *slot = Some((generation, result));
+        }
+        status_running().store(false, Ordering::Release);
+        post_if_alive(target, WM_AI_STATUS_DONE, generation);
+    });
+}
+
+/// Starts a manual load, unload or synthetic test on a worker thread. Only the
+/// fixed sample in `wubi-ai-proto` is used; no user text or path is sent.
+fn start_manage(hwnd: HWND, purpose: Purpose, action: ManageAction) {
+    if manage_running().swap(true, Ordering::AcqRel) {
+        set_text(
+            hwnd,
+            ID_AI_MANAGE_STATE,
+            "上一个操作仍在进行，请稍候…",
+        );
+        return;
+    }
+    let generation = manage_generation().load(Ordering::Acquire);
+    let id = manage_sequence().fetch_add(1, Ordering::Relaxed) as u32;
+    set_text(
+        hwnd,
+        ID_AI_MANAGE_STATE,
+        &format!(
+            "正在{} {}…（首次加载可能较慢）",
+            ai_center::role_name(purpose),
+            ai_center::action_name(action)
+        ),
+    );
+    disable_manage_buttons(hwnd);
+    let target = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let result = wubi_ai_proto::win::call(
+            wubi_ai_proto::Request::Manage {
+                id,
+                purpose,
+                action,
+            },
+            MANAGE_CALL_TIMEOUT,
+        )
+        .map_err(|error| error.to_string());
+        if let Ok(mut slot) = manage_slot().lock() {
+            *slot = Some((generation, action, result));
+        }
+        manage_running().store(false, Ordering::Release);
+        post_if_alive(target, WM_AI_MANAGE_DONE, generation);
+    });
+}
+
+fn apply_manage(hwnd: HWND, action: ManageAction, result: Result<Response, String>) {
+    let text = match result {
+        Ok(Response::Managed {
+            purpose,
+            state,
+            error,
+            elapsed_ms,
+            ..
+        }) => ai_center::manage_text(purpose, action, state, error, elapsed_ms),
+        Ok(Response::Error { code, .. }) => {
+            format!("操作失败：{}。", ai_center::error_text(code))
+        }
+        Ok(_) => "本地 AI 服务返回了意外响应。".to_owned(),
+        Err(_) => "本地 AI 服务未运行或操作超时；模型状态未知。".to_owned(),
+    };
+    set_text(hwnd, ID_AI_MANAGE_STATE, &text);
+    refresh_status(hwnd);
 }
 
 fn build(hwnd: HWND) -> i32 {
@@ -1393,8 +1867,132 @@ fn build_at_scale(hwnd: HWND, scale: f32) -> i32 {
     ui.y += 26;
     ui.hotkey(ID_AI_TRANSLATE_KEY, "翻译选中文字");
     ui.label("选中文字后点翻译或指令；快捷键仅翻译。结果可复制，不自动替换。");
-    ui.label("总显存 ≥ 8 GB 且空闲充足时预加载并常驻；其他按需加载。");
-    ui.label("按需加载的模型空闲 60 秒释放；手动释放后下次使用时加载。");
+    ui.label("总显存 ≥ 8 GB 且空闲充足时会预加载并常驻；其他模型按需加载。");
+    ui.combo(ID_AI_IDLE, "空闲释放模型", &AI_IDLE_LABELS);
+    ui.label("仅按需加载的模型受此设置影响；预加载的常驻模型不受影响，需手动释放。");
+    ui.label("选择“不自动释放（0）”时，模型只在手动释放、关闭 AI 或更改模型设置时卸载。");
+
+    // AI management center. Kept inside the existing AI page so later status
+    // and operation controls can extend the same rows without a new window.
+    ui.y += 6;
+    ui.control(
+        w!("STATIC"),
+        "AI 管理中心",
+        WINDOW_STYLE(0),
+        0,
+        (INNER_X, ui.y, INNER_WIDTH - 190, 24),
+        ui.fonts.body_bold,
+    );
+    ui.button(
+        ID_AI_PROBE,
+        "检测模型元数据",
+        (INNER_X + INNER_WIDTH - 170, ui.y - 3, 170, 30),
+    );
+    ui.y += 34;
+    ui.control(
+        w!("STATIC"),
+        "尚未检测。仅读取元数据，不加载模型。",
+        WINDOW_STYLE(0),
+        ID_AI_PROBE_STATE,
+        (INNER_X, ui.y, INNER_WIDTH, 20),
+        ui.fonts.small,
+    );
+    ui.y += 26;
+    for (id, role, height) in [
+        (
+            ID_AI_META_TRANSLATION,
+            model_center::Role::Translation,
+            72,
+        ),
+        (ID_AI_META_GENERAL, model_center::Role::General, 72),
+        (ID_AI_META_OCR, model_center::Role::Ocr, 116),
+        (ID_AI_META_VISION, model_center::Role::Vision, 116),
+    ] {
+        ui.control(
+            w!("STATIC"),
+            &model_center::placeholder(role),
+            WINDOW_STYLE(0),
+            id,
+            (INNER_X, ui.y, INNER_WIDTH, height),
+            ui.fonts.small,
+        );
+        ui.y += height + 4;
+    }
+    ui.label("元数据来自文件本身；未知字段显示为未知，不按文件名判断。初筛通过也不代表推理可用。");
+
+    // Real cache state and manual operations from the AI service. The four
+    // rows mirror the metadata rows above; image purposes are shown disabled.
+    ui.y += 8;
+    ui.control(
+        w!("STATIC"),
+        "服务状态（仅 AI 页自动刷新）",
+        WINDOW_STYLE(0),
+        0,
+        (INNER_X, ui.y, INNER_WIDTH - 120, 24),
+        ui.fonts.body_bold,
+    );
+    ui.button(
+        ID_AI_REFRESH,
+        "刷新状态",
+        (INNER_X + INNER_WIDTH - 90, ui.y - 3, 90, 30),
+    );
+    ui.y += 32;
+    ui.control(
+        w!("STATIC"),
+        "尚未读取服务状态。",
+        WINDOW_STYLE(0),
+        ID_AI_STATUS_STATE,
+        (INNER_X, ui.y, INNER_WIDTH, 20),
+        ui.fonts.small,
+    );
+    ui.y += 22;
+    ui.control(
+        w!("STATIC"),
+        "",
+        WINDOW_STYLE(0),
+        ID_AI_STATUS_MEMORY,
+        (INNER_X, ui.y, INNER_WIDTH, 20),
+        ui.fonts.small,
+    );
+    ui.y += 24;
+    for purpose in Purpose::ALL {
+        let placeholder = format!("{}：尚未读取服务状态。", ai_center::role_name(purpose));
+        ui.control(
+            w!("STATIC"),
+            &placeholder,
+            WINDOW_STYLE(0),
+            status_control(purpose),
+            (INNER_X, ui.y, INNER_WIDTH - 240, 34),
+            ui.fonts.small,
+        );
+        for (index, action) in [
+            ManageAction::Load,
+            ManageAction::Unload,
+            ManageAction::Test,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = manage_control(purpose, action);
+            ui.button(
+                id,
+                ai_center::action_name(action),
+                (INNER_X + INNER_WIDTH - 234 + index as i32 * 78, ui.y, 72, 30),
+            );
+            enable_control(hwnd, id, false);
+        }
+        ui.y += 38;
+    }
+    ui.control(
+        w!("STATIC"),
+        "手动操作结果显示在这里。",
+        WINDOW_STYLE(0),
+        ID_AI_MANAGE_STATE,
+        (INNER_X, ui.y, INNER_WIDTH, 20),
+        ui.fonts.small,
+    );
+    ui.y += 24;
+    ui.label("状态与操作均在后台执行，不阻塞界面；图像模型由截图进程按需装卸，截图进行中不排队。");
     ui.end_card();
 
     ui.begin_card("AI 指令", "通用文本处理", 5);
@@ -1878,6 +2476,7 @@ fn choose_model(hwnd: HWND) {
     }
     show_model(hwnd, &path, CONFIG.with(|c| c.borrow().ai_cpu_only));
     ensure_ai_running(CONFIG.with(|c| c.borrow().ai_enabled));
+    probe_stale(hwnd);
 }
 
 fn choose_ocr_file(hwnd: HWND, value_name: &str, control_id: i32, description: &str) {
@@ -1908,6 +2507,7 @@ fn choose_ocr_file(hwnd: HWND, value_name: &str, control_id: i32, description: &
         unsafe {
             let _ = SetWindowTextW(item(hwnd, control_id), &HSTRING::from(path));
         }
+        probe_stale(hwnd);
     } else {
         unsafe {
             MessageBoxW(
@@ -1994,6 +2594,7 @@ fn choose_general_model(hwnd: HWND) {
             unsafe {
                 let _ = SetWindowTextW(item(hwnd, ID_AI_GENERAL_MODEL), &HSTRING::from(path));
             }
+            probe_stale(hwnd);
         } else {
             unsafe {
                 MessageBoxW(
@@ -2137,6 +2738,20 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
         choose_model(hwnd);
         return;
     }
+    if code == BN_CLICKED && id == ID_AI_PROBE {
+        start_probe(hwnd);
+        return;
+    }
+    if code == BN_CLICKED && id == ID_AI_REFRESH {
+        refresh_status(hwnd);
+        return;
+    }
+    if code == BN_CLICKED {
+        if let Some((purpose, action)) = manage_command(id) {
+            start_manage(hwnd, purpose, action);
+            return;
+        }
+    }
     if code == BN_CLICKED && id == ID_AI_RELEASE {
         release_model(hwnd);
         return;
@@ -2264,6 +2879,10 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
             }
             ID_AI_ENABLE if clicked => config.ai_enabled = checked(hwnd, id),
             ID_AI_CPU_ONLY if clicked => config.ai_cpu_only = checked(hwnd, id),
+            ID_AI_IDLE if picked => {
+                config.ai_idle_seconds = AI_IDLE_SECONDS_VALUES
+                    [selection(hwnd, id).min(AI_IDLE_SECONDS_VALUES.len() - 1)];
+            }
             ID_AI_HOTKEY_ENABLE if clicked => config.ai_hotkey_enabled = checked(hwnd, id),
             ID_SCREEN_HOTKEY if code == EN_CHANGE => {
                 let value = unsafe { SendMessageW(item(hwnd, id), HKM_GETHOTKEY, None, None) }.0;
@@ -2379,7 +2998,16 @@ fn on_control_color(_msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         (palette.surface_alt, palette.text, true)
     } else if class.eq_ignore_ascii_case("ListBox") {
         (palette.surface, palette.text, true)
-    } else if id == ID_MUTED || id == ID_HINT || id == ID_AI_STATE {
+    } else if id == ID_MUTED
+        || id == ID_HINT
+        || id == ID_AI_STATE
+        || id == ID_AI_PROBE_STATE
+        || id == ID_AI_STATUS_MEMORY
+        || id == ID_AI_STATUS_STATE
+        || id == ID_AI_MANAGE_STATE
+        || (ID_AI_META_TRANSLATION..=ID_AI_META_VISION).contains(&id)
+        || (ID_AI_STATUS_TRANSLATION..=ID_AI_STATUS_VISION).contains(&id)
+    {
         (palette.surface, palette.text_muted, true)
     } else {
         (palette.surface, palette.text, true)
@@ -2498,7 +3126,53 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_AI_PROBE_DONE => {
+            let generation = wparam.0 as u64;
+            if generation == probe_generation().load(Ordering::Acquire) {
+                if let Some(report) = take_probe(generation) {
+                    apply_probe(hwnd, &report);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_AI_STATUS_DONE => {
+            let generation = wparam.0 as u64;
+            if generation == status_generation().load(Ordering::Acquire)
+                && ACTIVE.with(Cell::get) == AI_SECTION
+            {
+                if let Some(result) = take_status(generation) {
+                    match result {
+                        Ok(snapshots) => apply_status(hwnd, &snapshots),
+                        Err(_) => apply_status_failure(hwnd),
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_AI_MANAGE_DONE => {
+            let generation = wparam.0 as u64;
+            if generation == manage_generation().load(Ordering::Acquire) {
+                if let Some((action, result)) = take_manage(generation) {
+                    if ACTIVE.with(Cell::get) == AI_SECTION {
+                        apply_manage(hwnd, action, result);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == AI_STATUS_TIMER && ACTIVE.with(Cell::get) == AI_SECTION {
+                refresh_status(hwnd);
+            }
+            LRESULT(0)
+        }
         WM_DESTROY => {
+            // Discard background results that would otherwise post into a
+            // recycled window handle after this settings window closes.
+            stop_status_timer(hwnd);
+            probe_generation().fetch_add(1, Ordering::AcqRel);
+            status_generation().fetch_add(1, Ordering::AcqRel);
+            manage_generation().fetch_add(1, Ordering::AcqRel);
             TABS.with(|tabs| *tabs.borrow_mut() = TabState::default());
             PAGE.with(|page| *page.borrow_mut() = Page::default());
             ACTIVE.with(|active| active.set(0));
@@ -2631,6 +3305,97 @@ fn settings_dialog_builds_with_real_notifications() {
         DestroyWindow(hwnd).unwrap();
         UnregisterClassW(name, Some(module)).unwrap();
     }
+}
+
+#[test]
+fn ai_management_center_has_an_entry_and_four_role_rows() {
+    let name = w!("WubiSettingsAiCenterTest");
+    let (hwnd, module) = open_test_window(name, 720, 600);
+    select_section(hwnd, 4);
+    let probe = item(hwnd, ID_AI_PROBE);
+    assert!(!probe.is_invalid());
+    assert!(ui::window_text(probe).contains("检测模型元数据"));
+    assert!(
+        page_tab_stops().contains(&probe),
+        "the detection entry must be keyboard reachable"
+    );
+    assert!(ui::window_text(item(hwnd, ID_AI_PROBE_STATE)).contains("尚未检测"));
+    for (id, role) in [
+        (ID_AI_META_TRANSLATION, "翻译"),
+        (ID_AI_META_GENERAL, "通用指令"),
+        (ID_AI_META_OCR, "OCR"),
+        (ID_AI_META_VISION, "视觉理解"),
+    ] {
+        let row = item(hwnd, id);
+        assert!(!row.is_invalid(), "missing row {id}");
+        let text = ui::window_text(row);
+        assert!(text.contains(role), "row {id} does not name its role");
+        assert!(text.contains("尚未检测"));
+    }
+    close_test_window(hwnd, name, module);
+}
+
+#[test]
+fn ai_management_center_has_status_rows_operations_and_idle_choice() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, CB_GETCOUNT, GWL_STYLE, WS_DISABLED,
+    };
+    let name = w!("WubiSettingsAiStatusTest");
+    let (hwnd, module) = open_test_window(name, 720, 700);
+    select_section(hwnd, 4);
+    for purpose in Purpose::ALL {
+        let row = item(hwnd, status_control(purpose));
+        assert!(!row.is_invalid(), "missing status row for {purpose:?}");
+        assert!(
+            ui::window_text(row).contains(ai_center::role_name(purpose)),
+            "status row for {purpose:?} does not name its role"
+        );
+        for action in [
+            ManageAction::Load,
+            ManageAction::Unload,
+            ManageAction::Test,
+        ] {
+            let button = item(hwnd, manage_control(purpose, action));
+            assert!(
+                !button.is_invalid(),
+                "missing {action:?} button for {purpose:?}"
+            );
+            assert_ne!(
+                unsafe { GetWindowLongW(button, GWL_STYLE) } & WS_DISABLED.0 as i32,
+                0,
+                "{action:?}/{purpose:?} must start disabled until a status arrives"
+            );
+        }
+    }
+    let idle = item(hwnd, ID_AI_IDLE);
+    assert!(!idle.is_invalid());
+    assert_eq!(
+        unsafe { SendMessageW(idle, CB_GETCOUNT, None, None) }.0,
+        6
+    );
+    assert_eq!(selection(hwnd, ID_AI_IDLE), idle_index(60));
+    assert_eq!(idle_index(0), 0);
+    assert_eq!(idle_index(600), 5);
+    assert_eq!(idle_index(15), 2, "an unknown value shows the 60 s default");
+    close_test_window(hwnd, name, module);
+}
+
+#[test]
+fn management_buttons_map_to_one_purpose_and_action() {
+    assert_eq!(
+        manage_command(ID_AI_LOAD_OCR),
+        Some((Purpose::Ocr, ManageAction::Load))
+    );
+    assert_eq!(
+        manage_command(ID_AI_UNLOAD_GENERAL),
+        Some((Purpose::General, ManageAction::Unload))
+    );
+    assert_eq!(
+        manage_command(ID_AI_TEST_VISION),
+        Some((Purpose::Vision, ManageAction::Test))
+    );
+    assert_eq!(manage_command(ID_AI_REFRESH), None);
+    assert_eq!(manage_command(ID_AI_PROBE), None);
 }
 
 /// A real settings window, smaller than its page, for the scroll tests.

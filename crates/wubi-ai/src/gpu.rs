@@ -17,6 +17,15 @@ pub struct GpuMemory {
     pub available: u64,
 }
 
+/// This AI service process's dedicated video memory as reported by DXGI.
+/// `used` is the process-local `CurrentUsage`; it is not a system-wide total.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessVram {
+    pub adapter_total: u64,
+    pub budget: u64,
+    pub used: u64,
+}
+
 /// Preloading is only considered on an 8 GiB card, so a 4 GiB card keeps the
 /// on-demand path even when it happens to be idle.
 const PRELOAD_MIN_TOTAL: u64 = 8 << 30;
@@ -58,6 +67,48 @@ pub fn detect() -> Option<GpuMemory> {
             }
         }
         best
+    }
+}
+
+/// Reads the process-local dedicated VRAM usage from the same largest
+/// dedicated adapter the preload policy uses. A missing adapter or a failed
+/// query returns `None`: callers must show that as unknown, never as zero.
+pub fn process_usage() -> Option<ProcessVram> {
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let mut best_total = 0u64;
+        let mut best: Option<IDXGIAdapter3> = None;
+        for index in 0..16 {
+            let Ok(adapter) = factory.EnumAdapters1(index) else {
+                break;
+            };
+            let Ok(desc) = adapter.GetDesc1() else {
+                continue;
+            };
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
+                || desc.DedicatedVideoMemory == 0
+            {
+                continue;
+            }
+            let total = desc.DedicatedVideoMemory as u64;
+            // The largest adapter is the one the policy would use. If its
+            // usage interface is missing, report unknown rather than reading a
+            // smaller card and presenting it as this process's usage.
+            if total > best_total {
+                best_total = total;
+                best = adapter.cast::<IDXGIAdapter3>().ok();
+            }
+        }
+        let adapter = best?;
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        adapter
+            .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
+            .ok()?;
+        Some(ProcessVram {
+            adapter_total: best_total,
+            budget: info.Budget,
+            used: info.CurrentUsage,
+        })
     }
 }
 

@@ -1,23 +1,218 @@
 //! The screen worker owns all pixels. Only text goes to the translation service.
 #[path = "overlay.rs"]
 mod overlay;
-use std::sync::{mpsc, OnceLock};
+use std::sync::atomic::AtomicUsize;
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use wubi_ai_proto::{ManageAction, ModelState, Purpose};
 
 type Job = Box<dyn FnOnce() + Send>;
+/// Re-read the idle setting at least this often, so a change applies without
+/// restarting the screenshot worker.
+const SETTINGS_POLL: Duration = Duration::from_secs(5);
+/// Upper bound for one manual image operation. The parent's pipe timeout is
+/// slightly larger so it can always receive this process's final answer.
+const MANAGE_TIMEOUT: Duration = Duration::from_secs(120);
+/// A fixed, compiled-in RGB sample for the manual test action. It is generated
+/// here, never captured from the screen or read from a user file.
+const SAMPLE_SIDE: u32 = 32;
+const TEST_QUESTION: &str = "合成测试：描述这张图片。";
+
+/// Whether the OCR/vision cache has been unused for the configured deadline.
+/// `None` (the `0` setting) means never free it automatically.
+fn unload_due(idle: Duration, limit: Option<Duration>) -> bool {
+    limit.is_some_and(|limit| idle >= limit)
+}
+
+/// The real cache owned by the inference thread. `purpose` and the file fields
+/// describe only a resident cache; `failure` records a failed manual load for
+/// one purpose without hiding a cache that is still resident for the other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageStatus {
+    pub purpose: Option<Purpose>,
+    pub state: ModelState,
+    pub error: Option<ErrorCode>,
+    pub model: Option<String>,
+    pub model_bytes: Option<u64>,
+    pub failure: Option<(Purpose, ErrorCode)>,
+    /// Internal path facts for configuration-change checks; never serialized.
+    pub model_path: Option<PathBuf>,
+    pub projector_path: Option<PathBuf>,
+}
+
+impl Default for ImageStatus {
+    fn default() -> Self {
+        Self {
+            purpose: None,
+            state: ModelState::NotLoaded,
+            error: None,
+            model: None,
+            model_bytes: None,
+            failure: None,
+            model_path: None,
+            projector_path: None,
+        }
+    }
+}
+
+fn status_slot() -> &'static Mutex<ImageStatus> {
+    static STATUS: OnceLock<Mutex<ImageStatus>> = OnceLock::new();
+    STATUS.get_or_init(|| Mutex::new(ImageStatus::default()))
+}
+
+fn queued_jobs() -> &'static AtomicUsize {
+    static QUEUED: AtomicUsize = AtomicUsize::new(0);
+    &QUEUED
+}
+
+fn management_active() -> &'static AtomicBool {
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    &ACTIVE
+}
+
+fn file_name(path: &Path) -> Option<String> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty() && name.len() <= wubi_ai_proto::MAX_MODEL_NAME)
+        .map(str::to_owned)
+}
+
+/// Copies the calling thread's real cache into the shared status. Only the
+/// inference thread calls this, so the thread-local cache is the truth.
+fn publish_cache(state: ModelState, error: Option<ErrorCode>) {
+    let info = ocr::cache_info();
+    let purpose = info
+        .as_ref()
+        .map(|cache| if cache.vision { Purpose::Vision } else { Purpose::Ocr });
+    let model = info.as_ref().and_then(|cache| file_name(&cache.model));
+    let model_bytes = info
+        .as_ref()
+        .and_then(|cache| std::fs::metadata(&cache.model).ok())
+        .map(|metadata| metadata.len());
+    let mut status = status_slot().lock().unwrap();
+    status.purpose = purpose;
+    status.state = state;
+    status.error = error;
+    status.model = model;
+    status.model_bytes = model_bytes;
+    status.model_path = info.as_ref().map(|cache| cache.model.clone());
+    status.projector_path = info.as_ref().map(|cache| cache.projector.clone());
+    if state == ModelState::Ready || state == ModelState::Running {
+        status.failure = None;
+    }
+}
+
+fn publish_start(purpose: Purpose, model: &Path, projector: &Path) {
+    let resident = ocr::cache_info().is_some_and(|cache| {
+        cache.model == model && cache.projector == projector
+    });
+    let state = if resident {
+        ModelState::Running
+    } else {
+        ModelState::Loading
+    };
+    {
+        let mut status = status_slot().lock().unwrap();
+        status.purpose = Some(purpose);
+        status.state = state;
+        status.error = None;
+        status.model = file_name(model);
+        status.model_bytes = std::fs::metadata(model).ok().map(|metadata| metadata.len());
+        status.model_path = Some(model.into());
+        status.projector_path = Some(projector.into());
+    }
+}
+
+fn publish_failure(purpose: Purpose, code: ErrorCode) {
+    let mut status = status_slot().lock().unwrap();
+    status.failure = Some((purpose, code));
+    if status.purpose.is_none() {
+        status.state = ModelState::Failed;
+        status.error = Some(code);
+    }
+}
+
+fn publish_idle() {
+    let mut status = status_slot().lock().unwrap();
+    *status = ImageStatus::default();
+}
+
+/// A snapshot for the management channel. It never loads a model or reads a
+/// user file; the values are whatever the inference thread last observed.
+pub fn image_status() -> ImageStatus {
+    status_slot().lock().unwrap().clone()
+}
+
+/// Whether a job is queued or running. A manual operation must not queue behind
+/// pixels; it returns Busy instead so the screenshot path is never delayed.
+pub fn busy() -> bool {
+    queued_jobs().load(Ordering::Acquire) != 0
+        || management_active().load(Ordering::Acquire)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ManageReport {
+    pub state: ModelState,
+    pub error: Option<ErrorCode>,
+}
+
+impl ManageReport {
+    fn busy() -> Self {
+        let state = status_slot().lock().unwrap().state;
+        Self {
+            state,
+            error: Some(ErrorCode::Busy),
+        }
+    }
+
+    fn unsupported() -> Self {
+        Self {
+            state: ModelState::NotLoaded,
+            error: Some(ErrorCode::Unsupported),
+        }
+    }
+}
+
+struct ManageGuard;
+impl Drop for ManageGuard {
+    fn drop(&mut self) {
+        management_active().store(false, Ordering::Release);
+    }
+}
+
 pub fn dispatch(job: impl FnOnce() + Send + 'static) {
     static WORK: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
     let tx = WORK.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<Job>();
-        std::thread::spawn(move || loop {
-            match rx.recv_timeout(Duration::from_secs(60)) {
-                Ok(run) => run(),
-                Err(mpsc::RecvTimeoutError::Timeout) => ocr::clear_cache(),
-                Err(_) => break,
+        std::thread::spawn(move || {
+            let mut last_job = Instant::now();
+            loop {
+                let limit = settings::idle_seconds();
+                let wait = limit.map_or(SETTINGS_POLL, |limit| limit.min(SETTINGS_POLL));
+                match rx.recv_timeout(wait) {
+                    Ok(run) => {
+                        run();
+                        queued_jobs().fetch_sub(1, Ordering::AcqRel);
+                        last_job = Instant::now();
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        // Jobs run inline on this thread, so the cache is idle
+                        // whenever this branch is reached.
+                        if unload_due(last_job.elapsed(), limit) {
+                            ocr::clear_cache();
+                            publish_idle();
+                            last_job = Instant::now();
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             }
         });
         tx
     });
-    let _ = tx.send(Box::new(job));
+    queued_jobs().fetch_add(1, Ordering::AcqRel);
+    if tx.send(Box::new(job)).is_err() {
+        queued_jobs().fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 fn runtime(dir: &Path) -> Result<&'static llama::Api, String> {
@@ -77,11 +272,18 @@ pub fn special(
         bytes
     };
     let gpu = can_offload(api, needed.saturating_add(if vision { 1 << 30 } else { 0 }));
+    publish_start(if vision { Purpose::Vision } else { Purpose::Ocr }, &model, &projector);
     let raw = ocr::infer(
         api, dir, &model, &projector, gpu, width, height, rgb, task, question, cancel,
     );
+    if raw.is_ok() {
+        publish_cache(ModelState::Ready, None);
+    } else {
+        publish_cache(ModelState::Failed, None);
+    }
     if vision {
         ocr::clear_cache();
+        publish_idle();
     }
     let raw = raw?;
     if cancel.load(Ordering::Acquire) {
@@ -127,6 +329,201 @@ fn can_offload(api: &llama::Api, bytes: u64) -> bool {
         }
     }
     false
+}
+
+/// Reads the configured paths for one image purpose. A blank or missing file is
+/// treated as not configured; the caller never receives a path from a client.
+pub fn configured_paths(purpose: Purpose) -> Option<(PathBuf, PathBuf)> {
+    let pair = match purpose {
+        Purpose::Ocr => (
+            settings::read_string("AiOcrModelPath").map(PathBuf::from),
+            settings::read_string("AiOcrProjectorPath").map(PathBuf::from),
+        ),
+        Purpose::Vision => (
+            settings::general_model_path(),
+            settings::vision_projector_path(),
+        ),
+        Purpose::Translation | Purpose::General => return None,
+    };
+    match pair {
+        (Some(model), Some(projector)) if model.is_file() && projector.is_file() => {
+            Some((model, projector))
+        }
+        _ => None,
+    }
+}
+
+fn image_gpu(api: &llama::Api, model: &Path, projector: &Path, vision: bool) -> bool {
+    let bytes = [model, projector]
+        .iter()
+        .map(|path| std::fs::metadata(path).map_or(0, |metadata| metadata.len()))
+        .sum::<u64>();
+    let needed = if ocr::resident_gpu(model, projector) {
+        0
+    } else {
+        bytes
+    };
+    can_offload(api, needed.saturating_add(if vision { 1 << 30 } else { 0 }))
+}
+
+/// A fixed 32×32 RGB sample: white with a black cross. It is compiled in and
+/// never captured from the screen; it only proves that the configured pair can
+/// load and run one inference.
+fn synthetic_sample() -> Vec<u8> {
+    let side = SAMPLE_SIDE as usize;
+    let mut rgb = vec![255u8; side * side * 3];
+    let mut put = |x: usize, y: usize| {
+        let at = (y * side + x) * 3;
+        rgb[at..at + 3].fill(0);
+    };
+    for y in 8..24 {
+        for x in 13..19 {
+            put(x, y);
+        }
+    }
+    for y in 13..19 {
+        for x in 8..24 {
+            put(x, y);
+        }
+    }
+    rgb
+}
+
+fn report_for(purpose: Purpose) -> ManageReport {
+    let status = status_slot().lock().unwrap();
+    // A failed operation is reported even if an older cache for the same
+    // purpose is still resident; a successful load or idle release clears it.
+    if let Some((_, code)) = status.failure.filter(|(failed, _)| *failed == purpose) {
+        return ManageReport {
+            state: ModelState::Failed,
+            error: Some(code),
+        };
+    }
+    if status.purpose == Some(purpose) && status.state != ModelState::NotLoaded {
+        return ManageReport {
+            state: status.state,
+            error: status.error,
+        };
+    }
+    ManageReport {
+        state: ModelState::NotLoaded,
+        error: None,
+    }
+}
+
+/// Runs one manual image operation on the inference thread. Pixels for the test
+/// are synthesized above; the request cannot carry a path or user text. A busy
+/// worker returns at once instead of queueing behind a screenshot.
+pub fn image_manage(
+    purpose: Purpose,
+    action: ManageAction,
+    cancel: Arc<AtomicBool>,
+    dir: &Path,
+) -> ManageReport {
+    if !purpose.has_vision_files() {
+        return ManageReport::unsupported();
+    }
+    if management_active().load(Ordering::Acquire)
+        || queued_jobs().load(Ordering::Acquire) != 0
+    {
+        return ManageReport::busy();
+    }
+    if management_active()
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return ManageReport::busy();
+    }
+    let _guard = ManageGuard;
+    if action == ManageAction::Unload {
+        let (tx, rx) = mpsc::channel();
+        dispatch(move || {
+            ocr::clear_cache();
+            publish_idle();
+            let _ = tx.send(());
+        });
+        let _ = rx.recv_timeout(Duration::from_secs(5));
+        return report_for(purpose);
+    }
+    let Some((model, projector)) = configured_paths(purpose) else {
+        publish_failure(purpose, ErrorCode::NoModel);
+        return report_for(purpose);
+    };
+    if cancel.load(Ordering::Acquire) {
+        let mut report = report_for(purpose);
+        report.state = ModelState::Failed;
+        report.error = Some(ErrorCode::Failed);
+        return report;
+    }
+    publish_start(purpose, &model, &projector);
+    let (tx, rx) = mpsc::channel();
+    let dir = dir.to_path_buf();
+    let test = action == ManageAction::Test;
+    let cancel = cancel.clone();
+    let vision = purpose == Purpose::Vision;
+    dispatch(move || {
+        let result = (|| -> Result<(), ErrorCode> {
+            let api = runtime(&dir).map_err(|_| ErrorCode::Failed)?;
+            let gpu = image_gpu(api, &model, &projector, vision);
+            ocr::ensure_loaded(api, &dir, &model, &projector, gpu, vision)
+                .map_err(|_| ErrorCode::Failed)?;
+            publish_cache(ModelState::Ready, None);
+            if !test {
+                return Ok(());
+            }
+            publish_cache(ModelState::Running, None);
+            let rgb = synthetic_sample();
+            ocr::infer(
+                api,
+                &dir,
+                &model,
+                &projector,
+                gpu,
+                SAMPLE_SIDE,
+                SAMPLE_SIDE,
+                &rgb,
+                if vision { "vision" } else { "ocr" },
+                if vision { TEST_QUESTION } else { "" },
+                &cancel,
+            )
+            .map_err(|_| ErrorCode::Failed)?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => publish_cache(ModelState::Ready, None),
+            Err(code) => {
+                let same_cache = ocr::cache_info().is_some_and(|cache| {
+                    (if cache.vision { Purpose::Vision } else { Purpose::Ocr }) == purpose
+                });
+                if same_cache {
+                    // Cancellation or a failed synthetic test does not evict a
+                    // cache that is still resident; report that real state and
+                    // let the manage reply carry the operation failure.
+                    publish_cache(ModelState::Ready, None);
+                } else {
+                    publish_failure(purpose, code);
+                    if ocr::cache_info().is_none() {
+                        publish_cache(ModelState::Failed, Some(code));
+                    }
+                }
+            }
+        }
+        let _ = tx.send(result);
+    });
+    match rx.recv_timeout(MANAGE_TIMEOUT) {
+        Ok(Ok(())) => report_for(purpose),
+        Ok(Err(code)) => ManageReport {
+            state: ModelState::Failed,
+            error: Some(code),
+        },
+        Err(_) => {
+            publish_failure(purpose, ErrorCode::Failed);
+            ManageReport {
+                state: ModelState::Failed,
+                error: Some(ErrorCode::Failed),
+            }
+        }
+    }
 }
 
 fn translate(text: String, cancel: &AtomicBool) -> Result<String, String> {
@@ -261,6 +658,7 @@ pub fn process(
             bytes
         },
     );
+    publish_start(Purpose::Ocr, &model, &projector);
     let raw = ocr::recognize(
         api,
         dir,
@@ -272,7 +670,13 @@ pub fn process(
         rgb,
         task == "table",
         cancel,
-    )?;
+    );
+    if raw.is_ok() {
+        publish_cache(ModelState::Ready, None);
+    } else {
+        publish_cache(ModelState::Failed, None);
+    }
+    let raw = raw?;
     if cancel.load(Ordering::Acquire) {
         return Err("已取消".into());
     }
@@ -303,8 +707,16 @@ pub fn process(
 mod tests {
     use super::*;
 
+    /// The queue and manual-operation flag are process-wide, so tests that use
+    /// them must not observe another test mid-flight.
+    fn test_serial() -> &'static Mutex<()> {
+        static SERIAL: OnceLock<Mutex<()>> = OnceLock::new();
+        SERIAL.get_or_init(|| Mutex::new(()))
+    }
+
     #[test]
     fn jobs_reuse_the_cache_owner_and_cancel_before_io() {
+        let _serial = test_serial().lock().unwrap();
         let (tx, rx) = mpsc::channel();
         for _ in 0..2 {
             let reply = tx.clone();
@@ -327,6 +739,96 @@ mod tests {
                 "已取消"
             );
         }
+    }
+
+    #[test]
+    fn idle_deadline_comes_from_the_shared_setting() {
+        assert!(unload_due(
+            Duration::from_secs(60),
+            Some(Duration::from_secs(60))
+        ));
+        assert!(!unload_due(
+            Duration::from_secs(59),
+            Some(Duration::from_secs(60))
+        ));
+        assert!(unload_due(
+            Duration::from_secs(30),
+            Some(Duration::from_secs(30))
+        ));
+        assert!(
+            !unload_due(Duration::from_secs(86_400), None),
+            "0 disables automatic release"
+        );
+    }
+
+    #[test]
+    fn the_test_sample_is_bounded_and_synthetic() {
+        let rgb = synthetic_sample();
+        assert_eq!(rgb.len(), (SAMPLE_SIDE * SAMPLE_SIDE * 3) as usize);
+        assert!(rgb.chunks_exact(3).any(|pixel| pixel == [0, 0, 0]));
+        assert!(rgb.chunks_exact(3).any(|pixel| pixel == [255, 255, 255]));
+    }
+
+    #[test]
+    fn image_management_rejects_text_purposes_without_touching_anything() {
+        let report = image_manage(
+            Purpose::Translation,
+            ManageAction::Load,
+            Arc::new(AtomicBool::new(false)),
+            Path::new(""),
+        );
+        assert_eq!(
+            report,
+            ManageReport {
+                state: ModelState::NotLoaded,
+                error: Some(ErrorCode::Unsupported)
+            }
+        );
+    }
+
+    #[test]
+    fn unloading_an_image_cache_reports_the_real_empty_state() {
+        let _serial = test_serial().lock().unwrap();
+        let report = image_manage(
+            Purpose::Ocr,
+            ManageAction::Unload,
+            Arc::new(AtomicBool::new(false)),
+            Path::new(""),
+        );
+        assert_eq!(report.state, ModelState::NotLoaded);
+        assert_eq!(report.error, None);
+        assert!(!management_active().load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_cancelled_manual_test_never_loads_a_model() {
+        let _serial = test_serial().lock().unwrap();
+        let report = image_manage(
+            Purpose::Ocr,
+            ManageAction::Test,
+            Arc::new(AtomicBool::new(true)),
+            Path::new(""),
+        );
+        assert_ne!(report.state, ModelState::Ready);
+        assert!(!management_active().load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_busy_manual_operation_never_clears_another_operations_guard() {
+        let _serial = test_serial().lock().unwrap();
+        management_active().store(true, Ordering::Release);
+        let report = image_manage(
+            Purpose::Ocr,
+            ManageAction::Load,
+            Arc::new(AtomicBool::new(false)),
+            Path::new(""),
+        );
+        assert_eq!(report.error, Some(ErrorCode::Busy));
+        assert!(
+            management_active().load(Ordering::Acquire),
+            "the second caller must leave the first guard intact"
+        );
+        management_active().store(false, Ordering::Release);
     }
 
     #[test]

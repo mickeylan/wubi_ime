@@ -143,10 +143,23 @@ struct Cache {
     model_path: PathBuf,
     projector_path: PathBuf,
     gpu: bool,
+    /// True when the cache was last used for an original-image question, so
+    /// the management status can report the correct image purpose.
+    vision: bool,
     // Field order is intentional: dependent objects are freed before the DLL.
     mm: Guard,
     model: Guard,
     mtmd: MtmdApi,
+}
+
+/// What the calling thread's cache really holds. Paths stay inside this
+/// process; the management protocol only reports the file name and size.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CacheInfo {
+    pub model: PathBuf,
+    pub projector: PathBuf,
+    pub gpu: bool,
+    pub vision: bool,
 }
 
 thread_local! {
@@ -161,9 +174,107 @@ pub fn resident_gpu(model: &Path, projector: &Path) -> bool {
     })
 }
 
+/// Reads the cache owned by the calling thread. This never loads anything.
+pub fn cache_info() -> Option<CacheInfo> {
+    CACHE.with(|slot| {
+        slot.borrow().as_ref().map(|cached| CacheInfo {
+            model: cached.model_path.clone(),
+            projector: cached.projector_path.clone(),
+            gpu: cached.gpu,
+            vision: cached.vision,
+        })
+    })
+}
+
 /// Releases the model and projector cached by the calling thread.
 pub fn clear_cache() {
     CACHE.with(|cache| *cache.borrow_mut() = None);
+}
+
+/// Loads (or reuses) the cache on the calling thread without running inference.
+/// A configuration change replaces the old model and projector before the new
+/// pair is loaded; the old pair is dropped first so two models never overlap.
+pub fn ensure_loaded(
+    api: &'static Api,
+    dll_dir: &Path,
+    model: &Path,
+    projector: &Path,
+    gpu: bool,
+    vision: bool,
+) -> Result<(), String> {
+    if !model.is_file() || !projector.is_file() {
+        return Err("OCR model or projector file not found".into());
+    }
+    CACHE.with(|slot| load_cache(&mut slot.borrow_mut(), api, dll_dir, model, projector, gpu, vision))
+}
+
+fn load_cache(
+    slot: &mut Option<Cache>,
+    api: &'static Api,
+    dll_dir: &Path,
+    model: &Path,
+    projector: &Path,
+    gpu: bool,
+    vision: bool,
+) -> Result<(), String> {
+    let api_addr = api as *const Api as usize;
+    let matches = slot.as_ref().is_some_and(|c| {
+        c.api_addr == api_addr
+            && c.dll_dir == dll_dir
+            && c.model_path == model
+            && c.projector_path == projector
+            && c.gpu == gpu
+    });
+    if matches {
+        if let Some(cached) = slot.as_mut() {
+            cached.vision = vision;
+        }
+        return Ok(());
+    }
+    *slot = None;
+    let model_c = CString::new(model.to_str().ok_or("OCR model path is not Unicode")?)
+        .map_err(|_| "bad OCR model path".to_string())?;
+    let projector_c = CString::new(projector.to_str().ok_or("projector path is not Unicode")?)
+        .map_err(|_| "bad projector path".to_string())?;
+    let mtmd = MtmdApi::load(dll_dir)?;
+    unsafe {
+        let mut mp = (api.llama_model_default_params)();
+        mp.n_gpu_layers = if gpu { 99 } else { 0 };
+        let loaded_model = Guard(
+            (api.llama_model_load_from_file)(model_c.as_ptr(), mp),
+            api.llama_model_free,
+        );
+        if loaded_model.0.is_null() {
+            return Err("llama.cpp could not load OCR model".into());
+        }
+        let mut opts = (mtmd.params)();
+        opts.use_gpu = gpu;
+        opts.n_threads =
+            std::thread::available_parallelism().map_or(4, |n| n.get().min(8)) as i32;
+        opts.print_timings = false;
+        opts.image_min_tokens = 64;
+        opts.image_max_tokens = 1024;
+        opts.batch_max_tokens = 1024;
+        let mm = Guard(
+            (mtmd.init)(projector_c.as_ptr(), loaded_model.0, opts),
+            mtmd.free,
+        );
+        if mm.0.is_null() {
+            return Err("mtmd could not load OCR projector".into());
+        }
+        *slot = Some(Cache {
+            api_addr,
+            dll_dir: dll_dir.into(),
+            model_path: model.into(),
+            projector_path: projector.into(),
+            gpu,
+            vision,
+            mm,
+            model: loaded_model,
+            mtmd,
+        });
+    }
+    Ok(())
 }
 
 struct Abort<'a> {
@@ -272,62 +383,18 @@ pub fn infer(
     }
     let deadline = Instant::now() + DEADLINE;
     let abort = Abort { cancel, deadline };
-    let api_addr = api as *const Api as usize;
 
     CACHE.with(|slot| -> Result<String, String> {
         let mut slot = slot.borrow_mut();
-        let matches = slot.as_ref().is_some_and(|c| {
-            c.api_addr == api_addr
-                && c.dll_dir == dll_dir
-                && c.model_path == model
-                && c.projector_path == projector
-                && c.gpu == gpu
-        });
-        if !matches {
-            *slot = None;
-            let model_c = CString::new(model.to_str().ok_or("OCR model path is not Unicode")?)
-                .map_err(|_| "bad OCR model path".to_string())?;
-            let projector_c =
-                CString::new(projector.to_str().ok_or("projector path is not Unicode")?)
-                    .map_err(|_| "bad projector path".to_string())?;
-            let mtmd = MtmdApi::load(dll_dir)?;
-            unsafe {
-                let mut mp = (api.llama_model_default_params)();
-                mp.n_gpu_layers = if gpu { 99 } else { 0 };
-                let loaded_model = Guard(
-                    (api.llama_model_load_from_file)(model_c.as_ptr(), mp),
-                    api.llama_model_free,
-                );
-                if loaded_model.0.is_null() {
-                    return Err("llama.cpp could not load OCR model".into());
-                }
-                let mut opts = (mtmd.params)();
-                opts.use_gpu = gpu;
-                opts.n_threads =
-                    std::thread::available_parallelism().map_or(4, |n| n.get().min(8)) as i32;
-                opts.print_timings = false;
-                opts.image_min_tokens = 64;
-                opts.image_max_tokens = 1024;
-                opts.batch_max_tokens = 1024;
-                let mm = Guard(
-                    (mtmd.init)(projector_c.as_ptr(), loaded_model.0, opts),
-                    mtmd.free,
-                );
-                if mm.0.is_null() {
-                    return Err("mtmd could not load OCR projector".into());
-                }
-                *slot = Some(Cache {
-                    api_addr,
-                    dll_dir: dll_dir.into(),
-                    model_path: model.into(),
-                    projector_path: projector.into(),
-                    gpu,
-                    mm,
-                    model: loaded_model,
-                    mtmd,
-                });
-            }
-        }
+        load_cache(
+            &mut slot,
+            api,
+            dll_dir,
+            model,
+            projector,
+            gpu,
+            task == "vision",
+        )?;
         let cached = slot.as_ref().expect("cache initialized");
         let model = &cached.model;
         let mm = &cached.mm;
@@ -474,6 +541,12 @@ mod tests {
         for bad in ["", "<image>", "<|im_end|>", "\0"] {
             assert!(vision_prompt("<image>", bad).is_err());
         }
+    }
+
+    #[test]
+    fn cache_status_is_none_until_a_model_is_loaded() {
+        clear_cache();
+        assert_eq!(cache_info(), None);
     }
 
     /// Set WUBI_OCR_DLL_DIR, WUBI_OCR_MODEL and WUBI_OCR_PROJECTOR to run.
