@@ -3,6 +3,8 @@
 //! an option matches one of its own, and defaults are Microsoft's where they
 //! are known; the rest are the replica's.
 
+use wubi_lex::mldict_layered::LayerOrder;
+
 use crate::{CandidateOrder, EnterAction, FourCodePolicy, Settings};
 
 mod english;
@@ -39,6 +41,13 @@ pub const BI_GLOSS_MOUSE: &str = "BiGlossMouseSelect";
 /// 2 detailed (pinyin, part of speech, IPA and example), 3 coding (Wubi code
 /// and pinyin). Other values fall back to 0.
 pub const BI_GLOSS_MODE: &str = "BiGlossMode";
+/// Priority among personal, industry and base dictionaries; 0 is the default
+/// personal > industry > base. Other values fall back to 0.
+pub const BI_GLOSS_ORDER: &str = "BiGlossLayerOrder";
+/// Per-layer switches (default on when absent). Disabling keeps the path.
+pub const BI_GLOSS_PERSONAL_ENABLE: &str = "BiGlossPersonalEnable";
+pub const BI_GLOSS_INDUSTRY_ENABLE: &str = "BiGlossIndustryEnable";
+pub const BI_GLOSS_BASE_ENABLE: &str = "BiGlossBaseEnable";
 /// Count successfully committed words in the local P6 learning record
 /// (default off). The record path itself is a TSF setting, not a `Config`
 /// option, so this crate never chooses a file location.
@@ -193,6 +202,12 @@ pub struct Config {
     pub bi_gloss_mouse: bool,
     /// How much of the first sense the annotation shows; 0 concise.
     pub bi_gloss_mode: u32,
+    /// Lookup priority among personal, industry and base dictionaries.
+    pub bi_gloss_order: LayerOrder,
+    /// Per-layer switches; a disabled layer retains its path but is not read.
+    pub bi_gloss_personal_enable: bool,
+    pub bi_gloss_industry_enable: bool,
+    pub bi_gloss_base_enable: bool,
     /// Record successfully committed words locally. Off by default; while it
     /// is off nothing is read from or written to the learning file.
     pub bi_learn_enable: bool,
@@ -242,6 +257,10 @@ impl Default for Config {
             bi_gloss_ctrl: false,
             bi_gloss_mouse: false,
             bi_gloss_mode: 0,
+            bi_gloss_order: LayerOrder::default(),
+            bi_gloss_personal_enable: true,
+            bi_gloss_industry_enable: true,
+            bi_gloss_base_enable: true,
             bi_learn_enable: false,
         }
     }
@@ -326,6 +345,18 @@ impl Config {
             bi_gloss_mode: get(BI_GLOSS_MODE)
                 .filter(|&mode| mode <= 3)
                 .unwrap_or(d.bi_gloss_mode),
+            bi_gloss_order: get(BI_GLOSS_ORDER)
+                .and_then(LayerOrder::from_code)
+                .unwrap_or(d.bi_gloss_order),
+            bi_gloss_personal_enable: flag(
+                BI_GLOSS_PERSONAL_ENABLE,
+                d.bi_gloss_personal_enable,
+            ),
+            bi_gloss_industry_enable: flag(
+                BI_GLOSS_INDUSTRY_ENABLE,
+                d.bi_gloss_industry_enable,
+            ),
+            bi_gloss_base_enable: flag(BI_GLOSS_BASE_ENABLE, d.bi_gloss_base_enable),
             bi_learn_enable: flag(BI_LEARN_ENABLE, d.bi_learn_enable),
         }
     }
@@ -374,6 +405,10 @@ impl Config {
             (BI_GLOSS_CTRL, self.bi_gloss_ctrl as u32),
             (BI_GLOSS_MOUSE, self.bi_gloss_mouse as u32),
             (BI_GLOSS_MODE, self.bi_gloss_mode),
+            (BI_GLOSS_ORDER, self.bi_gloss_order.code()),
+            (BI_GLOSS_PERSONAL_ENABLE, self.bi_gloss_personal_enable as u32),
+            (BI_GLOSS_INDUSTRY_ENABLE, self.bi_gloss_industry_enable as u32),
+            (BI_GLOSS_BASE_ENABLE, self.bi_gloss_base_enable as u32),
             (BI_LEARN_ENABLE, self.bi_learn_enable as u32),
         ]
     }
@@ -494,6 +529,37 @@ mod tests {
         let stored: HashMap<_, _> = Config::default().values().into_iter().collect();
         assert_eq!(stored.get(BI_GLOSS_CTRL).copied(), Some(0));
         assert_eq!(stored.get(BI_GLOSS_MOUSE).copied(), Some(0));
+    }
+
+    #[test]
+    fn glossary_layers_default_on_with_fixed_order_and_round_trip() {
+        let default = Config::default();
+        assert_eq!(default.bi_gloss_order, LayerOrder::PersonalIndustryBase);
+        assert!(default.bi_gloss_personal_enable);
+        assert!(default.bi_gloss_industry_enable);
+        assert!(default.bi_gloss_base_enable);
+        assert_eq!(Config::from_values(|_| None), default);
+
+        let changed = Config::from_values(|name| match name {
+            BI_GLOSS_ORDER => Some(5),
+            BI_GLOSS_PERSONAL_ENABLE => Some(0),
+            BI_GLOSS_INDUSTRY_ENABLE => Some(1),
+            BI_GLOSS_BASE_ENABLE => Some(0),
+            _ => None,
+        });
+        assert_eq!(changed.bi_gloss_order, LayerOrder::BaseIndustryPersonal);
+        assert!(!changed.bi_gloss_personal_enable);
+        assert!(changed.bi_gloss_industry_enable);
+        assert!(!changed.bi_gloss_base_enable);
+        let stored: HashMap<_, _> = changed.values().into_iter().collect();
+        assert_eq!(stored.get(BI_GLOSS_ORDER).copied(), Some(5));
+        assert_eq!(Config::from_values(|name| stored.get(name).copied()), changed);
+
+        let invalid = Config::from_values(|name| match name {
+            BI_GLOSS_ORDER => Some(99),
+            _ => None,
+        });
+        assert_eq!(invalid.bi_gloss_order, LayerOrder::PersonalIndustryBase);
     }
 
     #[test]

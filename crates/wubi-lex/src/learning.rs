@@ -108,6 +108,92 @@ impl AppCategory {
     }
 }
 
+/// Normalize a process basename for coarse application matching. A full path
+/// is reduced to its final component, an `.exe` suffix is dropped and ASCII
+/// letters are lowercased. Control characters, whitespace and empty names are
+/// rejected; no window title or command line is accepted or stored.
+pub fn normalize_app_name(raw: &str) -> Option<String> {
+    let base = raw.trim().rsplit(['\\', '/']).next().unwrap_or("").trim();
+    let cleaned: String = base
+        .chars()
+        .filter(|ch| !ch.is_control() && !ch.is_whitespace())
+        .collect();
+    let lower = cleaned.to_ascii_lowercase();
+    let lower = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if lower.is_empty() || lower.chars().count() > 64 {
+        None
+    } else {
+        Some(lower.to_string())
+    }
+}
+
+/// Normalize a user-edited exclusion list to comma-separated process names.
+/// Duplicates and invalid fragments are dropped without guessing.
+pub fn normalize_excluded_apps(raw: &str) -> String {
+    let mut names: Vec<String> = Vec::new();
+    for part in raw.split(|ch: char| ch == ',' || ch == ';' || ch.is_whitespace()) {
+        if let Some(name) = normalize_app_name(part) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names.join(",")
+}
+
+/// True when `process_name` is in the normalized exclusion list.
+pub fn is_excluded_app(process_name: &str, excluded: &str) -> bool {
+    let Some(name) = normalize_app_name(process_name) else {
+        return false;
+    };
+    normalize_excluded_apps(excluded)
+        .split(',')
+        .any(|item| !item.is_empty() && item == name)
+}
+
+/// Map a process basename to a coarse category. Only the category is stored;
+/// the process name itself is never persisted in the learning file.
+pub fn classify_app(process_name: &str) -> AppCategory {
+    let Some(name) = normalize_app_name(process_name) else {
+        return AppCategory::Unknown;
+    };
+    const OFFICE: &[&str] = &[
+        "winword", "excel", "powerpnt", "outlook", "msaccess", "onenote", "wps", "et",
+        "wpp", "kingsoft",
+    ];
+    const BROWSER: &[&str] = &[
+        "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "iexplore",
+        "360se", "360chrome", "sogouexplorer",
+    ];
+    const CHAT: &[&str] = &[
+        "wechat", "weixin", "qq", "qqnt", "tim", "telegram", "discord", "slack",
+        "dingtalk", "feishu", "lark", "whatsapp", "line",
+    ];
+    const EDITOR: &[&str] = &[
+        "code", "code-insiders", "cursor", "devenv", "idea64", "pycharm64", "webstorm64",
+        "clion64", "goland64", "rider64", "sublime_text", "notepad", "notepad++", "vim",
+        "nvim", "emacs", "windowsterminal", "powershell", "pwsh", "cmd",
+    ];
+    const GAME: &[&str] = &[
+        "steam", "steamwebhelper", "epicgameslauncher", "wegame", "battle.net",
+        "leagueclient", "dota2", "cs2", "valorant", "genshinimpact",
+    ];
+    let table = if OFFICE.contains(&name.as_str()) {
+        AppCategory::Office
+    } else if BROWSER.contains(&name.as_str()) {
+        AppCategory::Browser
+    } else if CHAT.contains(&name.as_str()) {
+        AppCategory::Chat
+    } else if EDITOR.contains(&name.as_str()) {
+        AppCategory::Editor
+    } else if GAME.contains(&name.as_str()) {
+        AppCategory::Game
+    } else {
+        AppCategory::Other
+    };
+    table
+}
+
 /// One persisted word. Times are epoch seconds supplied by the caller.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LearningEntry {
@@ -1418,4 +1504,26 @@ mod tests {
         assert_eq!(entry.last_seen, 1_234);
         assert!(entry.first_seen < before);
     }
+
+    #[test]
+    fn application_names_are_normalized_and_exclusions_are_privacy_safe() {
+        assert_eq!(normalize_app_name(r"C:\Program Files\Mozilla Firefox\FIREFOX.EXE"), Some("firefox".into()));
+        assert_eq!(normalize_app_name("  WeChat.exe "), Some("wechat".into()));
+        assert_eq!(normalize_app_name("bad name"), Some("badname".into()));
+        assert_eq!(normalize_app_name(" .exe "), None);
+        assert_eq!(
+            normalize_excluded_apps("WeChat.exe, chrome; wechat\nnotepad"),
+            "wechat,chrome,notepad"
+        );
+        assert!(is_excluded_app(r"C:\Apps\WeChat.exe", "wechat"));
+        assert!(!is_excluded_app("wechat", "chrome,notepad"));
+        assert_eq!(classify_app("WINWORD.EXE"), AppCategory::Office);
+        assert_eq!(classify_app("msedge"), AppCategory::Browser);
+        assert_eq!(classify_app("weixin.exe"), AppCategory::Chat);
+        assert_eq!(classify_app("code"), AppCategory::Editor);
+        assert_eq!(classify_app("dota2.exe"), AppCategory::Game);
+        assert_eq!(classify_app("somecustomapp.exe"), AppCategory::Other);
+        assert_eq!(classify_app(""), AppCategory::Unknown);
+    }
+
 }

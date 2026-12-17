@@ -1,14 +1,15 @@
 //! Optional per-candidate bilingual definitions.
 //!
-//! One local `.mldict` base layer is memory-mapped and queried by exact Chinese
-//! headword. Nothing is read while the feature is disabled, no other layer is
-//! consulted, and every miss yields an empty annotation. The popup never reads
-//! a dictionary itself: the engine passes it one annotation per visible item.
+//! Optional local personal, industry and base `.mldict` layers are memory-mapped
+//! and queried by exact Chinese headword in the configured priority order.
+//! Nothing is read while the feature is disabled, and every miss yields an
+//! empty annotation. The popup never reads a dictionary itself: the engine
+//! passes it one annotation per visible item.
 
 use std::path::{Path, PathBuf};
 
 use wubi_lex::mldict::{Entry, Sense};
-use wubi_lex::mldict_layered::{LayerKind, LayerState, LayeredDictionary};
+use wubi_lex::mldict_layered::{LayerKind, LayerOrder, LayerState, LayeredDictionary};
 
 use crate::trace::trace;
 
@@ -60,41 +61,117 @@ impl GlossStyle {
     }
 }
 
-/// One optional base dictionary, with the path it was opened from.
+/// The requested layer paths and switches, kept so unchanged settings reuse the
+/// live mappings instead of reopening the files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LayerConfig {
+    personal: Option<PathBuf>,
+    industry: Option<PathBuf>,
+    base: Option<PathBuf>,
+    order: LayerOrder,
+    enabled: [bool; 3],
+}
+
+/// Optional layered dictionaries and the configuration they were opened with.
 pub struct Glossary {
-    /// The requested path; `None` while disabled. Keeping it lets an unchanged
-    /// setting reuse the live mapping instead of reopening the file.
-    path: Option<PathBuf>,
+    config: Option<LayerConfig>,
     dictionary: Option<LayeredDictionary>,
 }
 
 impl Glossary {
     pub fn new() -> Self {
         Self {
-            path: None,
+            config: None,
             dictionary: None,
         }
     }
 
-    /// Apply the saved setting. Disabling drops the mapping immediately; the
-    /// same path with a live mapping is reused, and only a changed path is
-    /// opened again. A failed open leaves the feature quietly off.
+    /// Apply the saved single-base setting. Kept for the base-only path and
+    /// existing callers; it enables only the base layer in default order.
     pub fn apply(&mut self, enabled: bool, path: Option<&Path>) {
+        self.apply_layers(
+            enabled,
+            None,
+            None,
+            path,
+            LayerOrder::default(),
+            [false, false, true],
+        );
+    }
+
+    /// Apply all three layer paths, lookup order and per-layer switches. Order
+    /// changes and enable/disable changes update the live snapshot without
+    /// reopening unchanged files. Disabling the feature drops every mapping.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_layers(
+        &mut self,
+        enabled: bool,
+        personal: Option<&Path>,
+        industry: Option<&Path>,
+        base: Option<&Path>,
+        order: LayerOrder,
+        enabled_layers: [bool; 3],
+    ) {
         if !enabled {
-            self.path = None;
+            self.config = None;
             self.dictionary = None;
             return;
         }
-        let Some(path) = path else {
-            self.path = None;
+        if personal.is_none() && industry.is_none() && base.is_none() {
+            self.config = None;
             self.dictionary = None;
             return;
+        }
+        let config = LayerConfig {
+            personal: personal.map(Path::to_path_buf),
+            industry: industry.map(Path::to_path_buf),
+            base: base.map(Path::to_path_buf),
+            order,
+            enabled: enabled_layers,
         };
-        if self.path.as_deref() == Some(path) && self.dictionary.is_some() {
+        if self.config.as_ref() == Some(&config) && self.dictionary.is_some() {
             return;
         }
-        self.path = Some(path.to_path_buf());
-        self.dictionary = open_base(path);
+        let same_paths = self.config.as_ref().is_some_and(|current| {
+            current.personal == config.personal
+                && current.industry == config.industry
+                && current.base == config.base
+        });
+        if same_paths {
+            if let Some(dictionary) = self.dictionary.as_mut() {
+                dictionary.set_order(order);
+                for (layer, enabled) in LayerKind::ALL
+                    .into_iter()
+                    .zip(config.enabled)
+                {
+                    dictionary.set_enabled(layer, enabled);
+                }
+                if dictionary.statuses().iter().any(|status| {
+                    matches!(status.state, LayerState::Active { .. })
+                }) {
+                    self.config = Some(config);
+                    return;
+                }
+            }
+        }
+        let dictionary = LayeredDictionary::open_configured(
+            config.personal.as_deref(),
+            config.industry.as_deref(),
+            config.base.as_deref(),
+            order,
+            enabled_layers,
+        );
+        let active = dictionary
+            .statuses()
+            .iter()
+            .any(|status| matches!(status.state, LayerState::Active { .. }));
+        for status in dictionary.statuses() {
+            if !matches!(status.state, LayerState::Unconfigured) {
+                trace!("glossary {}={:?} -> {:?}", status.layer.name(), status.path, status.state);
+            }
+        }
+        self.config = Some(config);
+        self.dictionary = active.then_some(dictionary);
     }
 
     pub fn is_active(&self) -> bool {
@@ -103,7 +180,15 @@ impl Glossary {
 
     #[cfg(test)]
     pub fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
+        self.config.as_ref()?.base.as_deref()
+    }
+
+    /// The layer that supplied the winning exact match, for diagnostics and
+    /// tests. A disabled feature or a miss returns `None`.
+    #[cfg(test)]
+    pub fn matched_layer(&self, word: &str) -> Option<LayerKind> {
+        let dictionary = self.dictionary.as_ref()?;
+        dictionary.query_exact(word).ok().flatten().map(|hit| hit.layer)
     }
 
     /// One concise annotation per word, in the same order. An empty string
@@ -135,9 +220,8 @@ impl Glossary {
         if !is_chinese(word) {
             return None;
         }
-        let base = dictionary.layer(LayerKind::Base)?;
-        let entry = match base.query_exact(word) {
-            Ok(Some(entry)) => entry,
+        let entry = match dictionary.query_exact(word) {
+            Ok(Some(hit)) => hit.entry,
             Ok(None) => return None,
             Err(error) => {
                 trace!("glossary translation -> {error}");
@@ -154,31 +238,14 @@ impl Default for Glossary {
     }
 }
 
-fn open_base(path: &Path) -> Option<LayeredDictionary> {
-    let dictionary = LayeredDictionary::open(None, None, Some(path));
-    match dictionary.status(LayerKind::Base).state {
-        LayerState::Active { entries, .. } => {
-            trace!("glossary base={} entries={entries}", path.display());
-            Some(dictionary)
-        }
-        ref state => {
-            trace!("glossary base={} -> {state:?}", path.display());
-            None
-        }
-    }
-}
-
-/// Exact query against the base layer only. Errors are treated as a miss so a
-/// damaged snapshot never blocks typing.
+/// Exact query across active layers in configured priority order. Errors are
+/// treated as a miss so a damaged snapshot never blocks typing.
 fn annotation(dictionary: &LayeredDictionary, word: &str, style: GlossStyle) -> String {
     if !is_chinese(word) {
         return String::new();
     }
-    let Some(base) = dictionary.layer(LayerKind::Base) else {
-        return String::new();
-    };
-    match base.query_exact(word) {
-        Ok(Some(entry)) => styled_annotation_text(&entry, style),
+    match dictionary.query_exact(word) {
+        Ok(Some(hit)) => styled_annotation_text(&hit.entry, style),
         Ok(None) => String::new(),
         Err(error) => {
             trace!("glossary query -> {error}");
@@ -748,6 +815,107 @@ mod tests {
         assert!(!glossary.is_active());
         assert!(glossary.annotations(&words(&["工作"])).is_empty());
         let _ = std::fs::remove_file(broken);
+    }
+
+    #[test]
+    fn layered_order_and_switches_change_annotation_and_translation_sources() {
+        let personal = write_dictionary(
+            "layered-personal",
+            &[("词典", "n.", "personal meaning"), ("个人", "n.", "personal only")],
+        );
+        let industry = write_dictionary(
+            "layered-industry",
+            &[("词典", "n.", "industry meaning"), ("学习", "v.", "industry study")],
+        );
+        let base = write_dictionary(
+            "layered-base",
+            &[("词典", "n.", "base meaning"), ("学习", "v.", "base study")],
+        );
+        let mut glossary = Glossary::new();
+        glossary.apply_layers(
+            true,
+            Some(&personal),
+            Some(&industry),
+            Some(&base),
+            LayerOrder::PersonalIndustryBase,
+            [true, true, true],
+        );
+        assert_eq!(
+            glossary.annotations(&words(&["词典", "学习", "个人", "缺失"])),
+            ["n. personal meaning", "v. industry study", "n. personal only", ""]
+        );
+        assert_eq!(glossary.matched_layer("词典"), Some(LayerKind::Personal));
+        assert_eq!(
+            glossary.translation("词典", 0).as_deref(),
+            Some("personal meaning")
+        );
+
+        glossary.apply_layers(
+            true,
+            Some(&personal),
+            Some(&industry),
+            Some(&base),
+            LayerOrder::BaseIndustryPersonal,
+            [true, true, true],
+        );
+        assert_eq!(glossary.matched_layer("词典"), Some(LayerKind::Base));
+        assert_eq!(glossary.matched_layer("个人"), Some(LayerKind::Personal));
+        assert_eq!(glossary.translation("学习", 0).as_deref(), Some("base study"));
+
+        glossary.apply_layers(
+            true,
+            Some(&personal),
+            Some(&industry),
+            Some(&base),
+            LayerOrder::BaseIndustryPersonal,
+            [true, true, false],
+        );
+        assert_eq!(glossary.matched_layer("词典"), Some(LayerKind::Industry));
+        assert_eq!(glossary.matched_layer("学习"), Some(LayerKind::Industry));
+        assert_eq!(
+            glossary.translation("词典", 0).as_deref(),
+            Some("industry meaning")
+        );
+
+        glossary.apply_layers(
+            true,
+            Some(&personal),
+            Some(&industry),
+            Some(&base),
+            LayerOrder::BaseIndustryPersonal,
+            [true, false, false],
+        );
+        assert_eq!(glossary.matched_layer("词典"), Some(LayerKind::Personal));
+        assert_eq!(glossary.matched_layer("学习"), None);
+
+        glossary.apply_layers(
+            true,
+            Some(&personal),
+            Some(&industry),
+            Some(&base),
+            LayerOrder::BaseIndustryPersonal,
+            [false, false, false],
+        );
+        assert!(!glossary.is_active());
+        assert!(glossary.annotations(&words(&["词典"])).is_empty());
+
+        glossary.apply_layers(
+            true,
+            Some(&personal),
+            Some(&industry),
+            Some(&base),
+            LayerOrder::PersonalBaseIndustry,
+            [true, true, true],
+        );
+        assert_eq!(glossary.matched_layer("学习"), Some(LayerKind::Base));
+        assert_eq!(
+            glossary.annotations(&words(&["学习"])),
+            ["v. base study"]
+        );
+
+        let _ = std::fs::remove_file(personal);
+        let _ = std::fs::remove_file(industry);
+        let _ = std::fs::remove_file(base);
     }
 
     #[test]

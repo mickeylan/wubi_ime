@@ -50,6 +50,9 @@ use windows::Win32::UI::Controls::{
     INITCOMMONCONTROLSEX, NMHDR, ODS_DISABLED, ODS_FOCUS, ODS_SELECTED, TCIF_TEXT, TCITEMW,
     TCM_ADJUSTRECT, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE, TCS_MULTILINE,
 };
+use windows::Win32::UI::Input::Ime::{
+    ImmAssociateContext, ImmCreateContext, ImmDestroyContext, HIMC,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_SHIFT, VK_TAB,
 };
@@ -68,7 +71,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CB_ADDSTRING, CB_GETCURSEL, CB_GETDROPPEDSTATE, CB_SETCURSEL, CW_USEDEFAULT, EN_CHANGE,
     ES_AUTOHSCROLL, ES_READONLY, GA_PARENT, GET_ANCESTOR_FLAGS, HMENU, HWND_BOTTOM, HWND_TOP,
     IDC_ARROW, IDOK, IsWindow,
-    KillTimer, SetTimer, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK,
+    KillTimer, SetTimer, LBN_SELCHANGE, LB_ADDSTRING, LB_GETCOUNT, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL,
+    LBS_NOINTEGRALHEIGHT, LBS_NOTIFY, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK,
     MB_OKCANCEL, MSG, SB_BOTTOM,
     SB_HORZ, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK,
     SB_TOP, SB_VERT, SCROLLBAR_COMMAND, SCROLLINFO, SIF_DISABLENOSCROLL, SIF_PAGE, SIF_POS,
@@ -76,8 +80,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOZORDER,
     SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WHEEL_DELTA, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
-    WM_DRAWITEM, WM_ERASEBKGND, WM_HSCROLL, WM_KEYDOWN, WM_MOUSEWHEEL, WM_NEXTDLGCTL, WM_NOTIFY,
-    WM_PAINT, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED, WM_TIMER, WM_VSCROLL,
+    WM_DRAWITEM, WM_ERASEBKGND, WM_HSCROLL, WM_KEYDOWN, WM_KILLFOCUS, WM_MOUSEWHEEL, WM_NEXTDLGCTL,
+    WM_NOTIFY, WM_PAINT, WM_SETFOCUS, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED,
+    WM_TIMER, WM_VSCROLL,
     WNDCLASSEXW,
     WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CONTROLPARENT,
     WS_HSCROLL, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
@@ -90,8 +95,9 @@ use wubi_ime_core::config::{
 };
 use wubi_ime_core::{CandidateOrder, EnterAction};
 use wubi_lex::mldict::{Coverage, Dictionary, MldictError};
-use wubi_lex::mldict_layered::MappedDictionary;
-use wubi_lex::mldict_store::DictionaryFile;
+use wubi_lex::mldict_layered::{LayerKind, LayerOrder, LayeredDictionary, MappedDictionary};
+use wubi_lex::learning::{LearningEntry, SortOrder as LearningSortOrder};
+use wubi_lex::mldict_store::{DictionaryFile, StoreError};
 const ID_ORDER: i32 = 117;
 const ID_FIFTH: i32 = 118;
 const ID_GROUP: i32 = 119;
@@ -141,12 +147,45 @@ const ID_LEARN_STATE: i32 = 227;
 const ID_LEARN_EXPORT: i32 = 228;
 const ID_LEARN_CLEAR_30: i32 = 229;
 const ID_LEARN_CLEAR_ALL: i32 = 230;
+const ID_LEARN_SEARCH: i32 = 244;
+const ID_LEARN_SORT: i32 = 245;
+const ID_LEARN_LIST: i32 = 246;
+const ID_LEARN_FAVORITE: i32 = 247;
+const ID_LEARN_MASTER: i32 = 248;
+const ID_LEARN_DELETE: i32 = 249;
+const ID_LEARN_SELECTED: i32 = 250;
+const ID_LEARN_EXCLUDE: i32 = 251;
+const ID_LEARN_EXCLUDE_SAVE: i32 = 252;
+const ID_DICT_DELETE: i32 = 253;
+const BI_LEARN_EXCLUDED_APPS: &str = "BiLearnExcludedApps";
+const LEARNING_SORTS: [&str; 3] = ["最近接触", "接触次数", "词条"];
+const LEARNING_SELECTED_EMPTY: &str =
+    "未选择词条。接触次数只表示见过，不代表掌握；掌握必须手动标记。";
 const ID_DICT_CHOOSE: i32 = 231;
 const ID_DICT_UPDATE: i32 = 232;
 const ID_DICT_RESTORE: i32 = 233;
 const ID_DICT_EXPORT: i32 = 234;
 const ID_DICT_STATE: i32 = 235;
+const ID_DICT_LAYER: i32 = 236;
+const ID_DICT_ORDER: i32 = 237;
+const ID_DICT_PERSONAL_ENABLE: i32 = 238;
+const ID_DICT_INDUSTRY_ENABLE: i32 = 239;
+const ID_DICT_BASE_ENABLE: i32 = 240;
+const ID_DICT_CONFLICT_WORD: i32 = 241;
+const ID_DICT_CONFLICT_VIEW: i32 = 242;
+const ID_DICT_CONFLICT_STATE: i32 = 243;
 const BI_GLOSS_PATH: &str = "BiGlossPath";
+const BI_GLOSS_PERSONAL_PATH: &str = "BiGlossPersonalPath";
+const BI_GLOSS_INDUSTRY_PATH: &str = "BiGlossIndustryPath";
+const DICTIONARY_LAYERS: [&str; 3] = ["个人词典", "行业词典", "基准词典"];
+const DICTIONARY_LAYER_ORDERS: [&str; 6] = [
+    "个人 > 行业 > 基准",
+    "个人 > 基准 > 行业",
+    "行业 > 个人 > 基准",
+    "行业 > 基准 > 个人",
+    "基准 > 个人 > 行业",
+    "基准 > 行业 > 个人",
+];
 const SCREENSHOT_AUTOSAVE: &str = "ScreenshotAutosave";
 const SCREENSHOT_AUTOSAVE_DIR: &str = "ScreenshotAutosaveDir";
 const DRIVE_REMOTE: u32 = 4;
@@ -206,6 +245,9 @@ const AI_STATUS_INTERVAL_MS: u32 = 3_000;
 const WM_AI_PROBE_DONE: u32 = 0x8000 + 1;
 const WM_AI_STATUS_DONE: u32 = 0x8000 + 2;
 const WM_AI_MANAGE_DONE: u32 = 0x8000 + 3;
+const WM_DICT_STATE_DONE: u32 = 0x8000 + 4;
+const WM_DICT_CONFLICT_DONE: u32 = 0x8000 + 5;
+const WM_DICT_OP_DONE: u32 = 0x8000 + 6;
 
 const CLASS_NAME: PCWSTR = w!("WubiReplicaSettings");
 const TITLE: &str = "牧龙五笔 设置";
@@ -356,9 +398,16 @@ thread_local! {
     // UI notification tests capture saves in memory, never in the user's registry.
     #[cfg(test)]
     static TEST_SAVES: RefCell<Vec<Config>> = const { RefCell::new(Vec::new()) };
+    // Current learning list backing the native list box; never sent anywhere.
+    static LEARNING_ENTRIES: RefCell<Vec<LearningEntry>> = const { RefCell::new(Vec::new()) };
     // Tests inject their own learning file so no test reads or writes AppData.
     #[cfg(test)]
     static TEST_LEARN_PATH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    // Tests inject excluded applications without touching HKCU.
+    #[cfg(test)]
+    static TEST_LEARN_EXCLUDED: RefCell<Option<String>> = const { RefCell::new(None) };
+    // One input context reattached only while the conflict field has focus.
+    static CONFLICT_IME: RefCell<Option<HIMC>> = const { RefCell::new(None) };
 }
 
 fn read_dword(name: &str) -> Option<u32> {
@@ -796,6 +845,33 @@ impl Layout {
         let style = WINDOW_STYLE(BS_OWNERDRAW as u32) | WS_TABSTOP;
         self.control(w!("BUTTON"), text, style, id, rect, self.fonts.body_bold);
     }
+}
+
+unsafe extern "system" fn conflict_ime_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    if msg == WM_SETFOCUS {
+        CONFLICT_IME.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.is_none() {
+                let context = ImmCreateContext();
+                if !context.is_invalid() {
+                    *slot = Some(context);
+                }
+            }
+            if let Some(context) = *slot {
+                let _ = ImmAssociateContext(hwnd, context);
+            }
+        });
+    } else if msg == WM_KILLFOCUS {
+        let _ = ImmAssociateContext(hwnd, HIMC::default());
+    }
+    DefSubclassProc(hwnd, msg, wparam, lparam)
 }
 
 /// Child windows forward the wheel to the page. A combo box handles it itself
@@ -1301,7 +1377,15 @@ fn show_config(hwnd: HWND, config: &Config) {
     select(hwnd, ID_BI_GLOSS_MODE, config.bi_gloss_mode.min(3) as usize);
     set_checked(hwnd, ID_BI_GLOSS_CTRL, config.bi_gloss_ctrl);
     set_checked(hwnd, ID_BI_GLOSS_MOUSE, config.bi_gloss_mouse);
+    select(hwnd, ID_DICT_LAYER, 2);
+    select(hwnd, ID_DICT_ORDER, config.bi_gloss_order.code() as usize);
+    set_checked(hwnd, ID_DICT_PERSONAL_ENABLE, config.bi_gloss_personal_enable);
+    set_checked(hwnd, ID_DICT_INDUSTRY_ENABLE, config.bi_gloss_industry_enable);
+    set_checked(hwnd, ID_DICT_BASE_ENABLE, config.bi_gloss_base_enable);
     set_checked(hwnd, ID_LEARN_ENABLE, config.bi_learn_enable);
+    set_text(hwnd, ID_LEARN_SEARCH, "");
+    select(hwnd, ID_LEARN_SORT, 0);
+    set_text(hwnd, ID_LEARN_EXCLUDE, &learning_excluded_apps());
     set_checked(hwnd, ID_ASSOCIATION, config.association);
     set_checked(hwnd, ID_ASSOCIATION_CHAIN, config.association_chain);
     set_checked(hwnd, ID_ASSOCIATION_LEARN, config.association_learn);
@@ -1331,6 +1415,7 @@ fn show_config(hwnd: HWND, config: &Config) {
     }
     show_model(hwnd, &model_path(), config.ai_cpu_only);
     update_learning_state(hwnd);
+    refresh_learning_list(hwnd, None);
     update_dictionary_state(hwnd);
 }
 
@@ -2430,20 +2515,142 @@ fn build_at_scale(hwnd: HWND, scale: f32) -> i32 {
     );
     ui.y += 42;
     ui.label("导出为 TSV 表格，不会覆盖已有文件；清除只删除个人学习记录，不影响词典和码表。");
+    ui.label("复习列表：搜索词条，查看接触次数、收藏与手动掌握状态。");
+    ui.control(
+        w!("STATIC"),
+        "搜索",
+        WINDOW_STYLE(0),
+        0,
+        (INNER_X, ui.y + 4, 50, 22),
+        ui.fonts.body,
+    );
+    ui.control(
+        w!("EDIT"),
+        "",
+        WINDOW_STYLE(ES_AUTOHSCROLL as u32) | WS_BORDER | WS_TABSTOP,
+        ID_LEARN_SEARCH,
+        (INNER_X + 50, ui.y, 220, 28),
+        ui.fonts.body,
+    );
+    ui.control(
+        w!("STATIC"),
+        "排序",
+        WINDOW_STYLE(0),
+        0,
+        (INNER_X + 290, ui.y + 4, 50, 22),
+        ui.fonts.body,
+    );
+    let sort = ui.control(
+        w!("COMBOBOX"),
+        "",
+        WINDOW_STYLE(CBS_DROPDOWNLIST as u32) | WS_TABSTOP | WS_VSCROLL,
+        ID_LEARN_SORT,
+        (INNER_X + 340, ui.y, 180, 240),
+        ui.fonts.body,
+    );
+    for item in LEARNING_SORTS {
+        let text = HSTRING::from(item);
+        unsafe {
+            SendMessageW(
+                sort,
+                CB_ADDSTRING,
+                None,
+                Some(LPARAM(text.as_ptr() as isize)),
+            );
+        }
+    }
+    ui.y += 36;
+    // Keep the list shorter than the visible viewport so keyboard reveal can
+    // always show it completely on a scaled small work area.
+    let viewport_logical = (page_height(ui.parent) as f32 / ui.scale).floor() as i32;
+    let list_height = 150.min((viewport_logical - 2 * PAGE_MARGIN).max(24));
+    ui.control(
+        w!("LISTBOX"),
+        "",
+        WINDOW_STYLE((LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32)
+            | WS_BORDER
+            | WS_VSCROLL
+            | WS_TABSTOP,
+        ID_LEARN_LIST,
+        (INNER_X, ui.y, INNER_WIDTH, list_height),
+        ui.fonts.body,
+    );
+    ui.y += list_height + 8;
+    ui.control(
+        w!("STATIC"),
+        LEARNING_SELECTED_EMPTY,
+        WINDOW_STYLE(0),
+        ID_LEARN_SELECTED,
+        (INNER_X, ui.y, INNER_WIDTH, 22),
+        ui.fonts.small,
+    );
+    ui.y += 26;
+    ui.button(
+        ID_LEARN_FAVORITE,
+        "收藏 / 取消收藏",
+        (INNER_X, ui.y, 150, 32),
+    );
+    ui.button(
+        ID_LEARN_MASTER,
+        "标记 / 撤销掌握",
+        (INNER_X + 160, ui.y, 160, 32),
+    );
+    ui.button(
+        ID_LEARN_DELETE,
+        "删除所选词条…",
+        (INNER_X + 330, ui.y, 150, 32),
+    );
+    ui.y += 42;
+    ui.label("排除应用（进程名，逗号分隔，例如 chrome,wechat；仅按进程名跳过记录，不读取窗口标题）：");
+    ui.control(
+        w!("EDIT"),
+        "",
+        WINDOW_STYLE(ES_AUTOHSCROLL as u32) | WS_BORDER | WS_TABSTOP,
+        ID_LEARN_EXCLUDE,
+        (INNER_X, ui.y, INNER_WIDTH - 120, 28),
+        ui.fonts.body,
+    );
+    ui.button(
+        ID_LEARN_EXCLUDE_SAVE,
+        "保存排除",
+        (INNER_X + INNER_WIDTH - 110, ui.y, 110, 28),
+    );
+    ui.y += 36;
+    ui.label("删除所选词条只删除这一条个人学习记录，并保留上一版 .bak；收藏与掌握标记均可随时撤销。");
     ui.end_card();
 
     ui.begin_card("词典管理", "仅本机文件，不联网", 9);
-    ui.label("本页只读取和替换你明确选择的本地 .mldict 文件：基准词典只读，个人词典单独保存。不联网、不下载、不后台扫描，也不会删除任何词典。");
-    ui.label("状态只报告文件本身的信息；缺失或损坏会明确显示错误，不猜测条目数，也不会自动覆盖。");
+    ui.label("本页只读取和替换你明确选择的本地 .mldict 文件：个人、行业、基准三层可分别启停和调整优先级；不联网、不下载、不后台扫描。只有个人词典允许删除，删除前确认并保留 .deleted.bak 备份。");
+    ui.combo(ID_DICT_LAYER, "管理目标", &DICTIONARY_LAYERS);
+    ui.combo(ID_DICT_ORDER, "查询优先级", &DICTIONARY_LAYER_ORDERS);
+    for (i, (id, label)) in [
+        (ID_DICT_PERSONAL_ENABLE, "启用个人词典"),
+        (ID_DICT_INDUSTRY_ENABLE, "启用行业词典"),
+        (ID_DICT_BASE_ENABLE, "启用基准词典"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ui.control(
+            w!("BUTTON"),
+            label,
+            WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
+            id,
+            (INNER_X + i as i32 * 190, ui.y, 185, 24),
+            ui.fonts.body,
+        );
+    }
+    ui.y += 30;
+    ui.label("禁用某层会立即停止读取并回退到下一层，但保留路径；重新启用会重新校验该文件。优先级改变会立即影响候选释义和 Ctrl 选词。状态只报告文件本身的信息，缺失或损坏不会猜测条目数。");
     ui.control(
         w!("STATIC"),
         "",
         WINDOW_STYLE(0),
         ID_DICT_STATE,
-        (INNER_X, ui.y, INNER_WIDTH, 136),
+        (INNER_X, ui.y, INNER_WIDTH, 330),
         ui.fonts.small,
     );
-    ui.y += 142;
+    ui.y += 336;
     ui.button(ID_DICT_CHOOSE, "选择词典...", (INNER_X, ui.y, 120, 32));
     ui.button(
         ID_DICT_UPDATE,
@@ -2461,16 +2668,50 @@ fn build_at_scale(hwnd: HWND, scale: f32) -> i32 {
         (INNER_X + 390, ui.y, 150, 32),
     );
     ui.y += 44;
-    ui.label("选择词典只更新双语释义使用的路径并校验文件；更新会先预览源文件的条目、来源与许可证，确认后原子替换目标，旧版保留为 .bak。");
-    ui.label("恢复上一版从 .bak 校验并恢复；导出为 TSV 表格，已有文件不会被覆盖。以上操作失败时都不会修改目标词典。");
+    ui.button(
+        ID_DICT_DELETE,
+        "删除个人词典...",
+        (INNER_X, ui.y, 150, 32),
+    );
+    ui.y += 44;
+    ui.label("选择词典只更新所选层的路径并校验文件；更新会先预览源文件的条目、来源与许可证，确认后原子替换目标，旧版保留为 .bak。恢复上一版从 .bak 校验并恢复；导出为 TSV 表格，已有文件不会被覆盖。失败都不会修改目标。删除只允许个人词典，确认后先校验并移动到 .deleted.bak，基准/行业词典只读。");
+    ui.label("冲突查看：输入词头，显示各层命中、生效来源及被覆盖来源。");
+    ui.control(
+        w!("EDIT"),
+        "",
+        WINDOW_STYLE(ES_AUTOHSCROLL as u32) | WS_BORDER | WS_TABSTOP,
+        ID_DICT_CONFLICT_WORD,
+        (INNER_X, ui.y, INNER_WIDTH - 110, 28),
+        ui.fonts.body,
+    );
+    ui.button(
+        ID_DICT_CONFLICT_VIEW,
+        "查看覆盖",
+        (INNER_X + INNER_WIDTH - 100, ui.y, 100, 28),
+    );
+    ui.y += 36;
+    ui.control(
+        w!("STATIC"),
+        "",
+        WINDOW_STYLE(0),
+        ID_DICT_CONFLICT_STATE,
+        (INNER_X, ui.y, INNER_WIDTH, 110),
+        ui.fonts.small,
+    );
+    ui.y += 116;
     ui.end_card();
 
-    // The settings shell has no editable text. Keep focus changes between
-    // tabs and native controls out of IME composition. This applies only to
-    // existing children, not the separate dictionary editor or file picker.
+    // Keep path edits and tab focus out of IME composition. The conflict field
+    // gets a context only while focused (see `conflict_ime_proc`).
     unsafe {
-        use windows::Win32::UI::Input::Ime::{ImmAssociateContextEx, HIMC, IACE_CHILDREN};
+        use windows::Win32::UI::Input::Ime::{ImmAssociateContextEx, IACE_CHILDREN};
         let _ = ImmAssociateContextEx(hwnd, HIMC::default(), IACE_CHILDREN);
+        let _ = SetWindowSubclass(
+            item(hwnd, ID_DICT_CONFLICT_WORD),
+            Some(conflict_ime_proc),
+            2,
+            0,
+        );
     }
     let initial = CONFIG.with(|config| config.borrow().clone());
     show_config(hwnd, &initial);
@@ -3080,12 +3321,36 @@ fn choose_autosave_dir(hwnd: HWND) {
 
 /// Default base dictionary under the user's roaming profile.
 fn bi_gloss_default_path() -> PathBuf {
+    dictionary_layer_default_path(LayerKind::Base)
+}
+
+fn dictionary_layer_index(layer: LayerKind) -> usize {
+    match layer {
+        LayerKind::Personal => 0,
+        LayerKind::Industry => 1,
+        LayerKind::Base => 2,
+    }
+}
+
+fn dictionary_layer_name(layer: LayerKind) -> &'static str {
+    DICTIONARY_LAYERS[dictionary_layer_index(layer)]
+}
+
+fn dictionary_layer_value_name(layer: LayerKind) -> &'static str {
+    match layer {
+        LayerKind::Personal => BI_GLOSS_PERSONAL_PATH,
+        LayerKind::Industry => BI_GLOSS_INDUSTRY_PATH,
+        LayerKind::Base => BI_GLOSS_PATH,
+    }
+}
+
+fn dictionary_layer_default_path(layer: LayerKind) -> PathBuf {
     std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("%APPDATA%"))
         .join("WubiIME")
         .join("bilingual")
-        .join("base.mldict")
+        .join(format!("{}.mldict", layer.name()))
 }
 
 /// Only an existing local `.mldict` file can feed the candidate popup. An
@@ -3298,7 +3563,8 @@ fn dictionary_local_mldict(
         Ok(_) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && !require_file => Ok(()),
         Err(error) => Err(format!(
-            "{label}：文件不存在或无法读取（{error}）：{}",
+            "{label}：文件不存在或无法读取（{}）：{}",
+            io_error_guidance(&error),
             path.display()
         )),
     }
@@ -3326,12 +3592,17 @@ fn same_dictionary_path(left: &Path, right: &Path) -> bool {
 /// A missing or corrupt file is reported, never replaced or guessed at.
 fn dictionary_summary(path: &Path) -> Result<DictionarySummary, String> {
     dictionary_local_only(path).map_err(|error| format!("无法使用该路径：{error}"))?;
-    let file = fs::metadata(path).map_err(|error| format!("无法读取文件信息：{error}"))?;
+    let file =
+        fs::metadata(path).map_err(|error| format!("无法读取文件信息：{}", io_error_guidance(&error)))?;
     if !file.is_file() {
         return Err("不是文件".into());
     }
-    let mapped = MappedDictionary::open(path)
-        .map_err(|error| format!("词典无法读取或已损坏：{error}"))?;
+    let mapped = MappedDictionary::open(path).map_err(|error| {
+        format!(
+            "词典无法读取或已损坏：{}",
+            dictionary_error_guidance(&error)
+        )
+    })?;
     let metadata = mapped.metadata();
     Ok(DictionarySummary {
         path: path.to_path_buf(),
@@ -3379,9 +3650,63 @@ fn dictionary_coverage_text(summary: &DictionarySummary) -> String {
     )
 }
 
+fn io_error_guidance(error: &std::io::Error) -> String {
+    let hint = match error.kind() {
+        std::io::ErrorKind::PermissionDenied => {
+            "权限不足：请检查文件及所在目录的读取/写入权限，关闭占用该文件的程序后重试；不要通过管理员权限绕过不明来源文件"
+        }
+        std::io::ErrorKind::NotFound => "文件或目录不存在：请确认路径正确并重新选择本地文件",
+        std::io::ErrorKind::AlreadyExists => {
+            "目标已存在：请换一个文件名；本功能不会覆盖已有词典或导出文件"
+        }
+        _ if matches!(error.raw_os_error(), Some(28 | 39 | 112)) => {
+            "磁盘空间不足：请释放磁盘空间或选择其他本地磁盘后重试；失败不会替换原词典"
+        }
+        _ => "",
+    };
+    if hint.is_empty() {
+        format!(
+            "{}（I/O 失败：请检查文件是否可读、所在磁盘是否正常后重试）",
+            error
+        )
+    } else {
+        format!("{}（{hint}）", error)
+    }
+}
+
+fn dictionary_error_guidance(error: &MldictError) -> String {
+    match error {
+        MldictError::Io(io) => io_error_guidance(io),
+        MldictError::UnsupportedVersion { .. } => format!(
+            "{error}（版本不符：当前仅支持 .mldict v1；请使用版本匹配的本地词典文件重新构建，不要手工修改文件头）"
+        ),
+        MldictError::MissingMetadata(key) => format!(
+            "{error}（元数据或许可证不完整：缺少 {key}；请从来源明确的本地文件重新生成，不猜测或自动填写许可证）"
+        ),
+        _ => error.to_string(),
+    }
+}
+
+fn store_error_guidance(error: &StoreError) -> String {
+    match error {
+        StoreError::Mldict(inner) => dictionary_error_guidance(inner),
+        StoreError::InvalidTarget { source, .. } | StoreError::InvalidBackup { source, .. } => {
+            format!("{error}（{}）", dictionary_error_guidance(source))
+        }
+        StoreError::BackupConflict(_) => format!(
+            "{error}（已有 .bak 不是有效词典或被其他操作保留；请先备份并移走该 .bak，再重试更新或恢复）"
+        ),
+        StoreError::ConcurrentWrite(_) => {
+            format!("{error}（另一个词典操作正在进行，请稍候重试；未修改目标）")
+        }
+        _ => error.to_string(),
+    }
+}
+
 /// Path-injected status line for the dictionary page. Only the file that is
 /// actually configured is inspected; a missing or corrupt file shows the
 /// concrete error instead of placeholder counts.
+#[cfg(test)]
 fn dictionary_status_text(path: &Path) -> String {
     if let Err(error) = dictionary_local_only(path) {
         return format!(
@@ -3461,12 +3786,17 @@ fn update_dictionary_file(target: &Path, source: &Path) -> Result<String, String
             target.display()
         ));
     }
-    let dictionary = Dictionary::open(source).map_err(|error| format!("源词典无效：{error}"))?;
+    let dictionary = Dictionary::open(source).map_err(|error| {
+        format!("源词典无效：{}", dictionary_error_guidance(&error))
+    })?;
     let file = DictionaryFile::new(target)
-        .map_err(|error| format!("目标词典路径无效：{error}"))?;
-    let report = file
-        .update(&dictionary)
-        .map_err(|error| format!("更新失败：{error}；本操作未替换目标。"))?;
+        .map_err(|error| format!("目标词典路径无效：{}", store_error_guidance(&error)))?;
+    let report = file.update(&dictionary).map_err(|error| {
+        format!(
+            "更新失败：{}；本操作未替换目标。",
+            store_error_guidance(&error)
+        )
+    })?;
     let backup = report
         .backup
         .as_deref()
@@ -3488,9 +3818,12 @@ fn restore_dictionary_file(target: &Path) -> Result<String, String> {
     dictionary_local_mldict(target, "词典", false)?;
     let file =
         DictionaryFile::new(target).map_err(|error| format!("词典路径无效：{error}"))?;
-    let report = file
-        .restore()
-        .map_err(|error| format!("恢复失败：{error}；本操作未替换目标，也未删除备份。"))?;
+    let report = file.restore().map_err(|error| {
+        format!(
+            "恢复失败：{}；本操作未替换目标，也未删除备份。",
+            store_error_guidance(&error)
+        )
+    })?;
     Ok(format!(
         "已从备份恢复：{}\n条目：{}；义项：{}；备份仍保留为 {}。",
         target.display(),
@@ -3505,8 +3838,12 @@ fn restore_dictionary_file(target: &Path) -> Result<String, String> {
 fn export_dictionary_file(target: &Path, destination: &Path) -> Result<usize, String> {
     dictionary_local_mldict(target, "词典", true)?;
     dictionary_local_only(destination).map_err(|error| format!("导出目标：{error}"))?;
-    let dictionary =
-        Dictionary::open(target).map_err(|error| format!("词典无法读取或已损坏：{error}"))?;
+    let dictionary = Dictionary::open(target).map_err(|error| {
+        format!(
+            "词典无法读取或已损坏：{}",
+            dictionary_error_guidance(&error)
+        )
+    })?;
     let senses = dictionary.sense_count();
     match dictionary.write_tsv_new(destination) {
         Ok(()) => Ok(senses),
@@ -3514,21 +3851,305 @@ fn export_dictionary_file(target: &Path, destination: &Path) -> Result<usize, St
             Err(format!("目标文件已存在，未覆盖：{}", path.display()))
         }
         Err(error) => Err(format!(
-            "写入 {} 失败：{error}",
-            destination.display()
+            "写入 {} 失败：{}",
+            destination.display(),
+            dictionary_error_guidance(&error)
         )),
     }
 }
 
-fn dictionary_target_path() -> PathBuf {
-    read_string(BI_GLOSS_PATH)
+fn dictionary_layer_path(layer: LayerKind) -> PathBuf {
+    read_string(dictionary_layer_value_name(layer))
         .map(PathBuf::from)
-        .unwrap_or_else(bi_gloss_default_path)
+        .unwrap_or_else(|| dictionary_layer_default_path(layer))
+}
+
+fn selected_dictionary_layer(hwnd: HWND) -> LayerKind {
+    match selection(hwnd, ID_DICT_LAYER) {
+        0 => LayerKind::Personal,
+        1 => LayerKind::Industry,
+        _ => LayerKind::Base,
+    }
+}
+
+/// One concise line per layer, listed in lookup priority. A disabled layer
+/// shows its retained path but is not opened or inspected here.
+fn dictionary_layers_status_text(
+    paths: &[PathBuf; 3],
+    order: LayerOrder,
+    enabled: [bool; 3],
+    target: LayerKind,
+) -> String {
+    let mut out = format!(
+        "优先级：{}；管理目标：{}（选择、更新、恢复和导出只作用于该层）\n",
+        DICTIONARY_LAYER_ORDERS[order.code() as usize],
+        dictionary_layer_name(target),
+    );
+    for (rank, layer) in order.kinds().into_iter().enumerate() {
+        let index = dictionary_layer_index(layer);
+        let path = &paths[index];
+        out.push_str(&format!("{}. {}", rank + 1, dictionary_layer_name(layer)));
+        if !enabled[index] {
+            out.push_str(&format!("：已禁用，不读取\n   路径：{}\n", path.display()));
+            continue;
+        }
+        match dictionary_summary(path) {
+            Ok(summary) => {
+                out.push_str(&format!(
+                    "：可用；{} 字节；来源：{}；许可证：{}（{}）；条目 {}；义项 {}\n   覆盖率：{}\n   路径：{}\n",
+                    summary.len,
+                    summary.source,
+                    summary.license,
+                    summary.license_version,
+                    summary.entries,
+                    summary.senses,
+                    dictionary_coverage_text(&summary),
+                    path.display(),
+                ));
+            }
+            Err(error) => out.push_str(&format!("：不可用——{}\n   路径：{}\n", error, path.display())),
+        }
+    }
+    out
+}
+
+/// Shows every active layer containing `word`, in lookup priority, with the
+/// winner and overridden sources named. The layered reader quarantines bad
+/// layers and never writes a file.
+fn dictionary_conflicts_text(
+    word: &str,
+    paths: &[PathBuf; 3],
+    order: LayerOrder,
+    enabled: [bool; 3],
+) -> String {
+    let word = word.trim();
+    if word.is_empty() {
+        return "请输入要查看的词头（例如：词典）。".into();
+    }
+    let layers = LayeredDictionary::open_configured(
+        Some(paths[0].as_path()),
+        Some(paths[1].as_path()),
+        Some(paths[2].as_path()),
+        order,
+        enabled,
+    );
+    match layers.matches(word) {
+        Err(error) => format!("查询“{word}”失败：{error}。未修改任何词典。"),
+        Ok(matches) if matches.is_empty() => {
+            format!("没有启用的词典包含“{word}”；未找到释义。")
+        }
+        Ok(matches) => {
+            let mut out = format!("词头“{word}”：{} 层命中\n", matches.len());
+            let mut first = true;
+            for hit in matches {
+                let Some(dictionary) = layers.layer(hit.layer) else {
+                    continue;
+                };
+                let metadata = dictionary.metadata();
+                let en = hit
+                    .entry
+                    .senses
+                    .first()
+                    .map(|sense| sense.en.trim())
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or("（首义项为空）");
+                let relation = if first { "生效" } else { "被覆盖" };
+                out.push_str(&format!(
+                    "[{}] {}（来源：{}；许可证：{} {}）；首义项：{}\n",
+                    relation,
+                    dictionary_layer_name(hit.layer),
+                    metadata.source,
+                    metadata.license,
+                    metadata.license_version,
+                    en,
+                ));
+                first = false;
+            }
+            out
+        }
+    }
+}
+
+fn current_dictionary_paths() -> [PathBuf; 3] {
+    [
+        dictionary_layer_path(LayerKind::Personal),
+        dictionary_layer_path(LayerKind::Industry),
+        dictionary_layer_path(LayerKind::Base),
+    ]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DictionaryOperation {
+    Update,
+    Restore,
+    Delete,
+    Export,
+}
+
+fn dict_state_generation() -> &'static AtomicU64 {
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
+    &GENERATION
+}
+
+fn dict_conflict_generation() -> &'static AtomicU64 {
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
+    &GENERATION
+}
+
+fn dict_op_generation() -> &'static AtomicU64 {
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
+    &GENERATION
+}
+
+fn dict_state_slot() -> &'static Mutex<Option<(u64, String)>> {
+    static SLOT: OnceLock<Mutex<Option<(u64, String)>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn dict_conflict_slot() -> &'static Mutex<Option<(u64, String)>> {
+    static SLOT: OnceLock<Mutex<Option<(u64, String)>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn dict_op_slot() -> &'static Mutex<Option<(u64, DictionaryOperation, Result<String, String>)>> {
+    static SLOT: OnceLock<Mutex<Option<(u64, DictionaryOperation, Result<String, String>)>>> =
+        OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
 }
 
 fn update_dictionary_state(hwnd: HWND) {
-    let path = dictionary_target_path();
-    set_text(hwnd, ID_DICT_STATE, &dictionary_status_text(&path));
+    let generation = dict_state_generation().fetch_add(1, Ordering::AcqRel);
+    let config = CONFIG.with(|config| config.borrow().clone());
+    let paths = current_dictionary_paths();
+    let enabled = [
+        config.bi_gloss_personal_enable,
+        config.bi_gloss_industry_enable,
+        config.bi_gloss_base_enable,
+    ];
+    let order = config.bi_gloss_order;
+    let target = selected_dictionary_layer(hwnd);
+    set_text(hwnd, ID_DICT_STATE, "正在后台读取本地词典状态…");
+    let window = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let text = dictionary_layers_status_text(&paths, order, enabled, target);
+        if let Ok(mut slot) = dict_state_slot().lock() {
+            *slot = Some((generation, text));
+        }
+        post_if_alive(window, WM_DICT_STATE_DONE, generation);
+    });
+}
+
+fn view_dictionary_conflicts(hwnd: HWND) {
+    let generation = dict_conflict_generation().fetch_add(1, Ordering::AcqRel);
+    let word = ui::window_text(item(hwnd, ID_DICT_CONFLICT_WORD));
+    let config = CONFIG.with(|config| config.borrow().clone());
+    let paths = current_dictionary_paths();
+    let enabled = [
+        config.bi_gloss_personal_enable,
+        config.bi_gloss_industry_enable,
+        config.bi_gloss_base_enable,
+    ];
+    let order = config.bi_gloss_order;
+    set_text(hwnd, ID_DICT_CONFLICT_STATE, "正在后台查询覆盖关系…");
+    let window = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let text = dictionary_conflicts_text(&word, &paths, order, enabled);
+        if let Ok(mut slot) = dict_conflict_slot().lock() {
+            *slot = Some((generation, text));
+        }
+        post_if_alive(window, WM_DICT_CONFLICT_DONE, generation);
+    });
+}
+
+fn delete_dictionary_file(target: &Path) -> Result<String, String> {
+    if !target.is_file() {
+        return Err(format!(
+            "目标个人词典不存在：{}。未删除任何文件。",
+            target.display()
+        ));
+    }
+    let file = DictionaryFile::new(target)
+        .map_err(|error| format!("词典路径无效：{}", store_error_guidance(&error)))?;
+    let backup = file.remove_with_backup().map_err(|error| {
+        format!(
+            "删除失败：{}；目标词典未删除。",
+            store_error_guidance(&error)
+        )
+    })?;
+    Ok(format!(
+        "个人词典已删除并备份：\n目标：{}\n备份：{}",
+        target.display(),
+        backup.display()
+    ))
+}
+
+fn start_dictionary_operation(
+    hwnd: HWND,
+    operation: DictionaryOperation,
+    target: PathBuf,
+    second: PathBuf,
+) {
+    let generation = dict_op_generation().fetch_add(1, Ordering::AcqRel);
+    // Invalidate any older status result that would otherwise replace the
+    // in-progress line before this operation finishes.
+    dict_state_generation().fetch_add(1, Ordering::AcqRel);
+    set_text(hwnd, ID_DICT_STATE, "正在后台处理所选词典，请稍候…");
+    let window = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let result = match operation {
+            DictionaryOperation::Update => update_dictionary_file(&target, &second),
+            DictionaryOperation::Restore => restore_dictionary_file(&target),
+            DictionaryOperation::Delete => delete_dictionary_file(&target),
+            DictionaryOperation::Export => export_dictionary_file(&target, &second).map(|senses| {
+                format!(
+                    "词典已导出（{senses} 条义项）到：\n{}",
+                    second.display()
+                )
+            }),
+        };
+        if let Ok(mut slot) = dict_op_slot().lock() {
+            *slot = Some((generation, operation, result));
+        }
+        post_if_alive(window, WM_DICT_OP_DONE, generation);
+    });
+}
+
+fn delete_dictionary(hwnd: HWND) {
+    let layer = selected_dictionary_layer(hwnd);
+    if layer != LayerKind::Personal {
+        show_dictionary_message(
+            hwnd,
+            "只允许删除个人词典；基准词典和行业词典只读，不能删除。请先把管理目标切换为个人词典。",
+            true,
+        );
+        return;
+    }
+    let target = dictionary_layer_path(layer);
+    let backup = DictionaryFile::new(&target)
+        .map(|file| file.deleted_backup_path())
+        .unwrap_or_else(|_| PathBuf::from(format!("{}.deleted.bak", target.display())));
+    let question = format!(
+        "确认删除个人词典？\n\n目标：{}\n删除备份：{}\n\n只删除个人层文件，其他词典不受影响；删除前会校验并移动到 .deleted.bak。若备份文件已存在，操作会拒绝而不覆盖。",
+        target.display(),
+        backup.display()
+    );
+    let answer = unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            &HSTRING::from(question),
+            &HSTRING::from("删除个人词典"),
+            MB_OKCANCEL | MB_ICONWARNING,
+        )
+    };
+    if answer != IDOK {
+        return;
+    }
+    start_dictionary_operation(
+        hwnd,
+        DictionaryOperation::Delete,
+        target,
+        PathBuf::new(),
+    );
 }
 
 fn show_dictionary_message(hwnd: HWND, text: &str, warning: bool) {
@@ -3549,7 +4170,8 @@ fn show_dictionary_message(hwnd: HWND, text: &str, warning: bool) {
 
 fn choose_dictionary_file(hwnd: HWND) {
     let mut buffer = [0u16; 32768];
-    let current = dictionary_target_path();
+    let layer = selected_dictionary_layer(hwnd);
+    let current = dictionary_layer_path(layer);
     let wide: Vec<u16> = current.to_string_lossy().encode_utf16().collect();
     let n = wide.len().min(buffer.len() - 1);
     buffer[..n].copy_from_slice(&wide[..n]);
@@ -3578,9 +4200,11 @@ fn choose_dictionary_file(hwnd: HWND) {
         return;
     }
     let text = path.to_string_lossy();
-    if save_string(BI_GLOSS_PATH, &text) {
-        set_bi_gloss_path_text(hwnd, &text);
-        update_bi_gloss_state(hwnd);
+    if save_string(dictionary_layer_value_name(layer), &text) {
+        if layer == LayerKind::Base {
+            set_bi_gloss_path_text(hwnd, &text);
+            update_bi_gloss_state(hwnd);
+        }
         update_dictionary_state(hwnd);
     } else {
         show_dictionary_message(hwnd, "无法保存词典路径。", true);
@@ -3588,7 +4212,7 @@ fn choose_dictionary_file(hwnd: HWND) {
 }
 
 fn update_dictionary(hwnd: HWND) {
-    let target = dictionary_target_path();
+    let target = dictionary_layer_path(selected_dictionary_layer(hwnd));
     let mut buffer = [0u16; 32768];
     let mut filter: Vec<u16> = "双语词典 (*.mldict)\0*.mldict\0所有文件\0*.*\0\0"
         .encode_utf16()
@@ -3627,18 +4251,11 @@ fn update_dictionary(hwnd: HWND) {
     if answer != IDOK {
         return;
     }
-    match update_dictionary_file(&target, &source) {
-        Ok(text) => {
-            update_dictionary_state(hwnd);
-            update_bi_gloss_state(hwnd);
-            show_dictionary_message(hwnd, &text, false);
-        }
-        Err(error) => show_dictionary_message(hwnd, &error, true),
-    }
+    start_dictionary_operation(hwnd, DictionaryOperation::Update, target, source);
 }
 
 fn restore_dictionary(hwnd: HWND) {
-    let target = dictionary_target_path();
+    let target = dictionary_layer_path(selected_dictionary_layer(hwnd));
     let backup = format!("{}.bak", target.display());
     let question = format!(
         "确认恢复上一版词典？\n\n目标：{}\n备份：{}\n\n恢复前会校验备份；失败不会修改目标，也不会删除备份。",
@@ -3656,18 +4273,16 @@ fn restore_dictionary(hwnd: HWND) {
     if answer != IDOK {
         return;
     }
-    match restore_dictionary_file(&target) {
-        Ok(text) => {
-            update_dictionary_state(hwnd);
-            update_bi_gloss_state(hwnd);
-            show_dictionary_message(hwnd, &text, false);
-        }
-        Err(error) => show_dictionary_message(hwnd, &error, true),
-    }
+    start_dictionary_operation(
+        hwnd,
+        DictionaryOperation::Restore,
+        target,
+        PathBuf::new(),
+    );
 }
 
 fn export_dictionary(hwnd: HWND) {
-    let target = dictionary_target_path();
+    let target = dictionary_layer_path(selected_dictionary_layer(hwnd));
     let mut buffer = [0u16; 32768];
     let mut filter: Vec<u16> = "TSV 表格 (*.tsv)\0*.tsv\0所有文件\0*.*\0\0"
         .encode_utf16()
@@ -3687,17 +4302,12 @@ fn export_dictionary(hwnd: HWND) {
     }
     let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
     let destination = PathBuf::from(String::from_utf16_lossy(&buffer[..len]));
-    match export_dictionary_file(&target, &destination) {
-        Ok(senses) => show_dictionary_message(
-            hwnd,
-            &format!(
-                "词典已导出（{senses} 条义项）到：\n{}",
-                destination.display()
-            ),
-            false,
-        ),
-        Err(error) => show_dictionary_message(hwnd, &format!("导出失败：{error}"), true),
-    }
+    start_dictionary_operation(
+        hwnd,
+        DictionaryOperation::Export,
+        target,
+        destination,
+    );
 }
 
 /// Default learning file under the user's roaming profile. The learning module
@@ -3730,6 +4340,220 @@ fn learning_store_path() -> PathBuf {
     #[cfg(not(test))]
     {
         learning_default_path()
+    }
+}
+
+fn learning_excluded_apps() -> String {
+    #[cfg(test)]
+    {
+        return TEST_LEARN_EXCLUDED.with(|slot| slot.borrow().clone().unwrap_or_default());
+    }
+    #[cfg(not(test))]
+    {
+        read_string(BI_LEARN_EXCLUDED_APPS).unwrap_or_default()
+    }
+}
+
+fn save_learning_excluded(value: &str) -> bool {
+    let normalized = wubi_lex::learning::normalize_excluded_apps(value);
+    #[cfg(test)]
+    {
+        TEST_LEARN_EXCLUDED.with(|slot| *slot.borrow_mut() = Some(normalized));
+        true
+    }
+    #[cfg(not(test))]
+    {
+        save_string(BI_LEARN_EXCLUDED_APPS, &normalized)
+    }
+}
+
+fn save_learning_excluded_from_ui(hwnd: HWND) {
+    let raw = ui::window_text(item(hwnd, ID_LEARN_EXCLUDE));
+    let normalized = wubi_lex::learning::normalize_excluded_apps(&raw);
+    if normalized != raw.trim() {
+        set_text(hwnd, ID_LEARN_EXCLUDE, &normalized);
+    }
+    if !save_learning_excluded(&normalized) {
+        show_dictionary_message(hwnd, "无法保存排除应用设置。", true);
+    }
+}
+
+fn learning_sort(hwnd: HWND) -> LearningSortOrder {
+    match selection(hwnd, ID_LEARN_SORT) {
+        1 => LearningSortOrder::Count,
+        2 => LearningSortOrder::Word,
+        _ => LearningSortOrder::Recent,
+    }
+}
+
+fn update_learning_selection(hwnd: HWND) {
+    let list = item(hwnd, ID_LEARN_LIST);
+    let index = unsafe { SendMessageW(list, LB_GETCURSEL, None, None) }.0;
+    let text = if index >= 0 {
+        LEARNING_ENTRIES.with(|entries| {
+            entries.borrow().get(index as usize).map(|entry| {
+                format!(
+                    "已选：{}；接触 {} 次；{}；{}。",
+                    entry.word,
+                    entry.count,
+                    if entry.favorite { "已收藏" } else { "未收藏" },
+                    if entry.mastered {
+                        "已手动标记掌握"
+                    } else {
+                        "未标记掌握"
+                    }
+                )
+            })
+        })
+    } else {
+        None
+    };
+    set_text(
+        hwnd,
+        ID_LEARN_SELECTED,
+        text.as_deref().unwrap_or(LEARNING_SELECTED_EMPTY),
+    );
+}
+
+fn selected_learning_word(hwnd: HWND) -> Option<String> {
+    let list = item(hwnd, ID_LEARN_LIST);
+    let index = unsafe { SendMessageW(list, LB_GETCURSEL, None, None) }.0;
+    if index < 0 {
+        return None;
+    }
+    LEARNING_ENTRIES.with(|entries| {
+        entries.borrow().get(index as usize).map(|entry| entry.word.clone())
+    })
+}
+
+fn refresh_learning_list(hwnd: HWND, select: Option<&str>) {
+    let list = item(hwnd, ID_LEARN_LIST);
+    if list.is_invalid() {
+        return;
+    }
+    unsafe {
+        SendMessageW(list, LB_RESETCONTENT, None, None);
+    }
+    let query = ui::window_text(item(hwnd, ID_LEARN_SEARCH));
+    let entries = match wubi_lex::learning::LearningStore::new(learning_store_path())
+        .list(&query, learning_sort(hwnd))
+    {
+        Ok(entries) => entries,
+        Err(error) => {
+            LEARNING_ENTRIES.with(|slot| slot.borrow_mut().clear());
+            set_text(
+                hwnd,
+                ID_LEARN_SELECTED,
+                &format!("无法读取学习记录：{error}。未修改文件。"),
+            );
+            return;
+        }
+    };
+    for entry in &entries {
+        let mut label = format!("{}  ·  {} 次", entry.word, entry.count);
+        if entry.favorite {
+            label.push_str("  ·  收藏");
+        }
+        if entry.mastered {
+            label.push_str("  ·  已掌握");
+        }
+        let wide = HSTRING::from(label);
+        unsafe {
+            SendMessageW(
+                list,
+                LB_ADDSTRING,
+                None,
+                Some(LPARAM(wide.as_ptr() as isize)),
+            );
+        }
+    }
+    let selected = select.and_then(|word| entries.iter().position(|entry| entry.word == word));
+    LEARNING_ENTRIES.with(|slot| *slot.borrow_mut() = entries);
+    if let Some(index) = selected {
+        unsafe {
+            SendMessageW(list, LB_SETCURSEL, Some(WPARAM(index)), None);
+        }
+    }
+    update_learning_selection(hwnd);
+}
+
+fn learning_action(hwnd: HWND, action: u8) {
+    let Some(word) = selected_learning_word(hwnd) else {
+        show_dictionary_message(hwnd, "请先在复习列表中选择一个词条。", true);
+        return;
+    };
+    let store = wubi_lex::learning::LearningStore::new(learning_store_path());
+    let (result, keep) = match action {
+        0 => (
+            store
+                .set_favorite(&word, None)
+                .map(|entry| {
+                    format!(
+                        "“{}”已{}。",
+                        entry.word,
+                        if entry.favorite { "收藏" } else { "取消收藏" }
+                    )
+                })
+                .map_err(|error| error.to_string()),
+            Some(word.clone()),
+        ),
+        1 => (
+            store
+                .set_mastered(&word, None)
+                .map(|entry| {
+                    format!(
+                        "“{}”已{}；掌握状态只由手动标记决定。",
+                        entry.word,
+                        if entry.mastered {
+                            "标记为掌握"
+                        } else {
+                            "撤销掌握"
+                        }
+                    )
+                })
+                .map_err(|error| error.to_string()),
+            Some(word.clone()),
+        ),
+        _ => {
+            let answer = unsafe {
+                MessageBoxW(
+                    Some(hwnd),
+                    &HSTRING::from(format!(
+                        "确认删除学习词条“{word}”？
+
+只删除这一条个人学习记录，不影响词典和码表；上一版保留在 .bak。"
+                    )),
+                    &HSTRING::from("删除学习词条"),
+                    MB_OKCANCEL | MB_ICONQUESTION,
+                )
+            };
+            if answer != IDOK {
+                return;
+            }
+            (
+                store
+                    .delete(&word)
+                    .map(|removed| {
+                        if removed {
+                            format!("已删除学习词条“{word}”；上一版保留在 .bak。")
+                        } else {
+                            format!("学习词条“{word}”已不存在。")
+                        }
+                    })
+                    .map_err(|error| error.to_string()),
+                None,
+            )
+        }
+    };
+    match result {
+        Ok(text) => {
+            update_learning_state(hwnd);
+            refresh_learning_list(hwnd, keep.as_deref());
+            if action == 2 {
+                show_dictionary_message(hwnd, &text, false);
+            }
+        }
+        Err(error) => show_dictionary_message(hwnd, &format!("操作失败：{error}"), true),
     }
 }
 
@@ -3879,6 +4703,7 @@ fn clear_learning_records(hwnd: HWND, all: bool) {
             .map(|removed| format!("已清除 {removed} 条 30 天前的学习记录。"))
     };
     update_learning_state(hwnd);
+    refresh_learning_list(hwnd, None);
     let (text, flags) = match result {
         Ok(text) => (text, MB_OK | MB_ICONINFORMATION),
         Err(error) => (format!("清除失败：{error}"), MB_OK | MB_ICONWARNING),
@@ -4045,8 +4870,14 @@ fn restore_defaults(hwnd: HWND, config: &mut Config) {
     {
         let _ = delete_registry_value(SCREENSHOT_AUTOSAVE);
         let _ = delete_registry_value(SCREENSHOT_AUTOSAVE_DIR);
+        let _ = delete_registry_value(BI_LEARN_EXCLUDED_APPS);
+    }
+    #[cfg(test)]
+    {
+        TEST_LEARN_EXCLUDED.with(|slot| *slot.borrow_mut() = Some(String::new()));
     }
     set_checked(hwnd, ID_SCREEN_AUTOSAVE, false);
+    set_text(hwnd, ID_LEARN_EXCLUDE, "");
     unsafe {
         let _ = SetWindowTextW(item(hwnd, ID_SCREEN_AUTOSAVE_DIR), &HSTRING::from(""));
     }
@@ -4094,6 +4925,34 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
         clear_learning_records(hwnd, true);
         return;
     }
+    if code == BN_CLICKED && id == ID_LEARN_FAVORITE {
+        learning_action(hwnd, 0);
+        return;
+    }
+    if code == BN_CLICKED && id == ID_LEARN_MASTER {
+        learning_action(hwnd, 1);
+        return;
+    }
+    if code == BN_CLICKED && id == ID_LEARN_DELETE {
+        learning_action(hwnd, 2);
+        return;
+    }
+    if code == BN_CLICKED && id == ID_LEARN_EXCLUDE_SAVE {
+        save_learning_excluded_from_ui(hwnd);
+        return;
+    }
+    if code == LBN_SELCHANGE && id == ID_LEARN_LIST {
+        update_learning_selection(hwnd);
+        return;
+    }
+    if code == EN_CHANGE && id == ID_LEARN_SEARCH {
+        refresh_learning_list(hwnd, None);
+        return;
+    }
+    if code == CBN_SELCHANGE && id == ID_LEARN_SORT {
+        refresh_learning_list(hwnd, None);
+        return;
+    }
     if code == BN_CLICKED && id == ID_DICT_CHOOSE {
         choose_dictionary_file(hwnd);
         return;
@@ -4108,6 +4967,19 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
     }
     if code == BN_CLICKED && id == ID_DICT_EXPORT {
         export_dictionary(hwnd);
+        return;
+    }
+    if code == BN_CLICKED && id == ID_DICT_DELETE {
+        delete_dictionary(hwnd);
+        return;
+    }
+    if code == BN_CLICKED && id == ID_DICT_CONFLICT_VIEW {
+        view_dictionary_conflicts(hwnd);
+        return;
+    }
+    if code == CBN_SELCHANGE && id == ID_DICT_LAYER {
+        update_dictionary_state(hwnd);
+        set_text(hwnd, ID_DICT_CONFLICT_STATE, "");
         return;
     }
     if code == EN_CHANGE && id == ID_BI_GLOSS_PATH {
@@ -4271,6 +5143,19 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
             ID_BI_GLOSS_MODE if picked => {
                 config.bi_gloss_mode = selection(hwnd, id).min(3) as u32;
             }
+            ID_DICT_ORDER if picked => {
+                config.bi_gloss_order =
+                    LayerOrder::from_code(selection(hwnd, id) as u32).unwrap_or_default();
+            }
+            ID_DICT_PERSONAL_ENABLE if clicked => {
+                config.bi_gloss_personal_enable = checked(hwnd, id);
+            }
+            ID_DICT_INDUSTRY_ENABLE if clicked => {
+                config.bi_gloss_industry_enable = checked(hwnd, id);
+            }
+            ID_DICT_BASE_ENABLE if clicked => {
+                config.bi_gloss_base_enable = checked(hwnd, id);
+            }
             ID_BI_GLOSS_CTRL if clicked => config.bi_gloss_ctrl = checked(hwnd, id),
             ID_BI_GLOSS_MOUSE if clicked => config.bi_gloss_mouse = checked(hwnd, id),
             ID_LEARN_ENABLE if clicked => config.bi_learn_enable = checked(hwnd, id),
@@ -4332,6 +5217,16 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
         }
         if id == ID_BI_GLOSS {
             update_bi_gloss_state(hwnd);
+        }
+        if matches!(
+            id,
+            ID_DICT_ORDER
+                | ID_DICT_PERSONAL_ENABLE
+                | ID_DICT_INDUSTRY_ENABLE
+                | ID_DICT_BASE_ENABLE
+        ) {
+            update_dictionary_state(hwnd);
+            set_text(hwnd, ID_DICT_CONFLICT_STATE, "配置已改变，请重新查看覆盖。");
         }
         if id == ID_LEARN_ENABLE {
             update_learning_state(hwnd);
@@ -4439,7 +5334,9 @@ fn button_kind(id: i32) -> ui::ButtonKind {
     match id {
         ID_TABLE_MANAGE | ID_DICT_UPDATE => ui::ButtonKind::Primary,
         ID_ASSOCIATION_CLEAR | ID_TABLE_RESET | ID_RESTORE | ID_LEARN_CLEAR_30
-        | ID_LEARN_CLEAR_ALL | ID_DICT_RESTORE => ui::ButtonKind::Danger,
+        | ID_LEARN_CLEAR_ALL | ID_DICT_RESTORE | ID_DICT_DELETE | ID_LEARN_DELETE => {
+            ui::ButtonKind::Danger
+        }
         _ => ui::ButtonKind::Secondary,
     }
 }
@@ -4542,6 +5439,68 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_DICT_STATE_DONE => {
+            let generation = wparam.0 as u64;
+            if generation == dict_state_generation().load(Ordering::Acquire) {
+                if let Ok(mut slot) = dict_state_slot().lock() {
+                    if slot.as_ref().is_some_and(|(current, _)| *current == generation) {
+                        if let Some((_, text)) = slot.take() {
+                            set_text(hwnd, ID_DICT_STATE, &text);
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DICT_CONFLICT_DONE => {
+            let generation = wparam.0 as u64;
+            if generation == dict_conflict_generation().load(Ordering::Acquire) {
+                if let Ok(mut slot) = dict_conflict_slot().lock() {
+                    if slot.as_ref().is_some_and(|(current, _)| *current == generation) {
+                        if let Some((_, text)) = slot.take() {
+                            set_text(hwnd, ID_DICT_CONFLICT_STATE, &text);
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_DICT_OP_DONE => {
+            let generation = wparam.0 as u64;
+            if generation == dict_op_generation().load(Ordering::Acquire) {
+                let finished = {
+                    let mut slot = match dict_op_slot().lock() {
+                        Ok(slot) => slot,
+                        Err(_) => return LRESULT(0),
+                    };
+                    match slot.as_ref() {
+                        Some((current, _, _)) if *current == generation => slot.take(),
+                        _ => None,
+                    }
+                };
+                if let Some((_, operation, result)) = finished {
+                    match result {
+                        Ok(text) => {
+                            update_dictionary_state(hwnd);
+                            if operation != DictionaryOperation::Export {
+                                update_bi_gloss_state(hwnd);
+                            }
+                            show_dictionary_message(hwnd, &text, false);
+                        }
+                        Err(error) => {
+                            let text = if operation == DictionaryOperation::Export {
+                                format!("导出失败：{error}")
+                            } else {
+                                error
+                            };
+                            update_dictionary_state(hwnd);
+                            show_dictionary_message(hwnd, &text, true);
+                        }
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WM_AI_PROBE_DONE => {
             let generation = wparam.0 as u64;
             if generation == probe_generation().load(Ordering::Acquire) {
@@ -4589,6 +5548,16 @@ unsafe extern "system" fn wnd_proc(
             probe_generation().fetch_add(1, Ordering::AcqRel);
             status_generation().fetch_add(1, Ordering::AcqRel);
             manage_generation().fetch_add(1, Ordering::AcqRel);
+            dict_state_generation().fetch_add(1, Ordering::AcqRel);
+            dict_conflict_generation().fetch_add(1, Ordering::AcqRel);
+            dict_op_generation().fetch_add(1, Ordering::AcqRel);
+            CONFLICT_IME.with(|slot| {
+                if let Some(context) = slot.borrow_mut().take() {
+                    unsafe {
+                        let _ = ImmDestroyContext(context);
+                    }
+                }
+            });
             TABS.with(|tabs| *tabs.borrow_mut() = TabState::default());
             PAGE.with(|page| *page.borrow_mut() = Page::default());
             ACTIVE.with(|active| active.set(0));
@@ -5617,7 +6586,10 @@ fn page_notifications_save_immediately_and_switching_preserves_all_values() {
 
 #[test]
 fn keyboard_switches_categories_and_never_leaves_focus_on_a_hidden_control() {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
+    use windows::Win32::UI::Input::Ime::{
+    ImmAssociateContext, ImmCreateContext, ImmDestroyContext, HIMC,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
     let name = w!("WubiSettingsKeyboardTest");
     let (hwnd, module) = open_test_window(name, 720, 500);
     let tab = item(hwnd, ID_TABS);
@@ -5670,7 +6642,11 @@ fn keyboard_switches_categories_and_never_leaves_focus_on_a_hidden_control() {
         "Ctrl+Shift+Tab wraps backwards"
     );
     navigate_tab(hwnd, true, false);
-    assert_eq!(unsafe { GetFocus() }, item(hwnd, ID_DICT_CHOOSE));
+    assert_eq!(
+        unsafe { GetFocus() },
+        item(hwnd, ID_DICT_LAYER),
+        "the dictionary page's first tab stop is its management target"
+    );
     navigate_tab(hwnd, false, true);
     assert_eq!(
         unsafe { GetFocus() },
@@ -5720,8 +6696,13 @@ fn scaled_pages_keep_every_field_reachable_and_clip_below_the_tab_header() {
                 let (x, y) = PAGE.with(|page| (page.borrow().x_offset, page.borrow().offset));
                 assert!(
                     child.y - y >= 0 && child.y - y + child.height <= client.bottom,
-                    "field {} vertically unreachable at {scale}",
-                    unsafe { GetDlgCtrlID(field) }
+                    "field {} vertically unreachable at {scale}: child y={} h={} offset={} viewport={} content={}",
+                    unsafe { GetDlgCtrlID(field) },
+                    child.y,
+                    child.height,
+                    y,
+                    client.bottom,
+                    PAGE.with(|page| page.borrow().content)
                 );
                 assert!(
                     child.x - x >= 0 && child.x - x < client.right,
@@ -5858,6 +6839,14 @@ fn language_learning_is_the_ninth_tab_with_keyboard_reachable_controls() {
         ID_LEARN_EXPORT,
         ID_LEARN_CLEAR_30,
         ID_LEARN_CLEAR_ALL,
+        ID_LEARN_SEARCH,
+        ID_LEARN_SORT,
+        ID_LEARN_LIST,
+        ID_LEARN_FAVORITE,
+        ID_LEARN_MASTER,
+        ID_LEARN_DELETE,
+        ID_LEARN_EXCLUDE,
+        ID_LEARN_EXCLUDE_SAVE,
     ] {
         let control = item(hwnd, id);
         assert!(!control.is_invalid(), "missing control {id}");
@@ -6101,6 +7090,14 @@ fn dictionary_management_is_the_tenth_tab_with_keyboard_reachable_controls() {
         ID_DICT_UPDATE,
         ID_DICT_RESTORE,
         ID_DICT_EXPORT,
+        ID_DICT_LAYER,
+        ID_DICT_ORDER,
+        ID_DICT_PERSONAL_ENABLE,
+        ID_DICT_INDUSTRY_ENABLE,
+        ID_DICT_BASE_ENABLE,
+        ID_DICT_CONFLICT_WORD,
+        ID_DICT_CONFLICT_VIEW,
+        ID_DICT_DELETE,
     ] {
         let control = item(hwnd, id);
         assert!(!control.is_invalid(), "missing control {id}");
@@ -6110,10 +7107,314 @@ fn dictionary_management_is_the_tenth_tab_with_keyboard_reachable_controls() {
             "control {id} must be keyboard reachable"
         );
     }
-    let state = item(hwnd, ID_DICT_STATE);
-    assert!(!state.is_invalid());
-    assert_eq!(page_of(state).section, 9);
+    for id in [ID_DICT_STATE, ID_DICT_CONFLICT_STATE] {
+        let state = item(hwnd, id);
+        assert!(!state.is_invalid());
+        assert_eq!(page_of(state).section, 9);
+    }
     close_test_window(hwnd, name, module);
+}
+
+#[test]
+fn learning_review_list_filters_marks_and_saves_normalized_app_exclusions() {
+    let dir = learning_temp_dir("review");
+    let store_path = dir.join("learning.json");
+    let store = wubi_lex::learning::LearningStore::new(&store_path);
+    store.record(learning_request("中国", 20)).unwrap();
+    store.record(learning_request("人民", 10)).unwrap();
+    set_test_learning_path(Some(store_path.clone()));
+    TEST_LEARN_EXCLUDED.with(|slot| *slot.borrow_mut() = Some(String::new()));
+
+    let name = w!("WubiSettingsLearnReviewTest");
+    let (hwnd, module) = open_test_window(name, 720, 760);
+    select_section(hwnd, 8);
+    let list = item(hwnd, ID_LEARN_LIST);
+    assert_eq!(
+        unsafe { SendMessageW(list, LB_GETCOUNT, None, None) }.0,
+        2,
+        "both learned words must appear in the review list"
+    );
+    unsafe {
+        SendMessageW(list, LB_SETCURSEL, Some(WPARAM(0)), None);
+    }
+    unsafe {
+        SendMessageW(
+            viewport(hwnd),
+            WM_COMMAND,
+            Some(WPARAM(
+                ID_LEARN_LIST as usize | ((LBN_SELCHANGE as usize) << 16),
+            )),
+            Some(LPARAM(list.0 as isize)),
+        );
+    }
+    let selected = ui::window_text(item(hwnd, ID_LEARN_SELECTED));
+    assert!(selected.contains("中国"), "{selected}");
+    assert!(selected.contains("接触 1 次"), "{selected}");
+    assert!(selected.contains("未收藏"), "{selected}");
+    assert!(selected.contains("未标记掌握"), "{selected}");
+
+    let click = |id: i32| unsafe {
+        SendMessageW(
+            viewport(hwnd),
+            WM_COMMAND,
+            Some(WPARAM(id as usize | ((BN_CLICKED as usize) << 16))),
+            Some(LPARAM(item(hwnd, id).0 as isize)),
+        );
+    };
+    click(ID_LEARN_FAVORITE);
+    let entry = store
+        .list("中国", wubi_lex::learning::SortOrder::Word)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert!(entry.favorite, "favorite must be persisted");
+    let selected = ui::window_text(item(hwnd, ID_LEARN_SELECTED));
+    assert!(selected.contains("已收藏"), "{selected}");
+    click(ID_LEARN_MASTER);
+    let entry = store
+        .list("中国", wubi_lex::learning::SortOrder::Word)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert!(entry.mastered, "mastery must be persisted only by explicit action");
+    let selected = ui::window_text(item(hwnd, ID_LEARN_SELECTED));
+    assert!(selected.contains("手动标记掌握"), "{selected}");
+
+    set_text(hwnd, ID_LEARN_SEARCH, "人民");
+    unsafe {
+        SendMessageW(
+            viewport(hwnd),
+            WM_COMMAND,
+            Some(WPARAM(
+                ID_LEARN_SEARCH as usize | ((EN_CHANGE as usize) << 16),
+            )),
+            Some(LPARAM(item(hwnd, ID_LEARN_SEARCH).0 as isize)),
+        );
+    }
+    assert_eq!(
+        unsafe { SendMessageW(list, LB_GETCOUNT, None, None) }.0,
+        1,
+        "search must filter the review list"
+    );
+
+    set_text(hwnd, ID_LEARN_EXCLUDE, " Chrome.EXE , wechat\nCHROME ");
+    click(ID_LEARN_EXCLUDE_SAVE);
+    let excluded = learning_excluded_apps();
+    assert_eq!(excluded, "chrome,wechat");
+    assert_eq!(ui::window_text(item(hwnd, ID_LEARN_EXCLUDE)), "chrome,wechat");
+
+    close_test_window(hwnd, name, module);
+    set_test_learning_path(None);
+    TEST_LEARN_EXCLUDED.with(|slot| *slot.borrow_mut() = None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn personal_dictionary_delete_keeps_deleted_backup_and_refuses_conflicts() {
+    let dir = dictionary_temp_dir("delete");
+    let target = dir.join("personal.mldict");
+    write_test_dictionary(
+        &target,
+        "词典\tdictionary\tn\tci dian\tynga\t1200\tipa\tA dictionary.\n",
+        "personal source",
+        "Personal.",
+    );
+    let before = std::fs::read(&target).unwrap();
+    let message = delete_dictionary_file(&target).expect("personal dictionary delete");
+    assert!(message.contains("已删除并备份"), "{message}");
+    assert!(!target.exists(), "removed personal dictionary must disappear");
+    let backup = dir.join("personal.mldict.deleted.bak");
+    assert_eq!(std::fs::read(&backup).unwrap(), before);
+    let missing = delete_dictionary_file(&target).unwrap_err();
+    assert!(missing.contains("不存在"), "{missing}");
+
+    write_test_dictionary(
+        &target,
+        "词典\tdictionary\tn\tci dian\tynga\t1200\tipa\tA dictionary.\n",
+        "personal source",
+        "Personal.",
+    );
+    let kept = std::fs::read(&target).unwrap();
+    let conflict = delete_dictionary_file(&target).unwrap_err();
+    assert!(conflict.contains("删除失败"), "{conflict}");
+    assert_eq!(std::fs::read(&target).unwrap(), kept);
+    assert_eq!(std::fs::read(&backup).unwrap(), before, "existing backup must remain intact");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dictionary_layer_controls_save_order_and_switches_and_round_trip() {
+    let name = w!("WubiSettingsDictionaryLayersTest");
+    let (hwnd, module) = open_test_window(name, 720, 820);
+    select_section(hwnd, 9);
+    let original = CONFIG.with(|config| config.borrow().clone());
+    let defaults = Config::default();
+    CONFIG.with(|config| *config.borrow_mut() = defaults.clone());
+    show_config(hwnd, &defaults);
+    assert_eq!(selection(hwnd, ID_DICT_LAYER), 2);
+    assert_eq!(selection(hwnd, ID_DICT_ORDER), 0);
+    for id in [
+        ID_DICT_PERSONAL_ENABLE,
+        ID_DICT_INDUSTRY_ENABLE,
+        ID_DICT_BASE_ENABLE,
+    ] {
+        assert!(checked(hwnd, id), "layer switch {id} must default on");
+    }
+
+    TEST_SAVES.with(|saves| saves.borrow_mut().clear());
+    set_checked(hwnd, ID_DICT_INDUSTRY_ENABLE, false);
+    unsafe {
+        SendMessageW(
+            viewport(hwnd),
+            WM_COMMAND,
+            Some(WPARAM(
+                ID_DICT_INDUSTRY_ENABLE as usize | ((BN_CLICKED as usize) << 16),
+            )),
+            Some(LPARAM(item(hwnd, ID_DICT_INDUSTRY_ENABLE).0 as isize)),
+        );
+    }
+    let saved = CONFIG.with(|config| config.borrow().clone());
+    assert!(!saved.bi_gloss_industry_enable);
+    assert!(saved.bi_gloss_personal_enable && saved.bi_gloss_base_enable);
+
+    let combo = item(hwnd, ID_DICT_ORDER);
+    select(hwnd, ID_DICT_ORDER, 5);
+    unsafe {
+        SendMessageW(
+            viewport(hwnd),
+            WM_COMMAND,
+            Some(WPARAM(
+                ID_DICT_ORDER as usize | ((CBN_SELCHANGE as usize) << 16),
+            )),
+            Some(LPARAM(combo.0 as isize)),
+        );
+    }
+    let saved = CONFIG.with(|config| config.borrow().clone());
+    assert_eq!(saved.bi_gloss_order, LayerOrder::BaseIndustryPersonal);
+    TEST_SAVES.with(|saves| {
+        let last = saves.borrow().last().cloned().expect("a save");
+        assert_eq!(last.bi_gloss_order, LayerOrder::BaseIndustryPersonal);
+        assert!(!last.bi_gloss_industry_enable);
+    });
+
+    show_config(hwnd, &saved);
+    assert_eq!(selection(hwnd, ID_DICT_ORDER), 5);
+    assert!(!checked(hwnd, ID_DICT_INDUSTRY_ENABLE));
+    CONFIG.with(|config| *config.borrow_mut() = original.clone());
+    show_config(hwnd, &original);
+    assert_eq!(
+        selection(hwnd, ID_DICT_ORDER),
+        original.bi_gloss_order.code() as usize
+    );
+    assert_eq!(
+        checked(hwnd, ID_DICT_INDUSTRY_ENABLE),
+        original.bi_gloss_industry_enable
+    );
+    close_test_window(hwnd, name, module);
+}
+
+#[test]
+fn dictionary_errors_explain_permission_disk_full_version_and_missing_license() {
+    let permission = dictionary_error_guidance(&MldictError::Io(std::io::Error::from(
+        std::io::ErrorKind::PermissionDenied,
+    )));
+    assert!(permission.contains("权限不足"), "{permission}");
+    assert!(permission.contains("关闭占用"), "{permission}");
+    let full = dictionary_error_guidance(&MldictError::Io(std::io::Error::from_raw_os_error(
+        112,
+    )));
+    assert!(full.contains("磁盘空间不足"), "{full}");
+    assert!(full.contains("不会替换原词典"), "{full}");
+    let version = dictionary_error_guidance(&MldictError::UnsupportedVersion {
+        major: 2,
+        minor: 0,
+    });
+    assert!(version.contains("2.0"), "{version}");
+    assert!(version.contains("版本不符") && version.contains("v1"), "{version}");
+    let license = dictionary_error_guidance(&MldictError::MissingMetadata("license"));
+    assert!(license.contains("许可证不完整"), "{license}");
+    assert!(license.contains("不猜测"), "{license}");
+}
+
+#[test]
+fn dictionary_layers_status_and_conflicts_name_priority_winner_and_overridden_sources() {
+    let dir = dictionary_temp_dir("layers");
+    let paths = [
+        dir.join("personal.mldict"),
+        dir.join("industry.mldict"),
+        dir.join("base.mldict"),
+    ];
+    write_test_dictionary(
+        &paths[0],
+        "词典\tpersonal meaning\tn\tci dian\tynga\t1200\tipa\tPersonal.\n",
+        "personal source",
+        "CC0-1.0",
+    );
+    write_test_dictionary(
+        &paths[1],
+        TEST_DICT_OLD_ROWS,
+        "industry source",
+        "MIT",
+    );
+    write_test_dictionary(&paths[2], TEST_DICT_OLD_ROWS, "base source", "CC0-1.0");
+
+    let status = dictionary_layers_status_text(
+        &paths,
+        LayerOrder::IndustryBasePersonal,
+        [true, true, true],
+        LayerKind::Personal,
+    );
+    assert!(status.contains("行业 > 基准 > 个人"), "{status}");
+    assert!(status.contains("管理目标：个人词典"), "{status}");
+    assert!(status.contains("industry source"), "{status}");
+    assert!(status.contains("base source"), "{status}");
+    assert!(status.contains("personal source"), "{status}");
+    assert!(status.contains("覆盖率："), "{status}");
+    assert!(status.contains(&paths[0].display().to_string()), "{status}");
+
+    let disabled = dictionary_layers_status_text(
+        &paths,
+        LayerOrder::PersonalIndustryBase,
+        [true, false, true],
+        LayerKind::Base,
+    );
+    assert!(disabled.contains("2. 行业词典：已禁用，不读取"), "{disabled}");
+    assert!(!disabled.contains("industry source"), "disabled layer reads nothing: {disabled}");
+
+    let conflicts = dictionary_conflicts_text(
+        "词典",
+        &paths,
+        LayerOrder::IndustryBasePersonal,
+        [true, true, true],
+    );
+    assert!(conflicts.contains("3 层命中"), "{conflicts}");
+    assert!(conflicts.contains("[生效] 行业词典"), "{conflicts}");
+    assert!(conflicts.contains("[被覆盖] 基准词典"), "{conflicts}");
+    assert!(conflicts.contains("[被覆盖] 个人词典"), "{conflicts}");
+    assert!(conflicts.contains("industry source"), "{conflicts}");
+    assert!(conflicts.contains("personal meaning"), "{conflicts}");
+
+    let no_conflict = dictionary_conflicts_text(
+        "词典",
+        &paths,
+        LayerOrder::IndustryBasePersonal,
+        [false, true, false],
+    );
+    assert!(no_conflict.contains("1 层命中"), "{no_conflict}");
+    assert!(no_conflict.contains("[生效] 行业词典"), "{no_conflict}");
+    assert!(!no_conflict.contains("被覆盖"), "{no_conflict}");
+
+    let missing = dictionary_conflicts_text(
+        "缺失",
+        &paths,
+        LayerOrder::IndustryBasePersonal,
+        [true, true, true],
+    );
+    assert!(missing.contains("没有启用的词典包含"), "{missing}");
+    let empty = dictionary_conflicts_text("  ", &paths, LayerOrder::default(), [true; 3]);
+    assert!(empty.contains("请输入要查看的词头"), "{empty}");
 }
 
 #[test]

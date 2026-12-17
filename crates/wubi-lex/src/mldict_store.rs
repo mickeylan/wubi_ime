@@ -166,6 +166,32 @@ impl DictionaryFile {
         &self.lock
     }
 
+    /// `<target>.deleted.bak`, the explicit backup kept after the user removes
+    /// a personal dictionary. It never overlaps the normal `.bak` used by
+    /// update/restore, so an existing previous version is not overwritten.
+    pub fn deleted_backup_path(&self) -> PathBuf {
+        let mut name = self.file_name.clone();
+        name.push(".deleted.bak");
+        self.path.with_file_name(name)
+    }
+
+    /// Remove a fully validated dictionary after moving it to a separate
+    /// `.deleted.bak` backup. The target must exist and parse as `.mldict`;
+    /// an existing backup refuses the operation instead of being clobbered.
+    pub fn remove_with_backup(&self) -> Result<PathBuf, StoreError> {
+        let _lock = self.acquire_lock()?;
+        let state = self.inspect_target(WriteMode::Update)?;
+        let backup = self.deleted_backup_path();
+        match fs::symlink_metadata(&backup) {
+            Ok(_) => return Err(StoreError::BackupConflict(backup)),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(MldictError::Io(error).into()),
+        }
+        self.verify_target_unchanged(&state)?;
+        fs::rename(&self.path, &backup)?;
+        Ok(backup)
+    }
+
     /// Create a target that must not exist yet.
     pub fn create(&self, dictionary: &Dictionary) -> Result<UpdateReport, StoreError> {
         self.write(dictionary, WriteMode::Create)
@@ -1110,4 +1136,37 @@ mod tests {
 
         cleanup(&path);
     }
+
+    #[test]
+    fn remove_with_backup_keeps_a_valid_deleted_copy_and_refuses_conflicts() {
+        let path = unique("delete");
+        let file = DictionaryFile::new(&path).unwrap();
+        file.create(&dictionary("词典", "dictionary")).unwrap();
+        let before = fs::read(&path).expect("read created dictionary");
+        let backup = file.remove_with_backup().expect("remove to backup");
+        assert_eq!(backup, file.deleted_backup_path());
+        assert!(!path.exists(), "removed target must disappear");
+        assert_eq!(fs::read(&backup).expect("read deleted backup"), before);
+        assert!(file.backup_path().exists() == false);
+        assert!(matches!(
+            file.remove_with_backup(),
+            Err(StoreError::NotFound(_))
+        ));
+        cleanup(&path);
+        let _ = fs::remove_file(&backup);
+
+        let path = unique("delete-conflict");
+        let file = DictionaryFile::new(&path).unwrap();
+        file.create(&dictionary("词典", "dictionary")).unwrap();
+        fs::write(file.deleted_backup_path(), b"keep me").unwrap();
+        assert!(matches!(
+            file.remove_with_backup(),
+            Err(StoreError::BackupConflict(_))
+        ));
+        assert!(path.exists(), "a conflicting backup leaves the target in place");
+        assert_eq!(fs::read(file.deleted_backup_path()).unwrap(), b"keep me");
+        cleanup(&path);
+        let _ = fs::remove_file(file.deleted_backup_path());
+    }
+
 }

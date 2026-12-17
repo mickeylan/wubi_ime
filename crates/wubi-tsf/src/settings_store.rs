@@ -10,9 +10,15 @@ use wubi_ime_core::config::{Config, KEY};
 
 /// Optional local `.mldict` path; this value is never stored in `Config`.
 pub const BI_GLOSS_PATH: &str = "BiGlossPath";
+/// Optional local personal and industry layer paths, stored separately from
+/// `Config` like the base path.
+pub const BI_GLOSS_PERSONAL_PATH: &str = "BiGlossPersonalPath";
+pub const BI_GLOSS_INDUSTRY_PATH: &str = "BiGlossIndustryPath";
 /// Optional local P6 learning-state path; this value is never stored in
 /// `Config` either.
 pub const BI_LEARN_PATH: &str = "BiLearnPath";
+/// Comma-separated process names the user excluded from P6 learning.
+pub const BI_LEARN_EXCLUDED_APPS: &str = "BiLearnExcludedApps";
 
 fn read_dword(name: &str) -> Option<u32> {
     let mut value = 0u32;
@@ -70,21 +76,44 @@ fn read_string(name: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.to_string())
 }
 
+fn default_bi_layer_path(appdata: Option<OsString>, name: &str) -> Option<PathBuf> {
+    appdata.map(|base| {
+        PathBuf::from(base)
+            .join("WubiIME")
+            .join("bilingual")
+            .join(name)
+    })
+}
+
+fn layer_path(value: Option<String>, appdata: Option<OsString>, name: &str) -> Option<PathBuf> {
+    configured_path(value, || default_bi_layer_path(appdata, name))
+}
+
 /// Base glossary path for the candidate popup. A configured `BiGlossPath`
 /// wins; otherwise the per-user default under `%APPDATA%` is used. The path is
 /// local only and is never sent anywhere.
 pub fn bi_gloss_path() -> Option<PathBuf> {
-    read_string(BI_GLOSS_PATH)
-        .map(PathBuf::from)
-        .filter(|path| !path.as_os_str().is_empty())
-        .or_else(|| {
-            std::env::var_os("APPDATA").map(|base| {
-                PathBuf::from(base)
-                    .join("WubiIME")
-                    .join("bilingual")
-                    .join("base.mldict")
-            })
-        })
+    layer_path(read_string(BI_GLOSS_PATH), std::env::var_os("APPDATA"), "base.mldict")
+}
+
+/// Personal layer path. A configured value wins; otherwise the per-user
+/// default under `%APPDATA%` is used. A missing file is quarantined by the
+/// layered dictionary and never blocks the other layers.
+pub fn bi_gloss_personal_path() -> Option<PathBuf> {
+    layer_path(
+        read_string(BI_GLOSS_PERSONAL_PATH),
+        std::env::var_os("APPDATA"),
+        "personal.mldict",
+    )
+}
+
+/// Industry layer path, with the same configured-over-default rule.
+pub fn bi_gloss_industry_path() -> Option<PathBuf> {
+    layer_path(
+        read_string(BI_GLOSS_INDUSTRY_PATH),
+        std::env::var_os("APPDATA"),
+        "industry.mldict",
+    )
 }
 
 /// Per-user default for the P6 learning record. `None` when Windows does not
@@ -113,6 +142,14 @@ pub fn bi_learn_path() -> Option<PathBuf> {
     })
 }
 
+/// Normalized excluded process names. Only process basenames are stored; no
+/// window title, document text or full path is read here.
+pub fn bi_learn_excluded_apps() -> String {
+    read_string(BI_LEARN_EXCLUDED_APPS)
+        .map(|value| wubi_lex::learning::normalize_excluded_apps(&value))
+        .unwrap_or_default()
+}
+
 /// The saved options; anything missing keeps its default.
 pub fn load() -> Config {
     Config::from_values(read_dword)
@@ -139,6 +176,26 @@ mod tests {
             None,
             "no %APPDATA% means no guessed state path"
         );
+    }
+
+    #[test]
+    fn glossary_layers_resolve_local_configured_or_default_paths() {
+        let appdata = || Some(OsString::from(r"C:\Users\me\AppData\Roaming"));
+        let default = default_bi_layer_path(appdata(), "personal.mldict");
+        assert_eq!(
+            default,
+            Some(PathBuf::from(
+                r"C:\Users\me\AppData\Roaming\WubiIME\bilingual\personal.mldict"
+            ))
+        );
+        assert_eq!(layer_path(None, appdata(), "base.mldict"), default_bi_layer_path(appdata(), "base.mldict"));
+        assert_eq!(layer_path(None, None, "industry.mldict"), None);
+        let local = r"C:\tmp\industry.mldict";
+        assert_eq!(
+            layer_path(Some(local.to_string()), None, "industry.mldict"),
+            Some(PathBuf::from(local))
+        );
+        assert_eq!(layer_path(Some(String::new()), None, "industry.mldict"), None);
     }
 
     #[test]

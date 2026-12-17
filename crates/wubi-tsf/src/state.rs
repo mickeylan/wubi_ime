@@ -71,6 +71,8 @@ pub struct State {
     pub bi_learn_enable: bool,
     /// The configured learning-state file, never a guessed path.
     pub bi_learn_path: Option<PathBuf>,
+    /// Normalized process names excluded from P6 learning.
+    pub bi_learn_excluded: String,
     /// Chinese input mode; false passes every key to the application.
     pub chinese: bool,
     /// Chinese mode converts punctuation to full width.
@@ -149,6 +151,7 @@ impl State {
             bi_gloss_style: GlossStyle::Concise,
             bi_learn_enable: false,
             bi_learn_path: None,
+            bi_learn_excluded: String::new(),
             chinese: true,
             full_width_punct: true,
             full_shape: false,

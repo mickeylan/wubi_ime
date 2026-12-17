@@ -11,7 +11,15 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use wubi_lex::learning::{AppCategory, LearningStore, RecordRequest, SourceType};
+use windows::core::PWSTR;
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use wubi_lex::learning::{
+    classify_app, is_excluded_app, AppCategory, LearningStore, RecordRequest, SourceType,
+};
 
 use crate::trace::trace;
 
@@ -28,6 +36,7 @@ pub(crate) struct LearnTask {
     pub source: SourceType,
     pub now: i64,
     pub enabled: bool,
+    pub app: AppCategory,
 }
 
 /// Build one task. A disabled setting or a blank word yields `None`, so no
@@ -38,8 +47,9 @@ fn task(
     source: SourceType,
     now: i64,
     enabled: bool,
+    app: AppCategory,
 ) -> Option<LearnTask> {
-    if !enabled || word.trim().is_empty() {
+    if !enabled || word.trim().is_empty() || app == AppCategory::Excluded {
         return None;
     }
     Some(LearnTask {
@@ -48,7 +58,55 @@ fn task(
         source,
         now,
         enabled,
+        app,
     })
+}
+
+/// Basename of the foreground process, used only for coarse category matching
+/// and the user's exclusion list. Never persisted, logged or sent anywhere.
+fn foreground_process_name() -> Option<String> {
+    unsafe {
+        let window = GetForegroundWindow();
+        if window.0.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(window, Some(&mut pid));
+        if pid == 0 {
+            return None;
+        }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buffer = [0u16; 1024];
+        let mut len = buffer.len() as u32;
+        let result = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut len,
+        );
+        let _ = CloseHandle(process);
+        if result.is_err() || len == 0 {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buffer[..len as usize]);
+        Some(
+            path.rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(&path)
+                .to_string(),
+        )
+    }
+}
+
+fn foreground_app(excluded: &str) -> AppCategory {
+    let Some(name) = foreground_process_name() else {
+        return AppCategory::Unknown;
+    };
+    if is_excluded_app(&name, excluded) {
+        AppCategory::Excluded
+    } else {
+        classify_app(&name)
+    }
 }
 
 /// Enqueue without blocking. `false` means the task was dropped (queue full or
@@ -69,8 +127,9 @@ fn enqueue(sender: &SyncSender<LearnTask>, task: LearnTask) -> bool {
 
 /// Production entry point: queue one successful commit. Never blocks and never
 /// reports an error to the input path.
-pub(crate) fn record(path: &Path, word: &str, source: SourceType) {
-    let Some(task) = task(path, word, source, now_epoch(), true) else {
+pub(crate) fn record(path: &Path, word: &str, source: SourceType, excluded: &str) {
+    let app = foreground_app(excluded);
+    let Some(task) = task(path, word, source, now_epoch(), true, app) else {
         return;
     };
     let sender = SINK.get_or_init(spawn_worker);
@@ -120,7 +179,7 @@ fn apply(task: &LearnTask) {
     let outcome = store.record(RecordRequest {
         word: &task.word,
         source: task.source,
-        app: AppCategory::Unknown,
+        app: task.app,
         now: task.now,
         enabled: task.enabled,
         password: false,
@@ -159,13 +218,18 @@ mod tests {
     #[test]
     fn disabled_and_blank_commits_produce_no_task() {
         let path = PathBuf::from("unused.json");
-        assert!(task(&path, "中国", SourceType::Candidate, 1, false).is_none());
-        assert!(task(&path, " \t\n", SourceType::Candidate, 1, true).is_none());
-        let task = task(&path, "中国", SourceType::Candidate, 7, true).expect("task");
+        assert!(task(&path, "中国", SourceType::Candidate, 1, false, AppCategory::Other).is_none());
+        assert!(task(&path, " \t\n", SourceType::Candidate, 1, true, AppCategory::Other).is_none());
+        assert!(
+            task(&path, "中国", SourceType::Candidate, 1, true, AppCategory::Excluded).is_none(),
+            "an excluded application never enqueues a record"
+        );
+        let task = task(&path, "中国", SourceType::Candidate, 7, true, AppCategory::Other).expect("task");
         assert_eq!(task.path, path);
         assert_eq!(task.word, "中国");
         assert_eq!(task.source, SourceType::Candidate);
         assert_eq!(task.now, 7);
+        assert_eq!(task.app, AppCategory::Other);
         assert!(task.enabled);
     }
 
@@ -175,12 +239,12 @@ mod tests {
         let path = PathBuf::from("unused.json");
         assert!(enqueue(
             &sender,
-            task(&path, "甲", SourceType::Candidate, 1, true).unwrap()
+            task(&path, "甲", SourceType::Candidate, 1, true, AppCategory::Other).unwrap()
         ));
         assert!(
             !enqueue(
                 &sender,
-                task(&path, "乙", SourceType::Candidate, 2, true).unwrap()
+                task(&path, "乙", SourceType::Candidate, 2, true, AppCategory::Other).unwrap()
             ),
             "a full queue must report the drop without waiting"
         );
@@ -194,14 +258,14 @@ mod tests {
         let worker = std::thread::spawn(move || worker(receiver));
         assert!(enqueue(
             &sender,
-            task(&path, "中国", SourceType::Candidate, 100, true).unwrap()
+            task(&path, "中国", SourceType::Candidate, 100, true, AppCategory::Other).unwrap()
         ));
         assert!(enqueue(
             &sender,
-            task(&path, "工作", SourceType::Gloss, 200, true).unwrap()
+            task(&path, "工作", SourceType::Gloss, 200, true, AppCategory::Other).unwrap()
         ));
         // Disabled tasks are never enqueued by the production path.
-        assert!(task(&path, "密码", SourceType::Candidate, 300, false).is_none());
+        assert!(task(&path, "密码", SourceType::Candidate, 300, false, AppCategory::Other).is_none());
         drop(sender);
         worker.join().expect("worker exits after disconnect");
 
@@ -226,7 +290,7 @@ mod tests {
         let path = temp_path("corrupt");
         fs::write(&path, b"broken").expect("write corrupt state");
         let before = fs::read(&path).expect("read corrupt state");
-        let corrupted = task(&path, "中国", SourceType::Candidate, 1, true).unwrap();
+        let corrupted = task(&path, "中国", SourceType::Candidate, 1, true, AppCategory::Other).unwrap();
         apply(&corrupted);
         assert_eq!(fs::read(&path).expect("state still there"), before);
         cleanup(&path);

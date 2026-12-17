@@ -384,12 +384,28 @@ updated target/demo.mldict: 3 entries, 3 senses (tsv source, 210 B read); previo
 
 ### 6.2 层与优先级
 
-- 固定三层，顺序 `personal > industry > base`；高优先级层没有该词头时继续查下一层。
+- 三层为个人、行业、基准，默认顺序 `personal > industry > base`；高优先级层没有该词头时继续查下一层。
+  设置页“词典管理”可在六种顺序中选择，并单独启用或禁用每一层；CLI 仍使用默认顺序。
 - 每层独立加载和校验。损坏层记为 `failed` 并隔离，其余层照常查询。
-- `reload` 是全有或全无：任一已配置层打开或校验失败时保留旧快照（旧映射继续可查），
-  并返回每个失败层的路径与原因。
+- `reload` 是全有或全无：任一已启用、已配置层打开或校验失败时保留旧快照（旧映射继续可查），
+  并返回每个失败层的路径与原因；禁用层保持禁用，不因重载重新打开。
 - `unload` 立即丢弃该层映射并回退到下一层；配置路径保留，之后 `reload` 可恢复。
+- `set_enabled(layer, false)` 与 `unload` 一样立即停止查询并保留路径，`set_enabled(layer, true)` 重新校验并映射。
+- `set_order` 只改变后续精确查询顺序，不重新打开文件；`matches(zh)` 按当前顺序返回全部命中，
+  第一个是生效释义，其余可用于显示被覆盖来源。
 - 只读：不创建、不修改、不更新任何词典文件，也不改 TSF 输入路径。
+- TSF 侧对应设置：`BiGlossLayerOrder`（0–5，默认 0）、`BiGlossPersonalEnable`、`BiGlossIndustryEnable`、
+  `BiGlossBaseEnable`（缺省为启用）；路径为 `BiGlossPersonalPath`、`BiGlossIndustryPath`、`BiGlossPath`，
+  未设置时分别使用 `%APPDATA%\WubiIME\bilingual\{personal,industry,base}.mldict`。关闭 `BiGlossEnable`
+  时不读取这些路径或文件。设置页“词典管理”只读取明确选择或默认路径，不扫描目录。
+- 设置页的词典状态、冲突查询以及用户确认后的更新、恢复、导出和删除都在后台线程执行；结果通过
+  generation、结果槽和存活性检查丢弃过期结果，窗口销毁后不投递。后台化只缩短界面阻塞时间，不代表
+  20 万级真实词典性能已经验收。
+- 删除仅允许个人层。`DictionaryFile::remove_with_backup()` 先加锁、校验目标是有效 `.mldict` 且未在
+  检查后被替换，再移动到 `<target>.deleted.bak`；若该备份已存在则返回备份冲突并保持目标不动。
+  该备份与更新/恢复使用的 `<target>.bak` 分离，互不覆盖。当前删除单位是整层个人词典文件，不是逐词条编辑。
+- 冲突词头输入框使用焦点子类只在获得焦点时临时关联 IME 上下文、失焦解除，窗口销毁时释放；
+  路径编辑框继续禁止输入法组字。真实中文输入法的关联效果尚未真机验收。
 
 ### 6.3 CLI
 
@@ -540,7 +556,9 @@ CC-CEDICT V1/V2、多行合词、多义项与 `;` 不拆分、双括号、坏行
 TXT 注释与列数、Rime 的 `columns` 校验、`import_tables` 不被读取、权重行号、
 双语匹配与未命中报告、三种投影导出及往返；还覆盖实际只读映射查询、
 个人 > 行业 > 基础优先级、损坏层隔离、只读句柄拒绝写入、原子替换后
-reload 失败保留旧快照与 reload 成功切换。后台导入测试覆盖读取/解析/写临时
+reload 失败保留旧快照与 reload 成功切换。分层管理测试还覆盖六种优先级、逐层启停回退、管理目标隔离、
+个人词典删除到 `.deleted.bak`、已有备份冲突不覆盖、后台状态/操作 generation 与错误引导；全部为合成文件，
+不证明真实大词典、真实对话框或中文输入法已通过真机验收。后台导入测试覆盖读取/解析/写临时
 文件/提交阶段、create 与 update 备份、畸形 CSV 在解析阶段拒绝、
 `ImportJob::cancel()` 后旧目标字节不变且无临时/锁文件残留；取消测试在
 `target/wubi-cli-import-tests/` 下运行。

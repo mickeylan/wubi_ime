@@ -11,11 +11,13 @@
 //! scan; the resulting index stores only entry byte offsets. An entry is
 //! decoded from the mapping when a query asks for it.
 //!
-//! Layers are queried in the fixed order personal > industry > base. A broken
-//! layer is quarantined with a diagnosable status and the query falls through
-//! to the next layer. Reload is all-or-nothing: any load failure keeps the old
-//! snapshot (including its mappings). Unloading a layer drops its mapping and
-//! falls back immediately; the configured path stays available for reload.
+//! Layers default to personal > industry > base and may be reordered or
+//! disabled. A broken layer is quarantined with a diagnosable status and the
+//! query falls through to the next layer. Reload is all-or-nothing: any load
+//! failure keeps the old snapshot (including its mappings). Unloading a layer
+//! drops its mapping and falls back immediately; the configured path stays
+//! available for reload. Disabling a layer also retains its path, so enabling
+//! it again restores the mapping without restarting the host.
 //!
 //! On non-Windows hosts the same API is backed by a bounded in-memory read so
 //! the module still builds and tests there; `is_memory_mapped` reports false.
@@ -57,6 +59,63 @@ impl LayerKind {
     }
 }
 
+/// The six possible lookup priorities. The first entry is tried first.
+/// Unknown persisted codes fall back to the default order by the caller.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LayerOrder {
+    #[default]
+    PersonalIndustryBase,
+    PersonalBaseIndustry,
+    IndustryPersonalBase,
+    IndustryBasePersonal,
+    BasePersonalIndustry,
+    BaseIndustryPersonal,
+}
+
+impl LayerOrder {
+    /// Stored codes, in the order shown by the settings app.
+    pub const ALL: [LayerOrder; 6] = [
+        LayerOrder::PersonalIndustryBase,
+        LayerOrder::PersonalBaseIndustry,
+        LayerOrder::IndustryPersonalBase,
+        LayerOrder::IndustryBasePersonal,
+        LayerOrder::BasePersonalIndustry,
+        LayerOrder::BaseIndustryPersonal,
+    ];
+
+    pub fn code(self) -> u32 {
+        self as u32
+    }
+
+    pub fn from_code(code: u32) -> Option<Self> {
+        Self::ALL.get(code as usize).copied()
+    }
+
+    /// Layers in lookup priority, highest first.
+    pub fn kinds(self) -> [LayerKind; 3] {
+        match self {
+            LayerOrder::PersonalIndustryBase => {
+                [LayerKind::Personal, LayerKind::Industry, LayerKind::Base]
+            }
+            LayerOrder::PersonalBaseIndustry => {
+                [LayerKind::Personal, LayerKind::Base, LayerKind::Industry]
+            }
+            LayerOrder::IndustryPersonalBase => {
+                [LayerKind::Industry, LayerKind::Personal, LayerKind::Base]
+            }
+            LayerOrder::IndustryBasePersonal => {
+                [LayerKind::Industry, LayerKind::Base, LayerKind::Personal]
+            }
+            LayerOrder::BasePersonalIndustry => {
+                [LayerKind::Base, LayerKind::Personal, LayerKind::Industry]
+            }
+            LayerOrder::BaseIndustryPersonal => {
+                [LayerKind::Base, LayerKind::Industry, LayerKind::Personal]
+            }
+        }
+    }
+}
+
 /// Current state of one layer in a snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LayerState {
@@ -70,7 +129,7 @@ pub enum LayerState {
     },
     /// Loading failed; the layer is quarantined and queries fall through.
     Failed { reason: String },
-    /// The layer was explicitly unloaded; queries fall through.
+    /// The layer was explicitly unloaded or disabled; queries fall through.
     Unloaded,
 }
 
@@ -246,17 +305,38 @@ impl MappedDictionary {
     }
 }
 
-/// Three fixed layers with a replaceable snapshot.
+/// Three layers with a replaceable snapshot.
 pub struct LayeredDictionary {
     paths: [Option<PathBuf>; 3],
     layers: [Option<MappedDictionary>; 3],
     status: [LayerStatus; 3],
+    order: LayerOrder,
+    enabled: [bool; 3],
 }
 
 impl LayeredDictionary {
-    /// Open the configured layers. Each layer is validated independently: a
-    /// broken file is quarantined and never blocks the other layers.
+    /// Open the configured layers with the default priority and all enabled.
+    /// Each layer is validated independently: a broken file is quarantined and
+    /// never blocks the other layers.
     pub fn open(personal: Option<&Path>, industry: Option<&Path>, base: Option<&Path>) -> Self {
+        Self::open_configured(
+            personal,
+            industry,
+            base,
+            LayerOrder::default(),
+            [true; 3],
+        )
+    }
+
+    /// Open with an explicit priority and per-layer enabled flags. Disabled
+    /// layers keep their paths but are not opened and cannot match.
+    pub fn open_configured(
+        personal: Option<&Path>,
+        industry: Option<&Path>,
+        base: Option<&Path>,
+        order: LayerOrder,
+        enabled: [bool; 3],
+    ) -> Self {
         let paths = [
             personal.map(Path::to_path_buf),
             industry.map(Path::to_path_buf),
@@ -270,6 +350,8 @@ impl LayeredDictionary {
             }),
             paths,
             layers: [None, None, None],
+            order,
+            enabled,
         };
         for layer in LayerKind::ALL {
             snapshot.load_layer(layer);
@@ -284,6 +366,11 @@ impl LayeredDictionary {
             self.status[index].state = LayerState::Unconfigured;
             return;
         };
+        if !self.enabled[index] {
+            self.layers[index] = None;
+            self.status[index].state = LayerState::Unloaded;
+            return;
+        }
         match MappedDictionary::open(&path) {
             Ok(dictionary) => {
                 self.status[index].state = active_state(&dictionary);
@@ -298,9 +385,45 @@ impl LayeredDictionary {
         }
     }
 
-    /// Status of all three layers, in priority order.
+    /// Status of all three layers, in stable `personal, industry, base`
+    /// order. Use [`Self::order`] for the current query priority.
     pub fn statuses(&self) -> &[LayerStatus; 3] {
         &self.status
+    }
+
+    /// Current lookup priority.
+    pub fn order(&self) -> LayerOrder {
+        self.order
+    }
+
+    /// Change lookup priority immediately without reopening any mapping.
+    /// Returns whether the order changed.
+    pub fn set_order(&mut self, order: LayerOrder) -> bool {
+        let changed = self.order != order;
+        self.order = order;
+        changed
+    }
+
+    /// Enable or disable one layer. Disabling drops its mapping immediately;
+    /// enabling validates and maps the retained path again. A failed enable is
+    /// quarantined and leaves queries falling through to other layers.
+    pub fn set_enabled(&mut self, layer: LayerKind, enabled: bool) -> bool {
+        let index = layer.index();
+        if self.enabled[index] == enabled {
+            return false;
+        }
+        self.enabled[index] = enabled;
+        if enabled {
+            self.load_layer(layer);
+        } else {
+            self.layers[index] = None;
+            self.status[index].state = if self.paths[index].is_some() {
+                LayerState::Unloaded
+            } else {
+                LayerState::Unconfigured
+            };
+        }
+        true
     }
 
     pub fn status(&self, layer: LayerKind) -> &LayerStatus {
@@ -312,18 +435,27 @@ impl LayeredDictionary {
         self.layers[layer.index()].as_ref()
     }
 
-    /// Exact match in priority order; falls through failed/unloaded/absent
-    /// layers. A successful lower-priority hit is never hidden by a higher
-    /// layer that simply lacks the headword.
-    pub fn query_exact(&self, zh: &str) -> Result<Option<LayerMatch>, MldictError> {
-        for layer in LayerKind::ALL {
+    /// Every active layer containing `zh`, in current priority order. The
+    /// first entry is what [`Self::query_exact`] returns; later entries are the
+    /// definitions it overrides. Active layers that lack the headword are not
+    /// included. Errors from a damaged mapping are reported rather than hidden.
+    pub fn matches(&self, zh: &str) -> Result<Vec<LayerMatch>, MldictError> {
+        let mut matches = Vec::new();
+        for layer in self.order.kinds() {
             if let Some(dictionary) = &self.layers[layer.index()] {
                 if let Some(entry) = dictionary.query_exact(zh)? {
-                    return Ok(Some(LayerMatch { layer, entry }));
+                    matches.push(LayerMatch { layer, entry });
                 }
             }
         }
-        Ok(None)
+        Ok(matches)
+    }
+
+    /// Exact match in priority order; falls through failed/unloaded/disabled
+    /// layers. A successful lower-priority hit is never hidden by a higher
+    /// layer that simply lacks the headword.
+    pub fn query_exact(&self, zh: &str) -> Result<Option<LayerMatch>, MldictError> {
+        Ok(self.matches(zh)?.into_iter().next())
     }
 
     /// Drop one layer's mapping immediately; queries fall back to the next
@@ -352,6 +484,14 @@ impl LayeredDictionary {
 
         for layer in LayerKind::ALL {
             let index = layer.index();
+            if !self.enabled[index] {
+                new_states[index] = if self.paths[index].is_some() {
+                    LayerState::Unloaded
+                } else {
+                    LayerState::Unconfigured
+                };
+                continue;
+            }
             let Some(path) = self.paths[index].clone() else {
                 continue;
             };
@@ -767,5 +907,120 @@ mod tests {
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&bad);
         let _ = fs::remove_file(&bad_count);
+    }
+
+    #[test]
+    fn configured_order_disable_restore_and_conflict_matches_are_explicit() {
+        let personal = unique("ordered-personal");
+        let industry = unique("ordered-industry");
+        let base = unique("ordered-base");
+        write_dictionary(&personal, &[("词典", "personal meaning"), ("个人", "personal only")]);
+        write_dictionary(
+            &industry,
+            &[("词典", "industry meaning"), ("学习", "industry study")],
+        );
+        write_dictionary(
+            &base,
+            &[("词典", "base meaning"), ("学习", "base study")],
+        );
+
+        let mut layers = LayeredDictionary::open_configured(
+            Some(&personal),
+            Some(&industry),
+            Some(&base),
+            LayerOrder::BaseIndustryPersonal,
+            [true, true, true],
+        );
+        assert_eq!(
+            layers.query_exact("词典").unwrap().unwrap().layer,
+            LayerKind::Base
+        );
+        let overridden = layers.matches("词典").unwrap();
+        assert_eq!(
+            overridden.iter().map(|hit| hit.layer).collect::<Vec<_>>(),
+            vec![LayerKind::Base, LayerKind::Industry, LayerKind::Personal]
+        );
+        assert_eq!(overridden[0].entry.senses[0].en, "base meaning");
+        assert_eq!(overridden[2].entry.senses[0].en, "personal meaning");
+        let only_lower = layers.matches("个人").unwrap();
+        assert_eq!(only_lower.len(), 1);
+        assert_eq!(only_lower[0].layer, LayerKind::Personal);
+        assert!(layers.matches("缺失").unwrap().is_empty());
+
+        assert!(layers.set_enabled(LayerKind::Base, false));
+        assert!(!layers.set_enabled(LayerKind::Base, false));
+        assert!(matches!(
+            layers.status(LayerKind::Base).state,
+            LayerState::Unloaded
+        ));
+        assert_eq!(
+            layers.query_exact("词典").unwrap().unwrap().layer,
+            LayerKind::Industry
+        );
+        assert_eq!(layers.matches("学习").unwrap()[0].layer, LayerKind::Industry);
+        assert_eq!(layers.matches("学习").unwrap().len(), 1);
+
+        assert!(layers.set_order(LayerOrder::IndustryBasePersonal));
+        assert!(layers.set_order(LayerOrder::PersonalBaseIndustry));
+        assert_eq!(
+            layers.query_exact("词典").unwrap().unwrap().layer,
+            LayerKind::Personal
+        );
+        assert_eq!(
+            layers.query_exact("学习").unwrap().unwrap().layer,
+            LayerKind::Industry
+        );
+
+        let report = layers.reload();
+        assert!(report.applied, "{report:?}");
+        assert_eq!(
+            layers.query_exact("学习").unwrap().unwrap().layer,
+            LayerKind::Industry,
+            "reload must keep a disabled layer disabled"
+        );
+        assert!(matches!(
+            layers.status(LayerKind::Base).state,
+            LayerState::Unloaded
+        ));
+
+        assert!(layers.set_enabled(LayerKind::Base, true));
+        assert!(matches!(
+            layers.status(LayerKind::Base).state,
+            LayerState::Active { .. }
+        ));
+        assert_eq!(
+            layers.query_exact("学习").unwrap().unwrap().layer,
+            LayerKind::Base,
+            "re-enabling base at higher priority makes it win conflicts again"
+        );
+
+        assert_eq!(LayerOrder::from_code(0), Some(LayerOrder::default()));
+        assert_eq!(LayerOrder::from_code(5), Some(LayerOrder::BaseIndustryPersonal));
+        assert_eq!(LayerOrder::from_code(6), None);
+        assert_eq!(LayerOrder::from_code(u32::MAX), None);
+
+        let _ = fs::remove_file(&personal);
+        let _ = fs::remove_file(&industry);
+        let _ = fs::remove_file(&base);
+    }
+
+    #[test]
+    fn disabled_layer_path_is_retained_and_never_opened() {
+        let base = unique("disabled-base");
+        write_dictionary(&base, &[("词典", "base meaning")]);
+        let layers = LayeredDictionary::open_configured(
+            None,
+            None,
+            Some(&base),
+            LayerOrder::default(),
+            [true, false, false],
+        );
+        assert!(matches!(
+            layers.status(LayerKind::Base).state,
+            LayerState::Unloaded
+        ));
+        assert_eq!(layers.status(LayerKind::Base).path.as_deref(), Some(base.as_path()));
+        assert!(layers.query_exact("词典").unwrap().is_none());
+        let _ = fs::remove_file(&base);
     }
 }

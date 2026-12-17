@@ -820,7 +820,10 @@ impl EditSession {
                             clear_association(&mut st);
                         }
                         let learn =
-                            commit_learning(&st, text, self.learn_word.as_deref(), sensitive, true);
+                            commit_learning(&st, text, self.learn_word.as_deref(), sensitive, true)
+                                .map(|(path, word, source)| {
+                                    (path, word, source, st.bi_learn_excluded.clone())
+                                });
                         (learning, learn)
                     } else {
                         reset_association(&mut st);
@@ -829,8 +832,8 @@ impl EditSession {
                 };
                 // Enqueued after the state lock is released: the key path never
                 // waits for the learning file.
-                if let Some((path, word, source)) = learn {
-                    learn_sink::record(&path, &word, source);
+                if let Some((path, word, source, excluded)) = learn {
+                    learn_sink::record(&path, &word, source, &excluded);
                 }
                 if eligible {
                     if let (Some(store), Some(word)) =
@@ -1608,13 +1611,28 @@ fn apply_config(st: &mut State, activating: bool) {
     } else {
         0
     };
-    // While the option is off, neither the registry path nor the file is read.
-    let glossary_path = if config.bi_gloss {
-        settings_store::bi_gloss_path()
+    // While the option is off, neither the registry paths nor the files are read.
+    let (personal_path, industry_path, base_path) = if config.bi_gloss {
+        (
+            settings_store::bi_gloss_personal_path(),
+            settings_store::bi_gloss_industry_path(),
+            settings_store::bi_gloss_path(),
+        )
     } else {
-        None
+        (None, None, None)
     };
-    st.glossary.apply(config.bi_gloss, glossary_path.as_deref());
+    st.glossary.apply_layers(
+        config.bi_gloss,
+        personal_path.as_deref(),
+        industry_path.as_deref(),
+        base_path.as_deref(),
+        config.bi_gloss_order,
+        [
+            config.bi_gloss_personal_enable,
+            config.bi_gloss_industry_enable,
+            config.bi_gloss_base_enable,
+        ],
+    );
     // Stored separately from the display switch: with both off, showing
     // definitions changes no key and no mouse action.
     st.bi_gloss_ctrl = config.bi_gloss_ctrl;
@@ -1626,6 +1644,11 @@ fn apply_config(st: &mut State, activating: bool) {
         settings_store::bi_learn_path()
     } else {
         None
+    };
+    st.bi_learn_excluded = if config.bi_learn_enable {
+        settings_store::bi_learn_excluded_apps()
+    } else {
+        String::new()
     };
     if !st.association_enabled {
         clear_association(st);
