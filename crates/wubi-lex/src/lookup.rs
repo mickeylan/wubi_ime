@@ -1,4 +1,5 @@
 use crate::format::{Entry, Lexicon, BUCKET_COUNT};
+use std::collections::HashSet;
 use std::fmt;
 
 /// A candidate returned by a lexicon query.
@@ -143,12 +144,28 @@ impl Lexicon {
         }
         sort_and_dedup(&mut exact);
         sort_and_dedup(&mut prefix);
-        let mut out = Vec::with_capacity(exact.len() + prefix.len());
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for candidate in exact.into_iter().chain(prefix) {
-            if !dedup || seen.insert(candidate.word.clone()) {
-                out.push(candidate);
+        let total = exact.len() + prefix.len();
+        let mut out = Vec::with_capacity(total);
+        if dedup {
+            // Borrow words while choosing survivors; only the final candidates
+            // own their strings. Hash the existing allocations instead of
+            // cloning every word into the dedup set.
+            let keep: Vec<bool> = {
+                let mut seen: HashSet<&str> = HashSet::with_capacity(total);
+                exact
+                    .iter()
+                    .chain(prefix.iter())
+                    .map(|candidate| seen.insert(candidate.word.as_str()))
+                    .collect()
+            };
+            for (candidate, keep) in exact.into_iter().chain(prefix).zip(keep) {
+                if keep {
+                    out.push(candidate);
+                }
             }
+        } else {
+            out.extend(exact);
+            out.extend(prefix);
         }
         out
     }

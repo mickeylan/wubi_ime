@@ -17,6 +17,7 @@ use wubi_lex::user_table_store::AssociationStore;
 use wubi_lex::{AssociationIndex, Lexicon};
 
 pub type SharedState = Arc<Mutex<State>>;
+pub type AssociationKey = (u64, usize, Option<usize>);
 
 pub struct State {
     pub tid: u32,
@@ -39,8 +40,15 @@ pub struct State {
     pub lexicon: Option<Arc<Lexicon>>,
     /// Mixed-input snapshot paired with the current reverse index.
     pub mix: Option<Arc<Mix>>,
+    /// Generation of the paired lexicon/mix snapshot held by this state.
+    pub lexicon_generation: u64,
     /// Cached with the current lexicon; never rebuilt for each suggestion.
     pub association_index: Option<Arc<AssociationIndex>>,
+    /// Snapshot pairing `(lexicon ptr, mix ptr)` the cached index was built for.
+    pub association_index_key: Option<AssociationKey>,
+    /// In-flight background association build and the snapshot it targets.
+    pub association_build: Option<mpsc::Receiver<(AssociationKey, Arc<AssociationIndex>)>>,
+    pub association_build_key: Option<AssociationKey>,
     pub association_store: Option<AssociationStore>,
     pub association_items: Vec<String>,
     pub association_selected: usize,
@@ -129,7 +137,11 @@ impl State {
             english_refresh: None,
             lexicon: None,
             mix: None,
+            lexicon_generation: 0,
             association_index: None,
+            association_index_key: None,
+            association_build: None,
+            association_build_key: None,
             association_store: None,
             association_items: Vec::new(),
             association_selected: 0,

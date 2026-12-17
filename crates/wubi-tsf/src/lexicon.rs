@@ -1,5 +1,9 @@
 //! Process-wide YAML code-table loading for the text service, plus the
 //! mixed-input data read from the local Microsoft Pinyin lexicon.
+//!
+//! The key path only clones the current snapshot. User-table polling and
+//! mixed-input loading run on one background worker and replace the paired
+//! `(lexicon, mix)` snapshot atomically when new data is ready.
 
 use crate::trace::trace;
 use std::path::PathBuf;
@@ -9,117 +13,273 @@ use wubi_ime_core::Mix;
 use wubi_lex::user_table_store::{UserTableCache, UserTableStore};
 use wubi_lex::{Lexicon, PinyinLexicon, ReverseIndex};
 
-struct Tables {
-    cache: UserTableCache,
-    store: UserTableStore,
-    last_poll: Option<Instant>,
-}
-
-static TABLES: OnceLock<Result<Mutex<Tables>, String>> = OnceLock::new();
-static MIX: OnceLock<Mutex<Option<Arc<Mix>>>> = OnceLock::new();
 const USER_TABLE_POLL: Duration = Duration::from_secs(1);
 
 /// The Microsoft Pinyin lexicon. It is read in place and never shipped.
 const PINYIN_FILE: &str = r"InputMethod\CHS\ChsPinyin.lex";
 
+struct LiveSnapshot {
+    lex: Arc<Lexicon>,
+    mix: Option<Arc<Mix>>,
+    /// Monotonic identifier for this paired snapshot; prevents allocator
+    /// address reuse from making a stale association index look current.
+    generation: u64,
+}
+
+struct WorkerState {
+    cache: Option<UserTableCache>,
+    store: UserTableStore,
+    last_poll: Instant,
+    running: bool,
+    want_poll: bool,
+    want_mix: bool,
+    /// A warm-up request is queued or being served; repeated Activate calls
+    /// must not queue another full load.
+    mix_pending: bool,
+}
+
+struct Runtime {
+    live: Mutex<LiveSnapshot>,
+    worker: Mutex<WorkerState>,
+    pinyin_path: PathBuf,
+}
+
+static RUNTIME: OnceLock<Result<Arc<Runtime>, String>> = OnceLock::new();
+
+impl LiveSnapshot {
+    fn pair(&self) -> (Arc<Lexicon>, Option<Arc<Mix>>) {
+        (self.lex.clone(), self.mix.clone())
+    }
+
+    fn pair_with_generation(&self) -> (Arc<Lexicon>, Option<Arc<Mix>>, u64) {
+        (self.lex.clone(), self.mix.clone(), self.generation)
+    }
+}
+
+impl Runtime {
+    fn new(cache: UserTableCache, store: UserTableStore, pinyin_path: PathBuf) -> Self {
+        let lex = cache.lexicon();
+        Self {
+            live: Mutex::new(LiveSnapshot {
+                lex,
+                mix: None,
+                generation: 0,
+            }),
+            worker: Mutex::new(WorkerState {
+                cache: Some(cache),
+                store,
+                last_poll: Instant::now(),
+                running: false,
+                want_poll: false,
+                want_mix: false,
+                mix_pending: false,
+            }),
+            pinyin_path,
+        }
+    }
+
+    fn current(&self) -> (Arc<Lexicon>, Option<Arc<Mix>>) {
+        self.live
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .pair()
+    }
+
+    fn current_with_generation(&self) -> (Arc<Lexicon>, Option<Arc<Mix>>, u64) {
+        self.live
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .pair_with_generation()
+    }
+
+    /// Schedule a user-table poll at most once per interval. The caller never
+    /// reads or decodes the user table; a background worker does that.
+    fn request_poll(self: &Arc<Self>) {
+        let mut worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if worker.last_poll.elapsed() < USER_TABLE_POLL {
+            return;
+        }
+        worker.last_poll = Instant::now();
+        worker.want_poll = true;
+        kick_worker_locked(self, &mut worker);
+    }
+
+    /// Start loading mixed-input data in the background once. The ready
+    /// snapshot is published only after the whole mix has been built.
+    fn warm_mix(self: &Arc<Self>) {
+        if self
+            .live
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .mix
+            .is_some()
+        {
+            return;
+        }
+        let mut worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if worker.mix_pending {
+            return;
+        }
+        worker.mix_pending = true;
+        worker.want_mix = true;
+        kick_worker_locked(self, &mut worker);
+    }
+
+    fn load_mix_for(&self, lex: &Lexicon) -> Option<Arc<Mix>> {
+        let started = Instant::now();
+        let pinyin = match PinyinLexicon::open(&self.pinyin_path) {
+            Ok(pinyin) => pinyin,
+            Err(error) => {
+                trace!("pinyin {} -> {error}", self.pinyin_path.display());
+                return None;
+            }
+        };
+        let codes = ReverseIndex::new(lex);
+        trace!(
+            "pinyin words={} codes={} in {:?}",
+            pinyin.len(),
+            codes.len(),
+            started.elapsed()
+        );
+        Some(Arc::new(Mix { pinyin, codes }))
+    }
+
+    fn run_worker(self: &Arc<Self>) {
+        loop {
+            let (want_poll, want_mix, mut cache, store) = {
+                let mut worker = self
+                    .worker
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if !worker.want_poll && !worker.want_mix {
+                    worker.running = false;
+                    return;
+                }
+                let want_poll = std::mem::take(&mut worker.want_poll);
+                let want_mix = std::mem::take(&mut worker.want_mix);
+                let cache = worker
+                    .cache
+                    .take()
+                    .expect("lexicon worker cache must be present");
+                (want_poll, want_mix, cache, worker.store.clone())
+            };
+
+            let current_mix = self
+                .live
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .mix
+                .clone();
+            let mut changed = false;
+            if want_poll {
+                match cache.refresh(&store) {
+                    Ok(true) => changed = true,
+                    Ok(false) => {}
+                    Err(error) => {
+                        trace!("user table {} -> {error}", store.path().display());
+                    }
+                }
+            }
+
+            let lex = cache.lexicon();
+            let rebuild_mix = want_mix || (changed && current_mix.is_some());
+            let next_mix = if rebuild_mix {
+                self.load_mix_for(&lex)
+            } else {
+                None
+            };
+            let mix_changed = match (&current_mix, &next_mix) {
+                (None, None) => false,
+                (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
+                _ => true,
+            };
+            if changed || mix_changed {
+                let mut live = self
+                    .live
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                live.lex = lex;
+                live.mix = next_mix;
+                live.generation = live.generation.wrapping_add(1);
+                trace!(
+                    "lexicon snapshot updated (user table changed={changed}, mix ready={})",
+                    live.mix.is_some()
+                );
+            }
+
+            let mut worker = self
+                .worker
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            worker.cache = Some(cache);
+            if want_mix {
+                worker.mix_pending = false;
+            }
+        }
+    }
+}
+
+fn kick_worker_locked(runtime: &Arc<Runtime>, worker: &mut WorkerState) {
+    if worker.running || (!worker.want_poll && !worker.want_mix) {
+        return;
+    }
+    worker.running = true;
+    let thread_runtime = Arc::clone(runtime);
+    if let Err(error) = std::thread::Builder::new()
+        .name("wubi-lexicon".into())
+        .spawn(move || thread_runtime.run_worker())
+    {
+        worker.running = false;
+        if worker.want_mix {
+            worker.want_mix = false;
+            worker.mix_pending = false;
+        }
+        trace!("lexicon worker spawn -> {error}");
+    }
+}
+
+fn runtime() -> Result<Arc<Runtime>, String> {
+    RUNTIME
+        .get_or_init(load_runtime)
+        .as_ref()
+        .map(Arc::clone)
+        .map_err(Clone::clone)
+}
+
 /// Return the loaded lexicon, attempting the one-time load on first use.
 pub fn lexicon() -> Result<Arc<Lexicon>, String> {
-    let tables = TABLES
-        .get_or_init(load_tables)
-        .as_ref()
-        .map_err(Clone::clone)?;
-    Ok(tables
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .cache
-        .lexicon())
+    Ok(runtime()?.current().0)
 }
 
-/// Poll the user overlay at a bounded rate. A bad update leaves the cache and
-/// its Arc untouched. Callers only use the returned Arc between compositions.
-pub fn refresh_user_table() -> Result<Arc<Lexicon>, String> {
-    let tables = TABLES
-        .get_or_init(load_tables)
-        .as_ref()
-        .map_err(Clone::clone)?;
-    let mut tables = tables.lock().unwrap_or_else(|e| e.into_inner());
-    if tables
-        .last_poll
-        .is_some_and(|at| at.elapsed() < USER_TABLE_POLL)
-    {
-        return Ok(tables.cache.lexicon());
-    }
-    tables.last_poll = Some(Instant::now());
-    let store = tables.store.clone();
-    match tables.cache.refresh(&store) {
-        Ok(true) => {
-            let lex = tables.cache.lexicon();
-            drop(tables);
-            // Reverse lookup must describe the same overlay as direct lookup.
-            if let Some(mix) = load_mix_for(&lex) {
-                *MIX.get_or_init(|| Mutex::new(None))
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(mix);
-            }
-            Ok(lex)
-        }
-        Ok(false) => Ok(tables.cache.lexicon()),
-        Err(error) => {
-            trace!("user table {} -> {error}", tables.store.path().display());
-            Ok(tables.cache.lexicon())
-        }
-    }
+/// Return the current paired `(lexicon, mix)` snapshot and its generation
+/// without performing disk or Pinyin work on the caller's thread. A bounded
+/// background poll is scheduled when the user-table poll interval has elapsed.
+pub fn snapshot() -> Result<(Arc<Lexicon>, Option<Arc<Mix>>, u64), String> {
+    let runtime = runtime()?;
+    runtime.request_poll();
+    Ok(runtime.current_with_generation())
 }
 
-/// Mixed-input data if it has finished loading; `None` while loading or
-/// when the Pinyin lexicon is missing.
-pub fn mix_if_ready() -> Option<Arc<Mix>> {
-    MIX.get()
-        .and_then(|mix| mix.lock().unwrap_or_else(|e| e.into_inner()).clone())
-}
-
-/// Start loading the mixed-input data on a background thread (about half a
-/// second), so the first key press does not wait for it.
+/// Start loading the mixed-input data on a background thread, so the first key
+/// press does not wait for it. Repeated calls while loading are no-ops.
 pub fn warm_mix() {
-    let mix = MIX.get_or_init(|| Mutex::new(None));
-    if mix.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-        let _ = std::thread::Builder::new()
-            .name("wubi-pinyin".into())
-            .spawn(|| {
-                let loaded = lexicon().ok().and_then(|lex| load_mix_for(&lex));
-                let mut slot = MIX
-                    .get_or_init(|| Mutex::new(None))
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if slot.is_none() {
-                    *slot = loaded;
-                }
-            });
+    if let Ok(runtime) = runtime() {
+        runtime.warm_mix();
     }
 }
 
-fn load_mix_for(lex: &Lexicon) -> Option<Arc<Mix>> {
+fn pinyin_path() -> PathBuf {
     let windir = std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into());
-    let path = PathBuf::from(windir).join(PINYIN_FILE);
-    let started = std::time::Instant::now();
-    let pinyin = match PinyinLexicon::open(&path) {
-        Ok(pinyin) => pinyin,
-        Err(error) => {
-            trace!("pinyin {} -> {error}", path.display());
-            return None;
-        }
-    };
-    let codes = ReverseIndex::new(lex);
-    trace!(
-        "pinyin words={} codes={} in {:?}",
-        pinyin.len(),
-        codes.len(),
-        started.elapsed()
-    );
-    Some(Arc::new(Mix { pinyin, codes }))
+    PathBuf::from(windir).join(PINYIN_FILE)
 }
 
-fn load_tables() -> Result<Mutex<Tables>, String> {
+fn load_runtime() -> Result<Arc<Runtime>, String> {
     let base = load_base()?;
     let appdata = std::env::var_os("APPDATA").ok_or_else(|| "APPDATA is not set".to_string())?;
     let store = UserTableStore::new(
@@ -132,11 +292,7 @@ fn load_tables() -> Result<Mutex<Tables>, String> {
     if let Err(error) = cache.refresh(&store) {
         trace!("user table {} -> {error}", store.path().display());
     }
-    Ok(Mutex::new(Tables {
-        cache,
-        store,
-        last_poll: Some(Instant::now()),
-    }))
+    Ok(Arc::new(Runtime::new(cache, store, pinyin_path())))
 }
 
 fn load_base() -> Result<Arc<Lexicon>, String> {
@@ -210,4 +366,135 @@ pub(crate) fn dll_dir() -> Option<PathBuf> {
     }
     let path = String::from_utf16_lossy(&buf[..len]);
     PathBuf::from(path).parent().map(|p| p.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(tag: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "wubi-tsf-lexicon-{tag}-{}-{}",
+                std::process::id(),
+                NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn runtime_with_overlay(temp: &Temp) -> (Arc<Runtime>, UserTableStore) {
+        let store_path = temp.0.join("WubiIME").join("user_dict.yaml");
+        fs::create_dir_all(store_path.parent().unwrap()).unwrap();
+        let store = UserTableStore::new(store_path);
+        let base = Arc::new(Lexicon::from_yaml("a: [工, 式]\n").unwrap());
+        let mut cache = UserTableCache::new(base);
+        assert!(!cache.refresh(&store).unwrap());
+        let runtime = Arc::new(Runtime::new(
+            cache,
+            store.clone(),
+            temp.0.join("missing-pinyin.lex"),
+        ));
+        (runtime, store)
+    }
+
+    fn wait_until_idle(runtime: &Arc<Runtime>) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let idle = {
+                let worker = runtime
+                    .worker
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                !worker.running
+                    && !worker.want_poll
+                    && !worker.want_mix
+                    && !worker.mix_pending
+            };
+            if idle {
+                return;
+            }
+            assert!(Instant::now() < deadline, "lexicon worker did not finish");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn make_poll_due(runtime: &Arc<Runtime>) {
+        let mut worker = runtime
+            .worker
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        worker.last_poll = Instant::now()
+            .checked_sub(USER_TABLE_POLL + Duration::from_millis(1))
+            .expect("monotonic clock has enough history");
+    }
+
+    #[test]
+    fn background_poll_publishes_user_overlay_and_keeps_old_snapshot_on_bad_update() {
+        let temp = Temp::new("refresh");
+        let (runtime, store) = runtime_with_overlay(&temp);
+        assert_eq!(runtime.current().0.lookup("a")[0].word, "工");
+
+        let mut snapshot = store.load().unwrap();
+        snapshot.table.delete("a", "工").unwrap();
+        snapshot.table.add("a", "新").unwrap();
+        snapshot.table.set_order("a", vec!["新".into()]).unwrap();
+        store.save(&mut snapshot).unwrap();
+
+        make_poll_due(&runtime);
+        runtime.request_poll();
+        wait_until_idle(&runtime);
+        let (lex, mix) = runtime.current();
+        assert_eq!(lex.lookup("a")[0].word, "新");
+        assert!(mix.is_none());
+        let good = lex;
+
+        fs::write(store.path(), "broken update").unwrap();
+        make_poll_due(&runtime);
+        runtime.request_poll();
+        wait_until_idle(&runtime);
+        let (lex, mix) = runtime.current();
+        assert!(
+            Arc::ptr_eq(&lex, &good),
+            "a failed refresh must leave the last valid snapshot published"
+        );
+        assert!(mix.is_none());
+    }
+
+    #[test]
+    fn warm_mix_failure_leaves_lexicon_and_allows_a_later_attempt() {
+        let temp = Temp::new("mix");
+        let (runtime, _store) = runtime_with_overlay(&temp);
+        let before = runtime.current().0;
+        runtime.warm_mix();
+        wait_until_idle(&runtime);
+        let (lex, mix) = runtime.current();
+        assert!(Arc::ptr_eq(&lex, &before));
+        assert!(mix.is_none());
+        assert!(
+            !runtime
+                .worker
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .mix_pending
+        );
+
+        runtime.warm_mix();
+        wait_until_idle(&runtime);
+        assert!(runtime.current().1.is_none());
+    }
 }

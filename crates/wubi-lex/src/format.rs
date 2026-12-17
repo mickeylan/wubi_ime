@@ -308,11 +308,15 @@ impl Lexicon {
         let start = entry.word_off as usize;
         let end = start + entry.word_len as usize * 2;
         let bytes = &self.raw[start..end];
-        let units: Vec<u16> = bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        String::from_utf16_lossy(&units)
+        let mut word = String::with_capacity(entry.word_len as usize * 3);
+        for decoded in char::decode_utf16(
+            bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]])),
+        ) {
+            word.push(decoded.unwrap_or(char::REPLACEMENT_CHARACTER));
+        }
+        word
     }
 
     /// Decode the code of a record as lowercase ASCII.

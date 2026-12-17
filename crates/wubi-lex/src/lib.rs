@@ -46,5 +46,5 @@ pub use learning::{
     RecordRequest, SortOrder, SourceType, MAX_WORDS,
 };
 pub use lookup::{normalize_code, Candidate, CodeError, NormalizedCode};
-pub use pinyin::{PinyinCandidate, PinyinLexicon};
+pub use pinyin::{PinyinCandidate, PinyinLexicon, PinyinMatch};
 pub use reverse::ReverseIndex;

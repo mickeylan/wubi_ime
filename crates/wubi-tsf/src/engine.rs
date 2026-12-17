@@ -5,9 +5,9 @@ use crate::fullscreen;
 use crate::glossary::GlossStyle;
 use crate::learn_sink;
 use crate::learning_store;
-use crate::lexicon::{dll_dir, lexicon, mix_if_ready, refresh_user_table, warm_mix};
+use crate::lexicon::{dll_dir, lexicon, snapshot, warm_mix};
 use crate::settings_store;
-use crate::state::{lock, SharedState, State};
+use crate::state::{lock, AssociationKey, SharedState, State};
 use crate::status_window::StatusItem;
 use crate::trace::trace;
 use crate::ui_theme;
@@ -239,6 +239,11 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
         st.english_refresh = None;
         st.lexicon = None;
         st.mix = None;
+        st.lexicon_generation = 0;
+        st.association_index = None;
+        st.association_index_key = None;
+        st.association_build = None;
+        st.association_build_key = None;
         st.candidate_window.hide();
         st.candidate_window.destroy();
         st.status_window.destroy();
@@ -364,7 +369,7 @@ impl ITfKeyEventSink_Impl for EventSink_Impl {
             trace!("OnTestKeyDown vk={vk:#x} -> 0 (no lexicon)");
             return Ok(BOOL(0));
         }
-        attach_mix(&mut st);
+        refresh_association_index(&mut st);
         let eaten = would_consume(&st, vk);
         if !eaten && !is_shift(vk) {
             reset_association(&mut st);
@@ -457,7 +462,7 @@ impl ITfKeyEventSink_Impl for EventSink_Impl {
                 st.context = Some(context.clone());
             }
             attach_tables(&mut st);
-            attach_mix(&mut st);
+            refresh_association_index(&mut st);
             let Some(lex) = st.lexicon.clone() else {
                 return Ok(BOOL(0));
             };
@@ -1653,6 +1658,7 @@ fn apply_config(st: &mut State, activating: bool) {
     if !st.association_enabled {
         clear_association(st);
     }
+    refresh_association_index(st);
     if activating {
         st.chinese = !config.default_english;
     }
@@ -1716,17 +1722,24 @@ fn attach_tables(st: &mut State) {
     if st.session.is_composing() {
         return;
     }
-    match refresh_user_table() {
-        Ok(lex) => {
+    match snapshot() {
+        Ok((lex, mix, generation)) => {
             let changed = st
                 .lexicon
                 .as_ref()
                 .is_none_or(|old| !Arc::ptr_eq(old, &lex));
-            st.lexicon = Some(lex.clone());
-            if changed {
-                st.association_index = Some(Arc::new(AssociationIndex::new(&lex, None)));
+            st.lexicon = Some(lex);
+            st.lexicon_generation = generation;
+            let mix_changed = match (&st.mix, &mix) {
+                (None, None) => false,
+                (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
+                _ => true,
+            };
+            if mix_changed {
+                st.session.set_mix(mix.clone());
+                st.mix = mix;
             }
-            if st.association_store.is_none() {
+            if changed && st.association_store.is_none() {
                 if let Some(appdata) = std::env::var_os("APPDATA") {
                     st.association_store = Some(
                         UserTableStore::new(
@@ -1740,7 +1753,7 @@ fn attach_tables(st: &mut State) {
             }
         }
         Err(error) => {
-            trace!("user table refresh -> {error}");
+            trace!("lexicon snapshot -> {error}");
             if st.lexicon.is_none() {
                 st.lexicon = lexicon().ok();
             }
@@ -1748,17 +1761,71 @@ fn attach_tables(st: &mut State) {
     }
 }
 
-fn attach_mix(st: &mut State) {
-    if let Some(mix) = mix_if_ready() {
-        let changed = st.mix.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &mix));
-        if changed {
-            st.session.set_mix(Some(mix.clone()));
-            if let Some(lex) = &st.lexicon {
-                st.association_index =
-                    Some(Arc::new(AssociationIndex::new(lex, Some(&mix.pinyin))));
+fn association_snapshot_key(st: &State) -> Option<AssociationKey> {
+    let lex = st.lexicon.as_ref()?;
+    Some((
+        st.lexicon_generation,
+        Arc::as_ptr(lex) as usize,
+        st.mix.as_ref().map(|mix| Arc::as_ptr(mix) as usize),
+    ))
+}
+
+/// Poll an in-flight association build and start one for the current paired
+/// lexicon snapshot only when associations are enabled. Building is never done
+/// on the key path; the previous index stays available until its replacement
+/// is complete.
+fn refresh_association_index(st: &mut State) {
+    if let Some(receiver) = st.association_build.as_ref() {
+        match receiver.try_recv() {
+            Ok((key, index)) => {
+                st.association_build = None;
+                st.association_build_key = None;
+                if st.association_enabled && association_snapshot_key(st) == Some(key) {
+                    st.association_index = Some(index);
+                    st.association_index_key = Some(key);
+                }
             }
-            st.mix = Some(mix);
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                st.association_build = None;
+                st.association_build_key = None;
+            }
         }
+    }
+    if !st.association_enabled {
+        st.association_index = None;
+        st.association_index_key = None;
+        st.association_build = None;
+        st.association_build_key = None;
+        return;
+    }
+    let Some(key) = association_snapshot_key(st) else {
+        return;
+    };
+    if st.association_index_key == Some(key)
+        || st.association_build_key == Some(key)
+        || st.association_build.is_some()
+    {
+        return;
+    }
+    let lex = st.lexicon.clone().expect("association key requires lexicon");
+    let mix = st.mix.clone();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    st.association_build = Some(receiver);
+    st.association_build_key = Some(key);
+    if let Err(error) = std::thread::Builder::new()
+        .name("wubi-association".into())
+        .spawn(move || {
+            let index = Arc::new(AssociationIndex::new(
+                &lex,
+                mix.as_ref().map(|mix| &mix.pinyin),
+            ));
+            let _ = sender.send((key, index));
+        })
+    {
+        st.association_build = None;
+        st.association_build_key = None;
+        trace!("association build spawn -> {error}");
     }
 }
 
@@ -2091,6 +2158,7 @@ fn commit_learning(
 /// Called only after EndComposition succeeds, so failed/read-only edits neither
 /// learn nor expose document text through association suggestions.
 fn association_commit_success(st: &mut State, word: &str) {
+    refresh_association_index(st);
     let from_association = std::mem::take(&mut st.association_committing);
     if !st.association_enabled || !is_chinese_word(word) {
         reset_association(st);
@@ -2981,6 +3049,55 @@ mod com_object_tests {
         ));
         assert!(st.association_items.is_empty());
         assert_eq!(st.session.buffer(), "a");
+    }
+
+    #[test]
+    fn association_index_builds_off_the_key_path_and_replaces_stale_results() {
+        let first = Arc::new(
+            Lexicon::from_bytes(wubi_lex::build_lexicon(&[
+                ("aa", 1, "中国"),
+                ("ab", 2, "中国人民"),
+            ]))
+            .unwrap(),
+        );
+        let second = Arc::new(
+            Lexicon::from_bytes(wubi_lex::build_lexicon(&[("aa", 1, "甲乙")])).unwrap(),
+        );
+        let mut st = State::new();
+        st.lexicon = Some(first);
+        st.association_enabled = true;
+        refresh_association_index(&mut st);
+        assert!(
+            st.association_index.is_none(),
+            "association construction must not run inline"
+        );
+        assert!(st.association_build.is_some());
+
+        // Replacing the snapshot while the first build is in flight must discard
+        // that result and eventually install an index for the new snapshot.
+        st.lexicon = Some(second);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            refresh_association_index(&mut st);
+            if st.association_index_key == association_snapshot_key(&st)
+                && st.association_index.is_some()
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "background association build did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(st.association_build.is_none());
+
+        st.association_enabled = false;
+        refresh_association_index(&mut st);
+        assert!(st.association_index.is_none());
+        assert!(st.association_index_key.is_none());
+        assert!(st.association_build.is_none());
+        assert!(st.association_build_key.is_none());
     }
 
     #[test]

@@ -33,9 +33,13 @@ impl ReverseIndex {
 
     /// The Wubi code of `word`, if the table contains it.
     pub fn code(&self, word: &str) -> Option<String> {
-        self.codes
-            .get(word)
-            .map(|(code, len, _)| code[..*len as usize].iter().map(|&b| b as char).collect())
+        self.codes.get(word).map(|(code, len, _)| {
+            let mut text = String::with_capacity(*len as usize);
+            for &byte in &code[..*len as usize] {
+                text.push(byte as char);
+            }
+            text
+        })
     }
 
     /// Number of indexed words.

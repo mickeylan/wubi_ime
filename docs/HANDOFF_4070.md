@@ -8,15 +8,15 @@
 
 - 分支：`main`
 - 远端：`git@github.com:mickeylan/wubi_ime.git`
-- 当前 HEAD：`8f2c1be78650992d2e5188307d22ad6c01ea5551`（`Add layered dictionary management and language learning review`，已推送至 `origin/main`）。
-- 工作区包含未提交的双语候选“横排中文 + 选中详情条”增量（`crates/wubi-tsf/src/candidate_window.rs` 及对应文档）；提交前以 `git status -sb` 与 `git diff --stat` 为准。上一提交已包含 P5/P6 增量（三层词典管理、后台词典任务与个人词典删除备份、冲突框中文 IME、语言学习复习/排除应用）。
+- 当前 HEAD：`d697506ba1bf51542aabf929680282373d597013`（`feat: 双语候选改为横排中文与选中详情条`，已推送至 `origin/main`）。
+- 工作区包含未提交的两步核心热路径优化增量：第一步后台化（`crates/wubi-tsf/src/lexicon.rs`、`engine.rs`、`state.rs`），第二步候选池查询热路径优化（`crates/wubi-ime-core/src/lib.rs`、`learning.rs`，`crates/wubi-lex/src/format.rs`、`lib.rs`、`lookup.rs`、`pinyin.rs`、`reverse.rs`）及对应文档；提交前以 `git status -sb` 与 `git diff --stat` 为准。上一提交已包含双语候选“横排中文 + 选中详情条”，再前一提交已包含 P5/P6 增量（三层词典管理、后台词典任务与个人词典删除备份、冲突框中文 IME、语言学习复习/排除应用）。
 - 已验证测试：
 
 ```powershell
 cargo test --workspace --offline -- --test-threads=1
 ```
 
-当前工作区结果：`622 passed, 0 failed, 1 ignored`（`wubi-settings` 71 单元 + 3 品牌 + 8 安装脚本；`wubi-tsf` 89；`wubi-ime-core` 56 + 2；`wubi-lex` 124 + 3 + 1；其余 `wubi-ai`、CLI、学习记录测试均通过）。前一轮新增合成测试覆盖三层优先级/启停回退、配置与路径往返、冲突来源、管理目标操作隔离、权限/磁盘满/版本/许可证错误引导、个人词典删除备份与冲突保护、复习列表过滤/收藏/手动掌握、应用排除规范化、TSF 排除和非文本控件 IME 约束；本轮新增覆盖选中详情条位置与选中项切换、候选格宽度不随英文变化、占位提示与真实英文槽命中、长 CC-CEDICT 释义省略、展开与窄屏边界及 96/144/192 DPI 测量。以上均为离线合成测试，不是真机验收。另执行 `cargo build --release -p wubi-tsf -p wubi-cli -p wubi-settings -p wubi-ai --offline` 成功，仅有既存未使用代码警告；未制作安装包。
+当前工作区结果：`626 passed, 0 failed, 1 ignored`（`wubi-settings` 71 单元 + 3 品牌 + 8 安装脚本；`wubi-tsf` 92；`wubi-ime-core` 56 + 2；`wubi-lex` 125 + 3 + 1；其余 `wubi-ai`、CLI、学习记录测试均通过）。近期新增合成测试覆盖三层优先级/启停回退、配置与路径往返、冲突来源、管理目标操作隔离、权限/磁盘满/版本/许可证错误引导、个人词典删除备份与冲突保护、复习列表过滤/收藏/手动掌握、应用排除规范化、TSF 排除和非文本控件 IME 约束；随后覆盖选中详情条位置与选中项切换、候选格宽度不随英文变化、占位提示与真实英文槽命中、长 CC-CEDICT 释义省略、展开与窄屏边界及 96/144/192 DPI 测量；本轮新增覆盖后台用户码表发布与坏更新保留旧快照、混输加载失败可重试、联想索引非同步构建、替换过期结果与关闭释放，以及借用拼音匹配视图与既有输出/首选读音判定一致。以上均为离线合成测试，不是真机验收。另执行 `cargo build --release -p wubi-tsf -p wubi-cli -p wubi-settings -p wubi-ai --offline` 成功，仅有既存未使用代码警告；未制作安装包。
 
 上一个已提交基线构建的基础安装包（未安装、未写注册表；不包含当前未提交改动）：
 
@@ -34,8 +34,8 @@ SHA-256: a0d7c576ec59d360e95558b01179a4399e1c53a6898097aeec9eac464c44708d
   - `.mldict` v1、TSV/CSV/TXT/Rime/CC-CEDICT 解析、只读映射三层、原子更新/备份/恢复、后台导入和取消。
 - `crates/wubi-lex/src/learning.rs`
   - 本地学习记录、TSV 导出、收藏/掌握状态、`.bak` 恢复、20,000 词上限。
-- `crates/wubi-tsf/src/glossary.rs`、`learn_sink.rs`、`engine.rs`、`settings_store.rs`、`state.rs`
-  - 双语释义查询与显示模式、Ctrl+数字/Ctrl+Shift+数字选择译词、点击译词、默认关闭的学习记录异步写入。
+- `crates/wubi-tsf/src/glossary.rs`、`learn_sink.rs`、`engine.rs`、`settings_store.rs`、`state.rs`、`lexicon.rs`
+  - 双语释义查询与显示模式、Ctrl+数字/Ctrl+Shift+数字选择译词、点击译词、默认关闭的学习记录异步写入；后台词表/混输快照 worker 与异步联想索引（本轮未提交）。
 - `crates/wubi-settings/src/main.rs`
   - 外观页双语开关/路径/模式/选择方式；新增“语言学习”页和“词典管理”页。
 - `crates/wubi-cli/src/main.rs` 与 `crates/wubi-cli/tests/*`
@@ -89,6 +89,8 @@ SHA-256: a0d7c576ec59d360e95558b01179a4399e1c53a6898097aeec9eac464c44708d
 
 - 本提交前的截图会话修复、标注增强、AI 模型管理等已在原提交中；本轮检查仍以当前工作区为准。
 - 尚未真机确认：截图悬浮窗多显示器/DPI、托盘、微信 4.2.1.11 手动复制翻译、截图自动保存和钉图。
+- 本轮核心热路径后台化（未提交、未真机验收）：`lexicon.rs` 使用单个后台 worker 执行用户码表轮询、混输加载/重建，并原子替换配对的 `(Lexicon, Mix)` 快照；按键仅克隆当前快照。`engine.rs` 的联想索引改为按 `(lexicon, mix)` 快照指针异步构建与安装，关闭联想或 `Deactivate` 清理；基础 YAML 首次同步加载仍保留在 `Activate`。
+- 本轮第二步候选池查询热路径优化（未提交、未真机验收）：五笔查询借用去重并直接解码 UTF-16；拼音新增借用/流式匹配、紧凑访问与命中标记、首选读音标志；混输合并缓存排序键、借用去重、延迟到去重后再反查五笔编码，并预热/复用候选向量；学习记录为空时快速返回。本机 release 对照日志显示最宽单字母 `y` 混输会话约 51.8→30–32 ms，五笔 `y` 全量约 8.5→4.9 ms，拼音全量约 16.7→8.5 ms，关闭四码自动上屏的 `shanghai` 序列约 85.2→53.9 ms；这些只是本机离线/合成测量，真实 TSF 延迟和内存峰值仍未验收。第三步启动/内存优化仍需另行评估；路线图 checkbox 均未勾选。
 
 ## 3. 未完成路线图与硬阻塞
 

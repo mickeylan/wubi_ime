@@ -57,6 +57,22 @@ struct Word {
     rank: u32,
     initials_start: u32,
     initials_len: u8,
+    /// Lowest-rank reading of this word; the reading `pinyin_of` returns.
+    preferred: bool,
+}
+
+/// Borrowed match metadata for callers that rank pinyin candidates without
+/// materializing the full reading string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinyinMatch<'a> {
+    pub word: &'a str,
+    pub pinyin: &'a str,
+    pub rank: u32,
+    pub exact: bool,
+    pub initials: &'a str,
+    /// True when the word's preferred reading equals the typed input, i.e.
+    /// `pinyin_of(word) == Some(input)`.
+    pub preferred_reading: bool,
 }
 
 /// One node per syllable prefix, not per full/abbreviated spelling variant.
@@ -77,6 +93,9 @@ pub struct PinyinLexicon {
     /// Indexes into `entries` sorted by `(word, rank)`, for word -> pinyin.
     by_word: Vec<u32>,
     index: Vec<PinyinNode>,
+    /// True when any entry has unknown syllable boundaries and needs the
+    /// legacy full-key prefix scan.
+    legacy: bool,
 }
 
 fn rd_u16(raw: &[u8], off: usize) -> Option<u16> {
@@ -135,6 +154,7 @@ impl PinyinLexicon {
             entries: Vec::new(),
             by_word: Vec::new(),
             index: vec![PinyinNode::default()],
+            legacy: false,
         };
         for (rank, (key, word)) in words.iter().enumerate() {
             let key_start = lex.keys.len();
@@ -177,8 +197,12 @@ impl PinyinLexicon {
                 rank,
                 initials_start: self.initials.len() as u32,
                 initials_len: initials.len() as u8,
+                preferred: false,
             });
             self.initials.push_str(initials);
+            if initials.is_empty() {
+                self.legacy = true;
+            }
             // Unknown fixture boundaries retain full-pinyin prefix lookup only.
             if !initials.is_empty() {
                 let mut node = 0;
@@ -216,6 +240,21 @@ impl PinyinLexicon {
             self.word(a).cmp(self.word(b)).then(a.rank.cmp(&b.rank))
         });
         self.by_word = by_word;
+        let PinyinLexicon { words, entries, by_word, .. } = self;
+        let mut previous: Option<usize> = None;
+        for &entry in by_word.iter() {
+            let idx = entry as usize;
+            let same = previous.is_some_and(|p| {
+                let a = &entries[p];
+                let b = &entries[idx];
+                words[a.word_start as usize..][..a.word_len as usize]
+                    == words[b.word_start as usize..][..b.word_len as usize]
+            });
+            if !same {
+                entries[idx].preferred = true;
+            }
+            previous = Some(idx);
+        }
         let by_rank: HashMap<_, _> = self
             .entries
             .iter()
@@ -282,10 +321,36 @@ impl PinyinLexicon {
     /// file frequency. Each syllable accepts its full spelling or first letter;
     /// the final syllable may also be partially typed. A word is listed once.
     pub fn lookup(&self, input: &str, limit: usize) -> Vec<PinyinCandidate> {
-        self.lookup_with_initials(input, limit)
-            .into_iter()
-            .map(|(c, _)| c)
-            .collect()
+        let mut out = Vec::new();
+        self.visit_matches(input, limit, |m| {
+            out.push(PinyinCandidate {
+                word: m.word.to_string(),
+                pinyin: m.pinyin.to_string(),
+                rank: m.rank,
+                exact: m.exact,
+            });
+        });
+        out
+    }
+
+    /// Borrowed matches for callers that only need words, ranks and readings,
+    /// not owned `PinyinCandidate` strings. Ordering and deduplication match
+    /// [`PinyinLexicon::lookup_with_initials`].
+    pub fn lookup_matches(&self, input: &str, limit: usize) -> Vec<PinyinMatch<'_>> {
+        let mut out = Vec::new();
+        self.visit_matches(input, limit, |m| out.push(m));
+        out
+    }
+
+    /// Visit up to `limit` matches without allocating an intermediate result
+    /// list. Useful when the caller only maps or ranks the matches.
+    pub fn visit_matches<'a>(
+        &'a self,
+        input: &str,
+        limit: usize,
+        visit: impl FnMut(PinyinMatch<'a>),
+    ) {
+        self.each_match(input, limit, visit);
     }
 
     /// Keep the selected reading's initials attached through deduplication.
@@ -295,28 +360,59 @@ impl PinyinLexicon {
         input: &str,
         limit: usize,
     ) -> Vec<(PinyinCandidate, String)> {
+        let mut out = Vec::new();
+        self.visit_matches(input, limit, |m| {
+            out.push((
+                PinyinCandidate {
+                    word: m.word.to_string(),
+                    pinyin: m.pinyin.to_string(),
+                    rank: m.rank,
+                    exact: m.exact,
+                },
+                m.initials.to_string(),
+            ));
+        });
+        out
+    }
+
+    fn each_match<'a>(
+        &'a self,
+        input: &str,
+        limit: usize,
+        mut visit: impl FnMut(PinyinMatch<'a>),
+    ) {
         if input.is_empty() || limit == 0 {
-            return Vec::new();
+            return;
         }
-        let mut seen = HashSet::new();
-        self.matching_entries(input)
-            .into_iter()
-            .filter(|&(i, _)| seen.insert(self.word(&self.entries[i as usize])))
-            .take(limit)
-            .map(|(i, exact)| {
-                let w = &self.entries[i as usize];
-                let start = w.initials_start as usize;
-                (
-                    PinyinCandidate {
-                        word: self.word(w).to_string(),
-                        pinyin: self.key(w).to_string(),
-                        rank: w.rank,
-                        exact,
-                    },
-                    self.initials[start..start + w.initials_len as usize].to_string(),
-                )
-            })
-            .collect()
+        let entries = self.matching_entries(input);
+        let mut seen: HashSet<&str> = HashSet::with_capacity(entries.len().min(limit));
+        for (i, exact) in entries {
+            let w = &self.entries[i as usize];
+            let word = self.word(w);
+            if !seen.insert(word) {
+                continue;
+            }
+            let start = w.initials_start as usize;
+            visit(PinyinMatch {
+                word,
+                pinyin: self.key(w),
+                rank: w.rank,
+                exact,
+                initials: &self.initials[start..start + w.initials_len as usize],
+                preferred_reading: self.preferred_is(w, input),
+            });
+            if seen.len() == limit {
+                break;
+            }
+        }
+    }
+
+    fn preferred_is(&self, entry: &Word, input: &str) -> bool {
+        if entry.preferred {
+            self.key(entry) == input
+        } else {
+            self.pinyin_of(self.word(entry)) == Some(input)
+        }
     }
 
     /// True when full, abbreviated or mixed input can reach an indexed word.
@@ -347,10 +443,12 @@ impl PinyinLexicon {
             let remaining = &input[offset..];
             let first = &remaining[..1];
             // Only edges with this initial are examined, never the word list.
-            for (syllable, &child) in self.index[node].children.range(first.to_string()..) {
-                if !syllable.starts_with(first) {
-                    break;
-                }
+            for (syllable, &child) in self.index[node]
+                .children
+                .iter()
+                .skip_while(|(syllable, _)| syllable.as_str() < first)
+                .take_while(|(syllable, _)| syllable.starts_with(first))
+            {
                 pending.push((child, offset + 1));
                 if syllable.len() > 1 && remaining.starts_with(syllable) {
                     pending.push((child, offset + syllable.len()));
@@ -363,7 +461,11 @@ impl PinyinLexicon {
     }
 
     fn legacy_prefix<'a>(&'a self, input: &'a str) -> impl Iterator<Item = u32> + 'a {
-        let start = self.entries.partition_point(|w| self.key(w) < input);
+        let start = if self.legacy {
+            self.entries.partition_point(|w| self.key(w) < input)
+        } else {
+            self.entries.len()
+        };
         self.entries[start..]
             .iter()
             .enumerate()
@@ -373,15 +475,31 @@ impl PinyinLexicon {
     }
 
     fn matching_entries(&self, input: &str) -> Vec<(u32, bool)> {
-        let mut found = HashMap::<u32, bool>::new();
+        if input.is_empty() || !input.bytes().all(|b| b.is_ascii_lowercase()) {
+            return Vec::new();
+        }
+        // 0 = unseen, 1 = prefix-only, 2 = exact. A dense marker array avoids
+        // hashing every visited entry; it is local to this immutable lookup.
+        let mut state = vec![0u8; self.entries.len()];
+        let mut matched: Vec<u32> = Vec::new();
         let mut pending = self.matching_roots(input);
-        let mut visited = HashSet::new();
+        // Bit 0/1 marks a prefix/exact visit to a node. A dense array avoids
+        // hashing every node visited in this immutable lookup.
+        let mut visited = vec![0u8; self.index.len()];
         while let Some((node, exact)) = pending.pop() {
-            if !visited.insert((node, exact)) {
+            let bit = if exact { 2u8 } else { 1u8 };
+            if visited[node] & bit != 0 {
                 continue;
             }
+            visited[node] |= bit;
             for &entry in &self.index[node].entries {
-                *found.entry(entry).or_default() |= exact;
+                let slot = &mut state[entry as usize];
+                if *slot == 0 {
+                    *slot = if exact { 2 } else { 1 };
+                    matched.push(entry);
+                } else if exact {
+                    *slot = 2;
+                }
             }
             pending.extend(
                 self.index[node]
@@ -391,9 +509,17 @@ impl PinyinLexicon {
             );
         }
         for i in self.legacy_prefix(input) {
-            found.insert(i, self.key(&self.entries[i as usize]) == input);
+            let exact = self.key(&self.entries[i as usize]) == input;
+            let slot = &mut state[i as usize];
+            if *slot == 0 {
+                matched.push(i);
+            }
+            *slot = if exact { 2 } else { 1 };
         }
-        let mut found: Vec<_> = found.into_iter().collect();
+        let mut found: Vec<_> = matched
+            .into_iter()
+            .map(|i| (i, state[i as usize] == 2))
+            .collect();
         found.sort_unstable_by_key(|&(i, exact)| (!exact, self.entries[i as usize].rank));
         found
     }
@@ -459,6 +585,7 @@ fn read_words(
         entries: Vec::new(),
         by_word: Vec::new(),
         index: vec![PinyinNode::default()],
+        legacy: false,
     };
     let mut off = start;
     let mut rank = 0u32;
@@ -615,6 +742,37 @@ mod tests {
         assert_eq!(lex.pinyin_of("工作"), Some("gongzuo"));
         assert_eq!(lex.pinyin_of("工"), None);
         assert_eq!(sample().pinyin_of("共做"), Some("gongzuo"));
+    }
+
+    #[test]
+    fn borrowed_matches_preserve_dedup_order_and_preferred_reading() {
+        let lex = PinyinLexicon::from_words(&[
+            ("de", "的"),
+            ("di", "的"),
+            ("gong", "工"),
+            ("gong", "工"),
+            ("zhong", "重"),
+            ("chong", "重"),
+            ("chong qing", "重庆"),
+        ]);
+        for input in ["de", "di", "d", "gong", "g", "zhong", "chong", "ch", "cq", "x"] {
+            let owned = lex.lookup_with_initials(input, usize::MAX);
+            let borrowed = lex.lookup_matches(input, usize::MAX);
+            assert_eq!(borrowed.len(), owned.len(), "{input}");
+            for (m, (candidate, initials)) in borrowed.iter().zip(&owned) {
+                assert_eq!(m.word, candidate.word);
+                assert_eq!(m.pinyin, candidate.pinyin);
+                assert_eq!(m.rank, candidate.rank);
+                assert_eq!(m.exact, candidate.exact);
+                assert_eq!(m.initials, initials);
+                assert_eq!(
+                    m.preferred_reading,
+                    lex.pinyin_of(&candidate.word) == Some(input),
+                    "{input} / {}",
+                    candidate.word
+                );
+            }
+        }
     }
 
     #[test]

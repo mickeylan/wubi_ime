@@ -74,6 +74,9 @@ impl Learning {
 
     /// Commits recorded for `word`.
     pub fn count(&self, word: &str) -> u32 {
+        if self.counts.is_empty() {
+            return 0;
+        }
         self.counts.get(word).copied().unwrap_or(0)
     }
 
@@ -93,7 +96,7 @@ impl Learning {
     /// Recall phrases by initials: exact keys first, then frequency, with
     /// deterministic lexical tie-breaking. The base Wubi table is untouched.
     pub fn phrases(&self, input: &str) -> Vec<(&str, &str, u32)> {
-        if input.is_empty() {
+        if input.is_empty() || self.phrases.is_empty() {
             return Vec::new();
         }
         let mut found: Vec<_> = self

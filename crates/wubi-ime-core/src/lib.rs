@@ -384,13 +384,16 @@ impl Session {
                 (c, String::new(), source)
             }).collect(),
         };
+        let len = list.len();
         self.candidates.clear();
+        self.candidates.reserve(len);
         self.candidate_initials.clear();
+        self.candidate_initials.reserve(len);
         self.candidate_english.clear();
+        self.candidate_english.resize(len, false);
         for (candidate, initials, _) in list {
             self.candidates.push(candidate);
             self.candidate_initials.push(initials);
-            self.candidate_english.push(false);
         }
         self.add_english_candidates();
         // A new query starts on page one; no candidate is lost to a UI limit.
@@ -438,35 +441,35 @@ impl Session {
     /// Rank the full pool before paging. Source and actual reading travel together.
     /// Stable sorts preserve Wubi code-table order under every ranking policy.
     fn mixed(&self, wubi: Vec<Candidate>, mix: &Mix) -> Vec<(Candidate, String, CandidateSource)> {
-        let (wubi_exact, wubi_prefix): (Vec<_>, Vec<_>) = wubi
-            .into_iter()
-            .map(|c| (c, String::new()))
-            .partition(|(c, _)| c.exact);
+        let (wubi_exact, wubi_prefix): (Vec<_>, Vec<_>) = wubi.into_iter().partition(|c| c.exact);
         // Rank and deduplicate before paging, including words beyond the
         // former fixed pool. Carry the actual reading, not a reverse guess.
-        let pinyin: Vec<(Candidate, String)> = mix
-            .pinyin
-            .lookup_with_initials(&self.buffer, usize::MAX)
-            .into_iter()
-            .map(|(p, initials)| {
-                (
-                    Candidate {
-                        code: if self.settings.candidate_encoding {
-                            mix.codes.code(&p.word).unwrap_or_default()
-                        } else {
-                            String::new()
-                        },
-                        word: p.word,
-                        weight: p.rank,
-                        exact: p.exact,
-                        pinyin: true,
-                    },
-                    initials,
-                )
-            })
-            .collect();
-        let (pinyin_exact, pinyin_prefix): (Vec<_>, Vec<_>) =
-            pinyin.into_iter().partition(|(c, _)| c.exact);
+        let mut pinyin_exact = Vec::new();
+        let mut pinyin_prefix = Vec::new();
+        mix.pinyin.visit_matches(&self.buffer, usize::MAX, |m| {
+            let candidate = Candidate {
+                code: String::new(),
+                word: m.word.to_owned(),
+                weight: m.rank,
+                exact: m.exact,
+                pinyin: true,
+            };
+            let initials = m.initials.to_owned();
+            if m.exact {
+                let source = if self.learning.count(m.word) > 0 {
+                    CandidateSource::LearnedPinyin
+                } else if m.preferred_reading {
+                    CandidateSource::FullPinyin
+                } else if !m.initials.is_empty() && m.initials == self.buffer {
+                    CandidateSource::Initials
+                } else {
+                    CandidateSource::MixedPinyin
+                };
+                pinyin_exact.push((candidate, initials, source));
+            } else {
+                pinyin_prefix.push((candidate, initials, CandidateSource::PinyinPrefix));
+            }
+        });
         let (user_exact, user_prefix): (Vec<_>, Vec<_>) = self
             .learning
             .phrases(&self.buffer)
@@ -474,11 +477,7 @@ impl Session {
             .map(|(initials, word, _)| {
                 (
                     Candidate {
-                        code: if self.settings.candidate_encoding {
-                            mix.codes.code(word).unwrap_or_default()
-                        } else {
-                            String::new()
-                        },
+                        code: String::new(),
                         word: word.to_string(),
                         weight: 0,
                         exact: initials == self.buffer,
@@ -488,28 +487,18 @@ impl Session {
                 )
             })
             .partition(|(c, _)| c.exact);
+        let mut list = Vec::with_capacity(
+            wubi_exact.len() + wubi_prefix.len() + pinyin_exact.len() + pinyin_prefix.len()
+                + user_exact.len() + user_prefix.len(),
+        );
+        list.extend(wubi_exact.into_iter().map(|c| (c, String::new(), CandidateSource::WubiExact)));
+        list.extend(wubi_prefix.into_iter().map(|c| (c, String::new(), CandidateSource::WubiPrefix)));
+        list.extend(user_exact.into_iter().map(|(c, i)| (c, i, CandidateSource::LearnedPinyin)));
+        list.extend(pinyin_exact);
+        list.extend(user_prefix.into_iter().map(|(c, i)| (c, i, CandidateSource::PinyinPrefix)));
+        list.extend(pinyin_prefix);
         // One stable sort below preserves the lexicon order for ties.
-        let wubi = wubi_exact.into_iter().map(|(c, i)| (c, i, CandidateSource::WubiExact))
-            .chain(wubi_prefix.into_iter().map(|(c, i)| (c, i, CandidateSource::WubiPrefix)));
-        let pinyin = pinyin_exact.into_iter().map(|(c, i)| {
-            let source = if self.learning.count(&c.word) > 0 {
-                CandidateSource::LearnedPinyin
-            } else if mix.pinyin.pinyin_of(&c.word) == Some(self.buffer.as_str()) {
-                CandidateSource::FullPinyin
-            } else if !i.is_empty() && i == self.buffer {
-                CandidateSource::Initials
-            } else {
-                CandidateSource::MixedPinyin
-            };
-            (c, i, source)
-        });
-        let mut list: Vec<_> = wubi
-            .chain(user_exact.into_iter().map(|(c, i)| (c, i, CandidateSource::LearnedPinyin)))
-            .chain(pinyin)
-            .chain(user_prefix.into_iter().chain(pinyin_prefix)
-                .map(|(c, i)| (c, i, CandidateSource::PinyinPrefix)))
-            .collect();
-        list.sort_by_key(|(c, _, source)| {
+        list.sort_by_cached_key(|(c, _, source)| {
             let rank = *source as u8;
             let count = if c.pinyin { self.learning.count(&c.word) } else { 0 };
             match self.settings.candidate_order {
@@ -518,9 +507,17 @@ impl Session {
                 CandidateOrder::Frequency => (u32::MAX - count, rank, Reverse(0)),
             }
         });
-        let mut seen = HashSet::new();
         if self.settings.dedup_candidates {
-            list.retain(|(c, _, _)| seen.insert(c.word.clone()));
+            let keep: Vec<bool> = {
+                let mut seen: HashSet<&str> = HashSet::with_capacity(list.len());
+                list.iter().map(|(c, _, _)| seen.insert(c.word.as_str())).collect()
+            };
+            let mut index = 0;
+            list.retain(|_| {
+                let keep_item = keep[index];
+                index += 1;
+                keep_item
+            });
         }
         // Reserve one first-page slot for pinyin only when Wubi *prefixes*
         // would fill it. Exact Wubi candidates never lose their priority.
@@ -534,6 +531,15 @@ impl Session {
                 if index >= size {
                     let candidate = list.remove(index);
                     list.insert(size - 1, candidate);
+                }
+            }
+        }
+        // Only surviving pinyin rows need their reverse Wubi code. Computing
+        // it after ranking/dedup avoids lookups for words that were dropped.
+        if self.settings.candidate_encoding {
+            for (candidate, _, _) in &mut list {
+                if candidate.pinyin {
+                    candidate.code = mix.codes.code(&candidate.word).unwrap_or_default();
                 }
             }
         }
