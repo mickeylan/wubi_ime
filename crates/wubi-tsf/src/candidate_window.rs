@@ -41,11 +41,6 @@ fn px(value: i32, dpi: u32) -> i32 {
     (value * dpi.clamp(96, 768) as i32 + 48) / 96
 }
 
-/// Space between a candidate label and its per-item annotation. It is also
-/// used to place the separating hairline, so both come from one number.
-fn annotation_gap(dpi: u32) -> i32 {
-    px(8, dpi).max(2)
-}
 const BORDER: i32 = 1;
 /// Rounded corner radius of the popup and of the selected-candidate pill.
 const CORNER: i32 = 6;
@@ -55,7 +50,7 @@ pub const EXPANDED_LIMIT: usize = 36;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CandidateAction {
     Select(usize),
-    /// The translation slot of a candidate; commits its English text.
+    /// The selected candidate's painted translation slot; commits its English.
     Gloss(usize),
     Page(i32),
     Emoji,
@@ -65,16 +60,26 @@ pub enum CandidateAction {
 // TSF COM state is apartment-bound, just like the status-window handler.
 type Handler = Arc<dyn Fn(u64, CandidateAction)>;
 
+const NO_GLOSS: &str = "无英文释义";
+
 #[derive(Default)]
 struct Layout {
     width: i32,
     height: i32,
     header: RECT,
+    /// One single-line cell per candidate: its number and candidate word.
     items: Vec<RECT>,
-    /// Annotation text slot for each item; `None` when the item has none or
-    /// the work area is too narrow to keep the label readable.
-    details: Vec<Option<RECT>>,
     buttons: Vec<(RECT, CandidateAction)>,
+    /// Footer strip below the candidate row for the selected candidate's
+    /// translation. It is `None` when no candidate has an annotation.
+    detail_bar: Option<RECT>,
+    detail_word: Option<RECT>,
+    detail_sep: Option<RECT>,
+    detail_note: Option<RECT>,
+    detail_selected: Option<usize>,
+    /// Only a real annotation slot commits a translation; the placeholder
+    /// shown for an unannotated selection stays a plain candidate click.
+    detail_gloss: Option<usize>,
 }
 
 fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
@@ -97,18 +102,23 @@ impl Layout {
             .find(|(rc, _)| contains(rc, x, y))
             .map(|(_, a)| *a)
             .or_else(|| {
-                // Only a slot that was actually painted can commit a
-                // translation; a narrow layout without slots keeps selecting
-                // the Chinese candidate everywhere.
-                self.details
-                    .iter()
-                    .position(|slot| slot.is_some_and(|rc| contains(&rc, x, y)))
-                    .map(CandidateAction::Gloss)
+                // Only a slot that was actually painted with a real annotation
+                // can commit a translation.
+                let index = self.detail_gloss?;
+                self.detail_note
+                    .filter(|rc| contains(rc, x, y))
+                    .map(|_| CandidateAction::Gloss(index))
             })
             .or_else(|| {
                 self.items
                     .iter()
                     .position(|rc| contains(rc, x, y))
+                    .map(CandidateAction::Select)
+            })
+            .or_else(|| {
+                self.detail_bar
+                    .filter(|rc| contains(rc, x, y))
+                    .and_then(|_| self.detail_selected)
                     .map(CandidateAction::Select)
             })
     }
@@ -125,6 +135,10 @@ fn annotations_for(items: usize, annotations: Vec<String>) -> Vec<String> {
     }
 }
 
+fn split_label(item: &str) -> (&str, &str) {
+    item.split_once(". ").unwrap_or(("", item))
+}
+
 /// Geometry uses measured pixel widths, not character counts. Collapsed mode
 /// keeps every keyboard-page candidate on one row; long text is ellipsized.
 /// This pure-width entry point remains the reference used by the layout tests.
@@ -137,41 +151,71 @@ fn layout(
     max_height: i32,
     expanded: bool,
 ) -> Layout {
-    let cells: Vec<(i32, i32)> = widths.iter().map(|width| (*width, 0)).collect();
-    layout_annotated(
-        code_width, &cells, row, max_width, max_height, expanded, 0, 0,
-    )
+    layout_with_detail(code_width, widths, row, None, max_width, max_height, expanded)
 }
 
-/// Same geometry with one measured annotation width per item. The cell width
-/// already includes the annotation, so the popup grows to reserve it; the
-/// returned `details` rects are the exact paint slots, which keeps hit testing
-/// and painting aligned. `inset`/`gap` are physical pixels supplied by the
-/// measured caller; zero disables annotation slots entirely.
-fn layout_annotated(
-    code_width: i32,
-    cells: &[(i32, i32)],
+#[derive(Clone, Copy, Debug)]
+struct DetailSpec {
+    selected: usize,
     row: i32,
+    inset: i32,
+    word_width: i32,
+    sep_width: i32,
+    note_width: i32,
+    desired_note_width: i32,
+    gloss: bool,
+}
+
+/// Single-line candidate geometry plus an optional fixed-height detail strip
+/// for the selected candidate. Candidate widths are independent of annotation
+/// length; only the popup width may grow (up to `max_width`) so the footer has
+/// room to show the selected English gloss. The footer is placed below every
+/// candidate row, adds its height once, and never competes with a candidate
+/// label for horizontal space.
+fn layout_with_detail(
+    code_width: i32,
+    widths: &[i32],
+    row: i32,
+    detail: Option<DetailSpec>,
     max_width: i32,
     max_height: i32,
     expanded: bool,
-    inset: i32,
-    gap: i32,
 ) -> Layout {
     let row = row.min((max_height - 2).max(1));
+    // Reserve room for the footer without dropping the first candidate row.
+    let max_detail_row = (max_height - 2 - row - if expanded { row } else { 0 }).max(0);
+    let detail_row = detail.map(|d| d.row.max(0).min(max_detail_row)).unwrap_or(0);
+    let detail = detail.filter(|_| detail_row > 0).map(|d| DetailSpec {
+        row: detail_row,
+        ..d
+    });
     // Only compress controls on exceptionally narrow work areas; reserve
     // positive hit widths for the header and every collapsed-page candidate.
-    let slots = 4 + if expanded { 1 } else { cells.len() as i32 + 1 };
+    let slots = 4 + if expanded { 1 } else { widths.len() as i32 + 1 };
     let button = row.min(((max_width - 2) / slots).max(1));
     let controls = button * 4;
-    let natural = code_width + cells.iter().map(|(width, _)| *width).sum::<i32>() + controls + 2;
+    let natural = code_width + widths.iter().sum::<i32>() + controls + 2;
+    let detail_desired = detail
+        .map(|d| {
+            d.word_width.max(0)
+                + if d.note_width > 0 {
+                    d.sep_width.max(0) + d.desired_note_width.max(0)
+                } else {
+                    0
+                }
+                + 2 * d.inset.max(0)
+                + 2
+        })
+        .unwrap_or(0);
     let width = if expanded {
         natural.clamp(420, 1000)
     } else {
         natural.max(180)
-    }
-    .min(max_width)
-    .max(2);
+    };
+    let width = width
+        .max(detail_desired.min(max_width))
+        .min(max_width)
+        .max(2);
     let content_right = width - BORDER;
     let button_left = content_right - controls;
     let header_width = code_width.min(if expanded || natural <= width {
@@ -200,35 +244,73 @@ fn layout_annotated(
     let mut x = if expanded { 1 } else { 1 + header_width };
     let mut y = if expanded { row + 1 } else { 1 };
     let right = if expanded { content_right } else { button_left };
-    let rows = ((max_height - 2) / row).clamp(1, 7);
-    for (i, &(desired, detail_width)) in cells.iter().enumerate() {
+    let max_rows = if expanded {
+        let available_bottom = max_height - BORDER - detail_row;
+        (((available_bottom - (row + 1)).max(0)) / row.max(1))
+            .max(1)
+            .min(6)
+    } else {
+        1
+    };
+    let mut current_row = 0;
+    let mut item_bottom = row + 1;
+    for (i, &desired) in widths.iter().enumerate() {
         let width = if expanded {
             desired.min(right - 1)
         } else if natural <= out.width {
             desired
         } else {
-            desired.min((right - x) / (cells.len() - i) as i32)
+            desired.min((right - x) / (widths.len() - i) as i32)
         };
         if expanded && x > 1 && x + width > right {
+            if current_row + 1 >= max_rows {
+                break;
+            }
             x = 1;
             y += row;
+            current_row += 1;
         }
-        if y + row + BORDER > (rows * row + 2).min(max_height) {
+        if expanded && y + row + BORDER > max_height - detail_row {
             break;
         }
         let item = rect(x, y, x + width, y + row);
         out.items.push(item);
-        // The label keeps priority: an annotation is only carved out when at
-        // least one row-height of label still fits beside it. When it does
-        // not fit it is omitted from paint, never moved to another item.
-        let inner = width - 2 * inset;
-        let shown = detail_width.min((inner - gap - row).max(0));
-        out.details.push(
-            (detail_width > 0 && shown > 0 && inner > 0)
-                .then(|| rect(item.right - inset - shown, y, item.right - inset, y + row)),
-        );
+        item_bottom = item_bottom.max(item.bottom);
+        out.height = out.height.max(item.bottom + BORDER);
         x += width;
-        out.height = out.height.max(y + row + 1);
+    }
+    if let Some(d) = detail {
+        let top = item_bottom;
+        let bar = rect(BORDER, top, width - BORDER, top + d.row);
+        let text_top = top + BORDER;
+        let text_bottom = top + d.row;
+        let left = bar.left + d.inset;
+        let right_limit = bar.right - d.inset;
+        let inner = (right_limit - left).max(0);
+        let word_width = d.word_width.max(0).min(inner);
+        let word = rect(left, text_top, left + word_width, text_bottom);
+        out.detail_bar = Some(bar);
+        out.detail_word = Some(word);
+        out.detail_selected = Some(d.selected);
+        let sep = d.sep_width.max(0);
+        let note_available = (right_limit - (word.right + sep)).max(0);
+        let shown = d.note_width.max(0).min(note_available);
+        let min_note = (d.inset * 2).max(1);
+        if d.note_width > 0 && shown >= min_note {
+            let sep_rc = rect(word.right, text_top, word.right + sep, text_bottom);
+            let note_rc = rect(
+                word.right + sep,
+                text_top,
+                word.right + sep + shown,
+                text_bottom,
+            );
+            out.detail_sep = Some(sep_rc);
+            out.detail_note = Some(note_rc);
+            if d.gloss {
+                out.detail_gloss = Some(d.selected);
+            }
+        }
+        out.height = top + d.row + BORDER;
     }
     out
 }
@@ -468,7 +550,11 @@ unsafe fn text(hdc: HDC, value: &str, mut rc: RECT, color: u32, centered: bool) 
 }
 
 // Use the same enlarged system font for layout and drawing.
-unsafe fn select_candidate_font(hdc: HDC, dpi: u32) -> (HGDIOBJ, Option<HGDIOBJ>) {
+unsafe fn select_scaled_font(
+    hdc: HDC,
+    dpi: u32,
+    logical_height: fn(i32) -> i32,
+) -> (HGDIOBJ, Option<HGDIOBJ>) {
     use windows::Win32::Graphics::Gdi::{CreateFontIndirectW, GetObjectW, LOGFONTW};
     let stock = GetStockObject(DEFAULT_GUI_FONT);
     let mut desc = LOGFONTW::default();
@@ -476,7 +562,7 @@ unsafe fn select_candidate_font(hdc: HDC, dpi: u32) -> (HGDIOBJ, Option<HGDIOBJ>
     if GetObjectW(stock, size, Some((&mut desc as *mut LOGFONTW).cast())) == size {
         // DEFAULT_GUI_FONT is a legacy, non-scaling stock font. Always
         // start from its original metrics, never from a previous frame.
-        let height = px(desc.lfHeight.abs() + 2, dpi);
+        let height = px(logical_height(desc.lfHeight.abs()), dpi);
         desc.lfHeight = if desc.lfHeight < 0 { -height } else { height };
         let font = CreateFontIndirectW(&desc);
         if !font.is_invalid() {
@@ -485,6 +571,16 @@ unsafe fn select_candidate_font(hdc: HDC, dpi: u32) -> (HGDIOBJ, Option<HGDIOBJ>
         }
     }
     (SelectObject(hdc, stock), None)
+}
+
+unsafe fn select_candidate_font(hdc: HDC, dpi: u32) -> (HGDIOBJ, Option<HGDIOBJ>) {
+    select_scaled_font(hdc, dpi, |base| base + 2)
+}
+
+/// The selected detail bar is deliberately smaller than the candidate word
+/// while still scaling with the popup's DPI.
+unsafe fn select_annotation_font(hdc: HDC, dpi: u32) -> (HGDIOBJ, Option<HGDIOBJ>) {
+    select_scaled_font(hdc, dpi, |base| ((base * 5) / 6).max(8))
 }
 
 unsafe fn restore_font(hdc: HDC, (old, owned): (HGDIOBJ, Option<HGDIOBJ>)) {
@@ -499,9 +595,11 @@ unsafe fn restore_font(hdc: HDC, (old, owned): (HGDIOBJ, Option<HGDIOBJ>)) {
 unsafe fn paint_frame(hdc: HDC, rc: RECT, ui: &CandUi) {
     let p: &Palette = ui_theme::palette_for(ui.dark);
     fill(hdc, &rc, p.surface.colorref());
+    if let Some(bar) = ui.layout.detail_bar {
+        fill(hdc, &bar, p.surface_alt.colorref());
+    }
     let old_font = select_candidate_font(hdc, ui.dpi);
     let inset = px(5, ui.dpi);
-    let gap = annotation_gap(ui.dpi);
     let _ = SetBkMode(hdc, TRANSPARENT);
     // The code header gets a pale jade pill, so the pinyin reading stays
     // legible without competing with the selected candidate.
@@ -512,7 +610,7 @@ unsafe fn paint_frame(hdc: HDC, rc: RECT, ui: &CandUi) {
         header.left += inset;
         text(hdc, &ui.code, header, p.accent_text.colorref(), false);
     }
-    for (index, rc) in ui.layout.items.iter().enumerate() {
+    for (index, item) in ui.layout.items.iter().enumerate() {
         let selected = index == ui.selected;
         let hovered = ui.hover == Some(CandidateAction::Select(index));
         // The first candidate is highlighted by selection, never by hover, so
@@ -520,7 +618,7 @@ unsafe fn paint_frame(hdc: HDC, rc: RECT, ui: &CandUi) {
         let label = if selected {
             pill(
                 hdc,
-                rect(rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1),
+                rect(item.left + 1, item.top + 1, item.right - 1, item.bottom - 1),
                 4,
                 p.accent_soft.colorref(),
             );
@@ -529,7 +627,7 @@ unsafe fn paint_frame(hdc: HDC, rc: RECT, ui: &CandUi) {
             if hovered {
                 pill(
                     hdc,
-                    rect(rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1),
+                    rect(item.left + 1, item.top + 1, item.right - 1, item.bottom - 1),
                     4,
                     p.surface_alt.colorref(),
                 );
@@ -539,47 +637,32 @@ unsafe fn paint_frame(hdc: HDC, rc: RECT, ui: &CandUi) {
         if ui.group_starts.get(index) == Some(&true) {
             fill(
                 hdc,
-                &rect(rc.left, rc.top + 5, rc.left + 1, rc.bottom - 5),
+                &rect(item.left, item.top + 5, item.left + 1, item.bottom - 5),
                 p.border.colorref(),
             );
         }
         // Labels originate in the engine. Splitting only affects paint;
         // selection always uses the layout's numeric offset, never text.
-        let (number, word) = ui.items[index]
-            .split_once(". ")
-            .unwrap_or(("", &ui.items[index]));
-        let detail = ui.layout.details.get(index).copied().flatten();
-        // With an annotation the label is clipped before its slot, so the two
-        // texts can never overlap even when both are ellipsized.
-        let main_right = detail.map_or(rc.right - inset, |slot| {
-            (slot.left - gap).max(rc.left + inset)
-        });
+        let (number, word) = split_label(&ui.items[index]);
+        let main_right = item.right - inset;
         let number_width = measure(hdc, &format!("{number}. ")).cx;
-        let number_right = (rc.left + inset + number_width)
+        let number_right = (item.left + inset + number_width)
             .min(main_right)
-            .max(rc.left + inset);
+            .max(item.left + inset);
         text(
             hdc,
             &format!("{number}."),
-            rect(rc.left + inset, rc.top, number_right, rc.bottom),
+            rect(item.left + inset, item.top, number_right, item.bottom),
             label.0,
             false,
         );
         text(
             hdc,
             word,
-            rect(number_right, rc.top, main_right, rc.bottom),
+            rect(number_right, item.top, main_right, item.bottom),
             label.1,
             false,
         );
-        if let (Some(slot), Some(note)) = (detail, ui.annotations.get(index)) {
-            // A hairline plus a muted tone keeps the translation visually
-            // separate from the candidate word in every selection state.
-            let x = (slot.left - gap / 2).max(rc.left + inset);
-            let v = px(5, ui.dpi);
-            fill(hdc, &rect(x, slot.top + v, x + 1, slot.bottom - v), label.0);
-            text(hdc, note, slot, p.text_muted.colorref(), false);
-        }
     }
     for (index, (rc, action)) in ui.layout.buttons.iter().enumerate() {
         let hovered = ui.hover == Some(*action);
@@ -605,13 +688,41 @@ unsafe fn paint_frame(hdc: HDC, rc: RECT, ui: &CandUi) {
         };
         text(hdc, glyph, *rc, color, true);
     }
+    restore_font(hdc, old_font);
+    if let Some(bar) = ui.layout.detail_bar {
+        let old_note = select_annotation_font(hdc, ui.dpi);
+        fill(
+            hdc,
+            &rect(bar.left + inset, bar.top, bar.right - inset, bar.top + BORDER),
+            p.border.colorref(),
+        );
+        let selected = ui.layout.detail_selected.unwrap_or(ui.selected);
+        if let Some(word_rect) = ui.layout.detail_word {
+            let word = ui
+                .items
+                .get(selected)
+                .map(|item| split_label(item).1)
+                .unwrap_or("");
+            text(hdc, word, word_rect, p.accent_text.colorref(), false);
+        }
+        if let (Some(sep_rect), Some(note_rect)) = (ui.layout.detail_sep, ui.layout.detail_note) {
+            text(hdc, "·", sep_rect, p.text_muted.colorref(), true);
+            let note = ui
+                .annotations
+                .get(selected)
+                .map(String::as_str)
+                .filter(|note| !note.is_empty())
+                .unwrap_or(NO_GLOSS);
+            text(hdc, note, note_rect, p.text_muted.colorref(), false);
+        }
+        restore_font(hdc, old_note);
+    }
     outline(
         hdc,
         rect(rc.left, rc.top, rc.right, rc.bottom),
         CORNER,
         p.border_strong.colorref(),
     );
-    restore_font(hdc, old_font);
 }
 
 /// Double-buffered paint: compose off screen, then copy only the invalidated
@@ -867,41 +978,62 @@ impl Drop for CandidateWindow {
 }
 
 unsafe fn measure_popup(hdc: HDC, ui: &CandUi, dpi: u32, bounds: (i32, i32)) -> Layout {
-    let old = select_candidate_font(hdc, dpi);
+    let candidate_font = select_candidate_font(hdc, dpi);
     let row = (measure(hdc, "候选Ag").cy + px(12, dpi)).max(px(28, dpi));
-    let width = |s: &str| measure(hdc, s).cx + px(16, dpi);
-    let inset = px(5, dpi);
-    let gap = annotation_gap(dpi);
+    let code_width = measure(hdc, &ui.code).cx + px(16, dpi);
     let pad = px(16, dpi);
-    let cells: Vec<(i32, i32)> = ui
+    // Candidate cells depend only on the Chinese labels. Annotation length
+    // must not change candidate widths or squeeze labels out of the top row.
+    let widths: Vec<i32> = ui
         .items
         .iter()
-        .enumerate()
-        .map(|(index, item)| {
-            let main = measure(hdc, item).cx;
-            match ui.annotations.get(index).filter(|note| !note.is_empty()) {
-                // Reserve room for the annotation plus its separator gap so
-                // the collapsed row grows instead of truncating either side.
-                Some(note) => {
-                    let detail = measure(hdc, note).cx;
-                    (main + pad + gap + detail, detail)
-                }
-                None => (main + pad, 0),
-            }
-        })
+        .map(|item| measure(hdc, item).cx + pad)
         .collect();
-    let result = layout_annotated(
-        width(&ui.code),
-        &cells,
+    let has_any_note = ui.annotations.iter().any(|note| !note.is_empty());
+    let detail = if has_any_note {
+        restore_font(hdc, candidate_font);
+        let note_font = select_annotation_font(hdc, dpi);
+        let detail_row = (measure(hdc, "Ag").cy + px(6, dpi)).max(px(20, dpi));
+        let inset = px(5, dpi);
+        let sep_width = measure(hdc, " · ").cx;
+        let selected = ui.selected.min(ui.items.len().saturating_sub(1));
+        let word = ui
+            .items
+            .get(selected)
+            .map(|item| split_label(item).1)
+            .unwrap_or("");
+        let word_width = measure(hdc, word).cx;
+        let note = ui
+            .annotations
+            .get(selected)
+            .map(String::as_str)
+            .filter(|note| !note.is_empty());
+        let note_width = measure(hdc, note.unwrap_or(NO_GLOSS)).cx;
+        let desired_note_width = note_width.min(px(360, dpi));
+        restore_font(hdc, note_font);
+        Some(DetailSpec {
+            selected,
+            row: detail_row,
+            inset,
+            word_width,
+            sep_width,
+            note_width,
+            desired_note_width,
+            gloss: note.is_some(),
+        })
+    } else {
+        restore_font(hdc, candidate_font);
+        None
+    };
+    layout_with_detail(
+        code_width,
+        &widths,
         row,
+        detail,
         bounds.0,
         bounds.1,
         ui.expanded,
-        inset,
-        gap,
-    );
-    restore_font(hdc, old);
-    result
+    )
 }
 
 unsafe fn reflow(hwnd: HWND, state: &Mutex<CandUi>) {
@@ -1214,10 +1346,27 @@ mod tests {
         );
     }
 
+    fn test_detail(selected: usize, word_width: i32, note_width: i32) -> DetailSpec {
+        DetailSpec {
+            selected,
+            row: 20,
+            inset: 5,
+            word_width,
+            sep_width: 10,
+            note_width,
+            desired_note_width: note_width,
+            gloss: true,
+        }
+    }
+
+    fn center(rc: RECT) -> (i32, i32) {
+        ((rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2)
+    }
+
     #[test]
-    fn annotations_reserve_measured_width_and_one_slot_per_item() {
+    fn selected_annotation_uses_a_smaller_detail_bar_instead_of_widening_cells() {
         let items = vec!["1. 工作".to_string(), "2. 工伤".to_string()];
-        let (plain, noted) = unsafe {
+        let (plain, noted, second) = unsafe {
             let hdc = GetDC(None);
             let plain = CandUi {
                 code: "gong".into(),
@@ -1227,7 +1376,192 @@ mod tests {
             let noted = CandUi {
                 code: "gong".into(),
                 items: items.clone(),
+                annotations: vec!["a longer English definition".into(), "injury".into()],
+                selected: 0,
+                ..CandUi::default()
+            };
+            let second = CandUi {
+                code: "gong".into(),
+                items: items.clone(),
                 annotations: vec!["work".into(), "injury".into()],
+                selected: 1,
+                ..CandUi::default()
+            };
+            let frames = (
+                measure_popup(hdc, &plain, 96, (1920, 1040)),
+                measure_popup(hdc, &noted, 96, (1920, 1040)),
+                measure_popup(hdc, &second, 96, (1920, 1040)),
+            );
+            ReleaseDC(None, hdc);
+            frames
+        };
+        assert_eq!(plain.detail_bar, None);
+        assert!(noted.detail_bar.is_some());
+        // Annotation length never changes candidate widths: all candidates stay
+        // on the same single-line horizontal row.
+        assert_eq!(noted.items, plain.items);
+        assert_eq!(second.items, plain.items);
+        assert_eq!(noted.items[0].bottom - noted.items[0].top, plain.items[0].bottom - plain.items[0].top);
+        // One fixed footer adds height once and sits under the whole row.
+        let bar = noted.detail_bar.unwrap();
+        assert_eq!(bar.top, noted.items[0].bottom);
+        assert_eq!(noted.height, bar.bottom + 1);
+        assert!(noted.height > plain.height);
+        assert!(bar.bottom - bar.top - 1 < noted.items[0].bottom - noted.items[0].top);
+        assert_eq!(bar.left, 1);
+        assert_eq!(bar.right, noted.width - 1);
+        let word = noted.detail_word.expect("selected word in footer");
+        let sep = noted.detail_sep.expect("separator in footer");
+        let note = noted.detail_note.expect("selected annotation in footer");
+        assert!(word.top >= bar.top && word.bottom <= bar.bottom);
+        assert!(note.top >= bar.top && note.bottom <= bar.bottom);
+        assert_eq!(sep.left, word.right);
+        assert_eq!(note.left, sep.right);
+        assert!(sep.right > sep.left);
+        assert!(note.right <= bar.right - 5);
+        assert_eq!(noted.detail_gloss, Some(0));
+        assert_eq!(noted.detail_selected, Some(0));
+        assert_eq!(
+            noted.hit(note.left + 1, note.top + 1),
+            Some(CandidateAction::Gloss(0))
+        );
+        assert_eq!(
+            noted.hit(noted.items[1].left + 1, noted.items[1].top + 1),
+            Some(CandidateAction::Select(1))
+        );
+        assert_eq!(
+            noted.hit(bar.left + 1, bar.top + 3),
+            Some(CandidateAction::Select(0))
+        );
+        // Moving the selection swaps the footer target without touching the
+        // horizontal candidate row.
+        assert_eq!(second.detail_gloss, Some(1));
+        let second_note = second.detail_note.unwrap();
+        let second_word = second.detail_word.unwrap();
+        let second_sep = second.detail_sep.unwrap();
+        assert_eq!(second_sep.left, second_word.right);
+        assert_eq!(second_note.left, second_sep.right);
+        assert!(
+            second_note.right - second_note.left < note.right - note.left,
+            "the footer follows the newly selected annotation"
+        );
+        assert_eq!(
+            second.hit(second_note.left + 1, second_note.top + 1),
+            Some(CandidateAction::Gloss(1))
+        );
+    }
+
+    #[test]
+    fn detail_bar_commits_only_the_selected_translation_and_plain_rows_still_select() {
+        let l = layout_with_detail(
+            40,
+            &[120, 120],
+            28,
+            Some(test_detail(0, 30, 80)),
+            800,
+            600,
+            false,
+        );
+        let bar = l.detail_bar.expect("footer bar");
+        let note = l.detail_note.expect("annotation slot");
+        assert_eq!(bar.top, l.items[0].bottom);
+        assert_eq!(l.height, bar.bottom + 1);
+        assert_eq!(l.detail_gloss, Some(0));
+        assert_eq!(l.hit(center(note).0, center(note).1), Some(CandidateAction::Gloss(0)));
+        assert_eq!(
+            l.hit(bar.left + 1, bar.top + 2),
+            Some(CandidateAction::Select(0))
+        );
+        assert_eq!(l.hit(l.items[1].left + 1, l.items[1].top + 1), Some(CandidateAction::Select(1)));
+
+        // No annotations: the popup stays one row and every cell selects.
+        let plain = layout(40, &[120, 120], 28, 800, 600, false);
+        assert_eq!(plain.detail_bar, None);
+        assert_eq!(plain.height, plain.items[0].bottom + 1);
+        for (index, item) in plain.items.iter().enumerate() {
+            for x in [item.left, (item.left + item.right) / 2, item.right - 1] {
+                assert_eq!(plain.hit(x, item.bottom - 1), Some(CandidateAction::Select(index)));
+            }
+        }
+
+        // A placeholder for an unannotated selection is not a translation slot.
+        let mut placeholder = test_detail(1, 30, 60);
+        placeholder.gloss = false;
+        let l = layout_with_detail(40, &[120, 120], 28, Some(placeholder), 800, 600, false);
+        let note = l.detail_note.expect("placeholder slot");
+        assert_eq!(l.detail_gloss, None);
+        assert_eq!(
+            l.hit(center(note).0, center(note).1),
+            Some(CandidateAction::Select(1))
+        );
+    }
+
+    #[test]
+    fn detail_bar_survives_narrow_and_expanded_layouts_without_covering_controls() {
+        // A narrow work area drops the footer annotation when no readable room
+        // remains; an invisible slot must never commit a translation.
+        let narrow = layout_with_detail(
+            80,
+            &[600; 9],
+            28,
+            Some(test_detail(0, 600, 120)),
+            240,
+            150,
+            false,
+        );
+        assert_eq!(narrow.items.len(), 9);
+        assert!(narrow.detail_note.is_none());
+        assert_eq!(narrow.detail_gloss, None);
+        for (index, item) in narrow.items.iter().enumerate() {
+            assert_eq!(narrow.hit(item.left, item.top), Some(CandidateAction::Select(index)));
+        }
+        let bar = narrow.detail_bar.expect("footer still present");
+        assert_eq!(narrow.hit(bar.left + 1, bar.top + 2), Some(CandidateAction::Select(0)));
+
+        // Expanded candidates wrap as single-line cells, while one detail bar
+        // stays below the last candidate row and reserves its own height.
+        let expanded = layout_with_detail(
+            100,
+            &[140; 20],
+            28,
+            Some(test_detail(3, 60, 50)),
+            700,
+            400,
+            true,
+        );
+        assert!(expanded.items.len() > 9);
+        assert!(expanded.height <= 400);
+        for (index, item) in expanded.items.iter().enumerate() {
+            assert_eq!(item.bottom - item.top, 28);
+            assert_eq!(expanded.hit(item.left, item.top), Some(CandidateAction::Select(index)));
+        }
+        let last_bottom = expanded.items.iter().map(|item| item.bottom).max().unwrap();
+        let bar = expanded.detail_bar.expect("expanded footer");
+        assert_eq!(bar.top, last_bottom);
+        assert_eq!(expanded.height, bar.bottom + 1);
+        assert_eq!(bar.left, 1);
+        assert_eq!(bar.right, expanded.width - 1);
+        let note = expanded.detail_note.expect("expanded annotation slot");
+        assert!(note.left >= bar.left && note.right <= bar.right);
+        assert_eq!(expanded.hit(center(note).0, center(note).1), Some(CandidateAction::Gloss(3)));
+    }
+
+    #[test]
+    fn selected_detail_bar_keeps_full_candidate_width_and_draws_footer() {
+        let items = vec!["1. 中华人民共和国".into(), "2. 尼".into()];
+        let annotations = vec!["People's Republic of China (PRC)".into(), "nun".into()];
+        let (plain, noted) = unsafe {
+            let hdc = GetDC(None);
+            let plain = CandUi {
+                code: "kwwl".into(),
+                items: items.clone(),
+                ..CandUi::default()
+            };
+            let noted = CandUi {
+                code: "kwwl".into(),
+                items: items.clone(),
+                annotations: annotations.clone(),
+                selected: 0,
                 ..CandUi::default()
             };
             let frames = (
@@ -1237,130 +1571,112 @@ mod tests {
             ReleaseDC(None, hdc);
             frames
         };
-        assert_eq!(plain.details, vec![None, None]);
-        assert_eq!(noted.details.len(), items.len());
-        // Painting an annotation reserves room instead of truncating text.
-        assert!(noted.width - plain.width >= 2 * annotation_gap(96));
-        assert_eq!(noted.height, plain.height, "collapsed mode stays one row");
+        // Even the very long Chinese candidate keeps its measured width: the
+        // English gloss moved to the footer instead of taking cell width.
+        assert_eq!(noted.items, plain.items);
+        assert_eq!(noted.items[0].right - noted.items[0].left, plain.items[0].right - plain.items[0].left);
         for (index, item) in noted.items.iter().enumerate() {
-            let slot = noted.details[index].expect("annotation slot");
-            assert!(slot.left >= item.left + px(5, 96));
-            assert_eq!(slot.right, item.right - px(5, 96));
-            assert!(slot.right > slot.left);
-            // The annotation slot commits its translation; the label beside
-            // it still selects the candidate.
-            assert_eq!(
-                noted.hit(slot.left, slot.top),
-                Some(CandidateAction::Gloss(index))
-            );
             assert_eq!(
                 noted.hit(item.left + 1, item.top + 1),
                 Some(CandidateAction::Select(index))
             );
         }
-    }
+        let bar = noted.detail_bar.unwrap();
+        assert_eq!(bar.top, noted.items[0].bottom);
+        let note = noted.detail_note.unwrap();
+        assert_eq!(noted.hit(note.left + 1, note.top + 1), Some(CandidateAction::Gloss(0)));
 
-    #[test]
-    fn painted_translation_slots_hit_gloss_and_absent_slots_keep_selecting() {
-        let l = layout_annotated(40, &[(160, 80), (150, 70)], 28, 800, 600, false, 5, 8);
-        for (index, slot) in l.details.iter().enumerate() {
-            let slot = slot.expect("painted slot");
-            let center = ((slot.left + slot.right) / 2, (slot.top + slot.bottom) / 2);
-            assert_eq!(l.hit(center.0, center.1), Some(CandidateAction::Gloss(index)));
-            let item = l.items[index];
-            // The Chinese label is left of the slot and still selects.
-            assert_eq!(
-                l.hit(item.left + 1, item.top + 1),
-                Some(CandidateAction::Select(index))
-            );
-            // Padding right of the slot belongs to no translation.
-            assert_eq!(
-                l.hit(item.right - 1, item.top + 1),
-                Some(CandidateAction::Select(index))
-            );
-        }
-
-        // No annotations: every point in the cell selects, as before.
-        let plain = layout(40, &[120, 120], 28, 800, 600, false);
-        assert_eq!(plain.details, vec![None, None]);
-        for (index, item) in plain.items.iter().enumerate() {
-            for x in [item.left, (item.left + item.right) / 2, item.right - 1] {
-                assert_eq!(plain.hit(x, item.top + 1), Some(CandidateAction::Select(index)));
-            }
-        }
-
-        // Too narrow to paint a slot: no invisible translation target.
-        let narrow = layout_annotated(80, &[(600, 120); 9], 28, 240, 150, false, 5, 8);
-        assert!(narrow.details.iter().all(Option::is_none));
-        for (index, item) in narrow.items.iter().enumerate() {
-            assert_eq!(
-                narrow.hit((item.left + item.right) / 2, item.top + 1),
-                Some(CandidateAction::Select(index))
-            );
-        }
-    }
-
-    #[test]
-    fn annotation_slots_stay_inside_their_item_when_narrow_or_expanded() {
-        // A narrow work area drops the annotation from paint but keeps item
-        // identity: no slot may be borrowed by a neighbour.
-        let narrow = layout_annotated(80, &[(600, 120); 9], 28, 240, 150, false, 5, 8);
-        assert_eq!(narrow.items.len(), 9);
-        assert_eq!(narrow.details.len(), 9);
-        assert!(narrow.details.iter().all(Option::is_none));
-        for (index, item) in narrow.items.iter().enumerate() {
-            assert_eq!(
-                narrow.hit(item.left, item.top),
-                Some(CandidateAction::Select(index))
-            );
-        }
-        // Expanded rows wrap; every wrapped cell keeps its own slot.
-        let expanded = layout_annotated(100, &[(140, 50); 20], 28, 700, 400, true, 5, 8);
-        assert!(expanded.items.len() > 9);
-        assert_eq!(expanded.details.len(), expanded.items.len());
-        for (index, (item, slot)) in expanded.items.iter().zip(&expanded.details).enumerate() {
-            let slot = slot.expect("expanded item keeps its annotation");
-            assert!(slot.left >= item.left + 5 && slot.right <= item.right - 5);
-            assert!(slot.right - slot.left <= 50);
-            assert_eq!(
-                expanded.hit(item.left, item.top),
-                Some(CandidateAction::Select(index))
-            );
-        }
-        // A fitting collapsed row leaves a gap before the next candidate.
-        let row = layout_annotated(40, &[(100, 30), (90, 20)], 28, 800, 600, false, 5, 8);
-        let first = row.details[0].expect("first slot");
-        assert!(first.left >= row.items[0].left + 5);
-        assert!(first.right <= row.items[0].right - 5);
-        assert!(first.right < row.items[1].left);
-    }
-
-    #[test]
-    fn annotation_hairline_takes_the_item_colour_and_stays_out_of_the_label() {
         let ui = CandUi {
             visible: true,
-            code: "ni".into(),
-            items: vec!["1. 你".into(), "2. 尼".into()],
-            annotations: vec!["you".into(), "nun".into()],
-            layout: layout_annotated(40, &[(60, 24), (60, 24)], 28, 800, 600, false, 5, 8),
+            code: "kwwl".into(),
+            items,
+            annotations,
+            selected: 0,
+            layout: noted,
             ..CandUi::default()
         };
-        let gap = annotation_gap(ui.dpi);
-        for (index, color) in [
-            (0, ui_theme::palette_for(false).accent.colorref()),
-            (1, ui_theme::palette_for(false).text_muted.colorref()),
-        ] {
-            let slot = ui.layout.details[index].unwrap();
-            let item = ui.layout.items[index];
-            // The hairline sits in the gap, beyond the label's clipped end.
-            let x = slot.left - gap / 2;
-            assert!(x >= item.left + px(5, ui.dpi));
-            assert!(x + 1 <= slot.left);
-            let y = (slot.top + slot.bottom) / 2;
-            assert_eq!(unsafe { frame_pixel(&ui, x, y) }, color);
+        let item = ui.layout.items[0];
+        assert_eq!(
+            unsafe { frame_pixel(&ui, item.left + 2, item.top + 2) },
+            ui_theme::palette_for(false).accent_soft.colorref(),
+            "selection still highlights the top-row candidate"
+        );
+        let bar = ui.layout.detail_bar.unwrap();
+        assert_eq!(
+            unsafe { frame_pixel(&ui, bar.left + 2, bar.top + 3) },
+            ui_theme::palette_for(false).surface_alt.colorref(),
+            "the selected detail bar has its own footer surface"
+        );
+    }
+
+    #[test]
+    fn long_cc_cedict_gloss_uses_selected_footer_without_squeezing_candidates() {
+        let items = vec![
+            "1. 中华人民共和国".to_string(),
+            "2. 中体倍力".to_string(),
+            "3. 哪个位置".to_string(),
+            "4. 中华人民共和国".to_string(),
+        ];
+        let long_gloss = "People's Republic of China (PRC); a very long English \
+            dictionary definition that must be ellipsized on its own line";
+        let annotations = vec![
+            long_gloss.to_string(),
+            String::new(),
+            String::new(),
+            long_gloss.to_string(),
+        ];
+        for (dpi, bounds) in [(96, (1920, 1040)), (144, (1920, 1080)), (192, (3840, 2160))] {
+            let (plain, selected, unannotated, widest_label) = unsafe {
+                let hdc = GetDC(None);
+                let make = |notes: Vec<String>, selected: usize| CandUi {
+                    code: "kwwl".into(),
+                    items: items.clone(),
+                    annotations: notes,
+                    selected,
+                    ..CandUi::default()
+                };
+                let plain = measure_popup(hdc, &make(Vec::new(), 0), dpi, bounds);
+                let selected = measure_popup(hdc, &make(annotations.clone(), 0), dpi, bounds);
+                let unannotated = measure_popup(hdc, &make(annotations.clone(), 1), dpi, bounds);
+                let old = select_candidate_font(hdc, dpi);
+                let widest = items
+                    .iter()
+                    .map(|item| measure(hdc, item).cx + px(16, dpi))
+                    .max()
+                    .unwrap_or(0);
+                restore_font(hdc, old);
+                ReleaseDC(None, hdc);
+                (plain, selected, unannotated, widest)
+            };
+            assert!(
+                selected.width <= bounds.0,
+                "the footer popup fits the work area at {dpi} DPI"
+            );
+            assert_eq!(selected.items, plain.items);
+            assert_eq!(unannotated.items, plain.items);
+            assert!(selected.height > plain.height);
+            let bar = selected.detail_bar.expect("footer");
+            assert!(unannotated.detail_bar.is_some(), "footer height stays stable");
+            assert_eq!(bar.top, selected.items.iter().map(|item| item.bottom).max().unwrap());
+            assert_eq!(selected.detail_gloss, Some(0));
+            assert_eq!(unannotated.detail_gloss, None);
+            for item in &selected.items {
+                assert!(
+                    item.right - item.left <= widest_label,
+                    "candidate cells stay at their measured label width"
+                );
+                assert_eq!(item.bottom - item.top, plain.items[0].bottom - plain.items[0].top);
+                assert_eq!(
+                    selected.hit(item.left + 1, item.top + 1),
+                    Some(CandidateAction::Select(selected.items.iter().position(|rc| rc == item).unwrap()))
+                );
+            }
+            let note = selected.detail_note.expect("annotation slot");
+            assert_eq!(selected.hit(center(note).0, center(note).1), Some(CandidateAction::Gloss(0)));
+            let placeholder = unannotated.detail_note.expect("placeholder slot");
             assert_eq!(
-                ui.layout.hit(item.left, item.top),
-                Some(CandidateAction::Select(index))
+                unannotated.hit(center(placeholder).0, center(placeholder).1),
+                Some(CandidateAction::Select(1))
             );
         }
     }
@@ -1382,9 +1698,21 @@ mod tests {
         {
             let ui = window.ui.lock().unwrap();
             assert_eq!(ui.annotations, notes);
-            assert_eq!(ui.layout.details.len(), items.len());
-            assert!(ui.layout.details.iter().all(Option::is_some));
+            let bar = ui.layout.detail_bar.expect("selected detail bar");
+            assert_eq!(bar.top, ui.layout.items[0].bottom);
+            assert_eq!(ui.layout.detail_gloss, Some(0));
+            assert_eq!(ui.layout.detail_note.is_some(), true);
         }
+        // Moving the selection updates which annotation the footer targets.
+        window.show_grouped_with_annotations(
+            "ni",
+            &items,
+            1,
+            Some(caret(100, 100)),
+            vec![false, false],
+            notes.clone(),
+        );
+        assert_eq!(window.ui.lock().unwrap().layout.detail_gloss, Some(1));
         // A list of the wrong length is discarded wholesale: no mispairing.
         window.show_grouped_with_annotations(
             "ni",
@@ -1397,7 +1725,8 @@ mod tests {
         {
             let ui = window.ui.lock().unwrap();
             assert!(ui.annotations.is_empty());
-            assert!(ui.layout.details.iter().all(Option::is_none));
+            assert_eq!(ui.layout.detail_bar, None);
+            assert_eq!(ui.layout.detail_gloss, None);
         }
         // The old entry point explicitly clears previous annotations.
         window.show_grouped_with_annotations(
