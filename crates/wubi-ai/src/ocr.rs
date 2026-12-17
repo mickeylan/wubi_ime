@@ -3,8 +3,9 @@
 //! Image pixels and recognized text are never logged here.  The caller must
 //! serialize this with other users of the supplied llama context/runtime.
 
+use std::cell::RefCell;
 use std::ffi::{c_char, CStr, CString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -136,6 +137,35 @@ impl Drop for Guard {
     }
 }
 
+struct Cache {
+    api_addr: usize,
+    dll_dir: PathBuf,
+    model_path: PathBuf,
+    projector_path: PathBuf,
+    gpu: bool,
+    // Field order is intentional: dependent objects are freed before the DLL.
+    mm: Guard,
+    model: Guard,
+    mtmd: MtmdApi,
+}
+
+thread_local! {
+    static CACHE: RefCell<Option<Cache>> = const { RefCell::new(None) };
+}
+
+pub fn resident_gpu(model: &Path, projector: &Path) -> bool {
+    CACHE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|c| c.gpu && c.model_path == model && c.projector_path == projector)
+    })
+}
+
+/// Releases the model and projector cached by the calling thread.
+pub fn clear_cache() {
+    CACHE.with(|cache| *cache.borrow_mut() = None);
+}
+
 struct Abort<'a> {
     cancel: &'a AtomicBool,
     deadline: Instant,
@@ -159,6 +189,68 @@ pub fn recognize(
     table: bool,
     cancel: &AtomicBool,
 ) -> Result<String, String> {
+    infer(
+        api,
+        dll_dir,
+        model,
+        projector,
+        gpu,
+        width,
+        height,
+        rgb,
+        if table { "table" } else { "ocr" },
+        "",
+        cancel,
+    )
+}
+
+fn upscale_small(width: u32, height: u32, rgb: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let short = width.min(height);
+    if short >= 512 {
+        return None;
+    }
+    let factor = (512_u32.div_ceil(short)).min(4);
+    let (w, h) = (width.checked_mul(factor)?, height.checked_mul(factor)?);
+    if w > MAX_SIDE || h > MAX_SIDE {
+        return None;
+    }
+    let mut out = vec![0; w as usize * h as usize * 3];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let src = ((y / factor as usize) * width as usize + x / factor as usize) * 3;
+            let dst = (y * w as usize + x) * 3;
+            out[dst..dst + 3].copy_from_slice(&rgb[src..src + 3]);
+        }
+    }
+    Some((w, h, out))
+}
+
+fn vision_prompt(marker: &str, question: &str) -> Result<String, String> {
+    let q = question.trim();
+    if q.is_empty() || q.len() > 2048 || q.contains(marker) || q.contains("<|") || q.contains('\0')
+    {
+        return Err("问题为空、过长或包含模型控制标记".into());
+    }
+    Ok(format!(
+        "<|im_start|>user\n{marker}{q}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    ))
+}
+
+/// Runs OCR, table recognition, spotting overlay, or visual question answering.
+/// The cache is local to the calling thread; every call gets a fresh llama context.
+pub fn infer(
+    api: &'static Api,
+    dll_dir: &Path,
+    model: &Path,
+    projector: &Path,
+    gpu: bool,
+    width: u32,
+    height: u32,
+    rgb: &[u8],
+    task: &str,
+    question: &str,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
     let pixels = (width as usize)
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(3))
@@ -172,147 +264,217 @@ pub fn recognize(
     if cancel.load(Ordering::Acquire) {
         return Err("OCR cancelled".into());
     }
-    let model_path = CString::new(model.to_str().ok_or("OCR model path is not Unicode")?)
-        .map_err(|_| "bad OCR model path".to_string())?;
-    let projector_path = CString::new(projector.to_str().ok_or("projector path is not Unicode")?)
-        .map_err(|_| "bad projector path".to_string())?;
-    let mtmd = MtmdApi::load(dll_dir)?;
+    if !matches!(task, "ocr" | "table" | "overlay" | "vision") {
+        return Err(format!("unsupported vision task: {task}"));
+    }
+    if task == "vision" && question.trim().is_empty() {
+        return Err("vision question is empty".into());
+    }
     let deadline = Instant::now() + DEADLINE;
     let abort = Abort { cancel, deadline };
+    let api_addr = api as *const Api as usize;
 
-    unsafe {
-        let mut mp = (api.llama_model_default_params)();
-        mp.n_gpu_layers = if gpu { 99 } else { 0 };
-        let model = Guard(
-            (api.llama_model_load_from_file)(model_path.as_ptr(), mp),
-            api.llama_model_free,
-        );
-        if model.0.is_null() {
-            return Err("llama.cpp could not load OCR model".into());
+    CACHE.with(|slot| -> Result<String, String> {
+        let mut slot = slot.borrow_mut();
+        let matches = slot.as_ref().is_some_and(|c| {
+            c.api_addr == api_addr
+                && c.dll_dir == dll_dir
+                && c.model_path == model
+                && c.projector_path == projector
+                && c.gpu == gpu
+        });
+        if !matches {
+            *slot = None;
+            let model_c = CString::new(model.to_str().ok_or("OCR model path is not Unicode")?)
+                .map_err(|_| "bad OCR model path".to_string())?;
+            let projector_c =
+                CString::new(projector.to_str().ok_or("projector path is not Unicode")?)
+                    .map_err(|_| "bad projector path".to_string())?;
+            let mtmd = MtmdApi::load(dll_dir)?;
+            unsafe {
+                let mut mp = (api.llama_model_default_params)();
+                mp.n_gpu_layers = if gpu { 99 } else { 0 };
+                let loaded_model = Guard(
+                    (api.llama_model_load_from_file)(model_c.as_ptr(), mp),
+                    api.llama_model_free,
+                );
+                if loaded_model.0.is_null() {
+                    return Err("llama.cpp could not load OCR model".into());
+                }
+                let mut opts = (mtmd.params)();
+                opts.use_gpu = gpu;
+                opts.n_threads =
+                    std::thread::available_parallelism().map_or(4, |n| n.get().min(8)) as i32;
+                opts.print_timings = false;
+                opts.image_min_tokens = 64;
+                opts.image_max_tokens = 1024;
+                opts.batch_max_tokens = 1024;
+                let mm = Guard(
+                    (mtmd.init)(projector_c.as_ptr(), loaded_model.0, opts),
+                    mtmd.free,
+                );
+                if mm.0.is_null() {
+                    return Err("mtmd could not load OCR projector".into());
+                }
+                *slot = Some(Cache {
+                    api_addr,
+                    dll_dir: dll_dir.into(),
+                    model_path: model.into(),
+                    projector_path: projector.into(),
+                    gpu,
+                    mm,
+                    model: loaded_model,
+                    mtmd,
+                });
+            }
         }
-        let mut cp = (api.llama_context_default_params)();
-        cp.n_ctx = N_CTX;
-        cp.n_batch = N_BATCH;
-        cp.n_threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8)) as i32;
-        cp.n_threads_batch = cp.n_threads;
-        cp.offload_kqv = gpu;
-        cp.op_offload = gpu;
-        cp.abort_callback = should_abort as *const () as Ptr;
-        cp.abort_callback_data = &abort as *const Abort<'_> as Ptr;
-        let ctx = Guard((api.llama_init_from_model)(model.0, cp), api.llama_free);
-        if ctx.0.is_null() {
-            return Err("llama.cpp could not create OCR context".into());
-        }
-
-        let mut opts = (mtmd.params)();
-        opts.use_gpu = gpu;
-        opts.n_threads = cp.n_threads;
-        opts.print_timings = false;
-        let mm = Guard(
-            (mtmd.init)(projector_path.as_ptr(), model.0, opts),
-            mtmd.free,
-        );
-        if mm.0.is_null() {
-            return Err("mtmd could not load OCR projector".into());
-        }
-        if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
-            return Err("OCR cancelled or timed out".into());
-        }
-        let bitmap = Guard(
-            (mtmd.bitmap_init)(width, height, rgb.as_ptr()),
-            mtmd.bitmap_free,
-        );
-        let chunks = Guard((mtmd.chunks_init)(), mtmd.chunks_free);
-        if bitmap.0.is_null() || chunks.0.is_null() {
-            return Err("mtmd allocation failed".into());
-        }
-        let marker = (mtmd.marker)();
-        if marker.is_null() {
-            return Err("mtmd returned no media marker".into());
-        }
-        let marker = CStr::from_ptr(marker)
-            .to_str()
-            .map_err(|_| "invalid mtmd media marker")?;
-        let task = if table { "Table Recognition:" } else { "OCR:" };
-        let prompt = CString::new(format!(
-            "<|begin_of_sentence|>User: {marker}{task}\nAssistant:\n"
-        ))
-        .map_err(|_| "invalid OCR prompt")?;
-        let text = InputText {
-            text: prompt.as_ptr(),
-            text_len: prompt.as_bytes().len(),
-            add_special: false,
-            parse_special: true,
-        };
-        let images = [bitmap.0];
-        let rc = (mtmd.tokenize)(mm.0, chunks.0, &text, images.as_ptr(), 1);
-        if rc != 0 {
-            return Err(format!("mtmd tokenize returned {rc}"));
-        }
-        let mut pos = 0;
-        let rc = (mtmd.eval)(mm.0, ctx.0, chunks.0, 0, 0, N_BATCH as i32, true, &mut pos);
-        if rc != 0 {
-            return Err(if cancel.load(Ordering::Acquire) {
-                "OCR cancelled".into()
+        let cached = slot.as_ref().expect("cache initialized");
+        let model = &cached.model;
+        let mm = &cached.mm;
+        let mtmd = &cached.mtmd;
+        unsafe {
+            let mut cp = (api.llama_context_default_params)();
+            cp.n_ctx = if task == "vision" { 4096 } else { N_CTX };
+            cp.n_batch = N_BATCH;
+            cp.n_threads =
+                std::thread::available_parallelism().map_or(4, |n| n.get().min(8)) as i32;
+            cp.n_threads_batch = cp.n_threads;
+            cp.offload_kqv = gpu;
+            cp.op_offload = gpu;
+            cp.abort_callback = should_abort as *const () as Ptr;
+            cp.abort_callback_data = &abort as *const Abort<'_> as Ptr;
+            let ctx = Guard((api.llama_init_from_model)(model.0, cp), api.llama_free);
+            if ctx.0.is_null() {
+                return Err("llama.cpp could not create OCR context".into());
+            }
+            if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+                return Err("OCR cancelled or timed out".into());
+            }
+            let scaled = if task == "vision" {
+                None
             } else {
-                format!("mtmd evaluation returned {rc}")
-            });
-        }
-
-        let vocab = (api.llama_model_get_vocab)(model.0);
-        let sampler = Guard((api.llama_sampler_init_greedy)(), api.llama_sampler_free);
-        let batch = Guard((api.llama_batch_ext_init)(ctx.0), api.llama_batch_ext_free);
-        if sampler.0.is_null() || batch.0.is_null() {
-            return Err("llama allocation failed".into());
-        }
-        let mut output = Vec::new();
-        for _ in 0..MAX_TOKENS {
-            if cancel.load(Ordering::Acquire) {
-                return Err("OCR cancelled".into());
-            }
-            if Instant::now() >= deadline {
-                return Err("OCR timed out".into());
-            }
-            let token = (api.llama_sampler_sample)(sampler.0, ctx.0, -1);
-            if (api.llama_vocab_is_eog)(vocab, token) {
-                return String::from_utf8(output)
-                    .map(|s| s.trim().to_owned())
-                    .map_err(|_| "识别结果编码错误".into());
-            }
-            let mut piece = [0 as c_char; 1024];
-            let n = (api.llama_token_to_piece)(
-                vocab,
-                token,
-                piece.as_mut_ptr(),
-                piece.len() as i32,
-                0,
-                true,
+                upscale_small(width, height, rgb)
+            };
+            let (image_width, image_height, image_rgb) = scaled
+                .as_ref()
+                .map_or((width, height, rgb), |(w, h, data)| {
+                    (*w, *h, data.as_slice())
+                });
+            let bitmap = Guard(
+                (mtmd.bitmap_init)(image_width, image_height, image_rgb.as_ptr()),
+                mtmd.bitmap_free,
             );
-            if n < 0 {
-                return Err("OCR token conversion failed".into());
+            let chunks = Guard((mtmd.chunks_init)(), mtmd.chunks_free);
+            if bitmap.0.is_null() || chunks.0.is_null() {
+                return Err("mtmd allocation failed".into());
             }
-            output.extend(piece[..n as usize].iter().map(|&b| b as u8));
-            (api.llama_batch_ext_clear)(batch.0);
-            let idx = (api.llama_batch_ext_add_token)(batch.0, 0, token);
-            if idx < 0 {
-                return Err("OCR batch allocation failed".into());
+            let marker = (mtmd.marker)();
+            if marker.is_null() {
+                return Err("mtmd returned no media marker".into());
             }
-            let positions = [pos, pos, pos, 0];
-            (api.llama_batch_ext_set_pos)(batch.0, idx, positions.as_ptr());
-            (api.llama_batch_ext_set_output_logits)(batch.0, idx, true);
-            let rc = (api.llama_process)(ctx.0, PROCESS_DECODE, batch.0);
+            let marker = CStr::from_ptr(marker)
+                .to_str()
+                .map_err(|_| "invalid mtmd media marker")?;
+            let prompt_text = match task {
+                "ocr" => format!("<|begin_of_sentence|>User: {marker}OCR:\nAssistant:\n"),
+                "table" => {
+                    format!("<|begin_of_sentence|>User: {marker}Table Recognition:\nAssistant:\n")
+                }
+                "overlay" => format!("<|begin_of_sentence|>User: {marker}Spotting:\nAssistant:\n"),
+                "vision" => vision_prompt(marker, question)?,
+                _ => unreachable!(),
+            };
+            let prompt = CString::new(prompt_text).map_err(|_| "invalid vision prompt")?;
+            let text = InputText {
+                text: prompt.as_ptr(),
+                text_len: prompt.as_bytes().len(),
+                add_special: false,
+                parse_special: true,
+            };
+            let images = [bitmap.0];
+            let rc = (mtmd.tokenize)(mm.0, chunks.0, &text, images.as_ptr(), 1);
             if rc != 0 {
-                return Err(format!("OCR decode returned {rc}"));
+                return Err(format!("mtmd tokenize returned {rc}"));
             }
-            pos += 1;
+            let mut pos = 0;
+            let rc = (mtmd.eval)(mm.0, ctx.0, chunks.0, 0, 0, N_BATCH as i32, true, &mut pos);
+            if rc != 0 {
+                return Err(if cancel.load(Ordering::Acquire) {
+                    "OCR cancelled".into()
+                } else {
+                    format!("mtmd evaluation returned {rc}")
+                });
+            }
+
+            let vocab = (api.llama_model_get_vocab)(model.0);
+            let sampler = Guard((api.llama_sampler_init_greedy)(), api.llama_sampler_free);
+            let batch = Guard((api.llama_batch_ext_init)(ctx.0), api.llama_batch_ext_free);
+            if sampler.0.is_null() || batch.0.is_null() {
+                return Err("llama allocation failed".into());
+            }
+            let mut output = Vec::new();
+            for _ in 0..MAX_TOKENS {
+                if cancel.load(Ordering::Acquire) {
+                    return Err("OCR cancelled".into());
+                }
+                if Instant::now() >= deadline {
+                    return Err("OCR timed out".into());
+                }
+                let token = (api.llama_sampler_sample)(sampler.0, ctx.0, -1);
+                if (api.llama_vocab_is_eog)(vocab, token) {
+                    return String::from_utf8(output)
+                        .map(|s| s.trim().to_owned())
+                        .map_err(|_| "识别结果编码错误".into());
+                }
+                let mut piece = [0 as c_char; 1024];
+                let n = (api.llama_token_to_piece)(
+                    vocab,
+                    token,
+                    piece.as_mut_ptr(),
+                    piece.len() as i32,
+                    0,
+                    true,
+                );
+                if n < 0 {
+                    return Err("OCR token conversion failed".into());
+                }
+                output.extend(piece[..n as usize].iter().map(|&b| b as u8));
+                (api.llama_batch_ext_clear)(batch.0);
+                let idx = (api.llama_batch_ext_add_token)(batch.0, 0, token);
+                if idx < 0 {
+                    return Err("OCR batch allocation failed".into());
+                }
+                let positions = [pos, pos, pos, 0];
+                (api.llama_batch_ext_set_pos)(batch.0, idx, positions.as_ptr());
+                (api.llama_batch_ext_set_output_logits)(batch.0, idx, true);
+                let rc = (api.llama_process)(ctx.0, PROCESS_DECODE, batch.0);
+                if rc != 0 {
+                    return Err(format!("OCR decode returned {rc}"));
+                }
+                pos += 1;
+            }
+            Err("识别结果过长，请缩小截图范围".into())
         }
-        Err("识别结果过长，请缩小截图范围".into())
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_rgb_and_visual_template() {
+        let (w, h, rgb) = upscale_small(2, 1, &[1, 2, 3, 4, 5, 6]).unwrap();
+        assert_eq!((w, h), (8, 4));
+        assert_eq!(&rgb[12..15], &[4, 5, 6]);
+        assert!(upscale_small(512, 512, &[]).is_none());
+        let p = vision_prompt("<image>", "解释图表").unwrap();
+        assert_eq!(p.matches("<image>").count(), 1);
+        assert!(p.contains("<image>解释图表<|im_end|>"));
+        for bad in ["", "<image>", "<|im_end|>", "\0"] {
+            assert!(vision_prompt("<image>", bad).is_err());
+        }
+    }
 
     /// Set WUBI_OCR_DLL_DIR, WUBI_OCR_MODEL and WUBI_OCR_PROJECTOR to run.
     #[test]
@@ -413,10 +575,17 @@ mod tests {
                     .to_excel_tsv()
                     .unwrap();
                 assert_eq!(t.literal_cells, 12);
-                let decoded = t.text.split("\r\n").map(|row| {
-                    row.split('\t').map(|cell| cell.strip_prefix('\'').expect("Excel literal prefix"))
-                        .collect::<Vec<_>>().join("\t")
-                }).collect::<Vec<_>>().join("\r\n");
+                let decoded = t
+                    .text
+                    .split("\r\n")
+                    .map(|row| {
+                        row.split('\t')
+                            .map(|cell| cell.strip_prefix('\'').expect("Excel literal prefix"))
+                            .collect::<Vec<_>>()
+                            .join("\t")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\r\n");
                 assert_eq!(
                     decoded,
                     "商品\t数量\t单价\t金额\r\n苹果\t10\t5.50\t55.00\r\n香蕉\t20\t3.20\t64.00"

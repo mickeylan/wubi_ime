@@ -52,6 +52,8 @@ pub const AI_HOTKEY_ENABLE: &str = "AiHotkeyEnable";
 pub const AI_TRANSLATE_KEY: &str = "AiTranslateKey";
 /// Hotkey that translates the selection and commits it (P2; stored only).
 pub const AI_COMMIT_KEY: &str = "AiTranslateCommitKey";
+/// Process-global screenshot hotkey, encoded as [`HOTKEY_CTRL`] etc. plus a VK code.
+pub const SCREENSHOT_HOTKEY: &str = "ScreenshotHotkey";
 
 pub const HOTKEY_CTRL: u32 = 0x100;
 pub const HOTKEY_SHIFT: u32 = 0x200;
@@ -70,6 +72,14 @@ pub fn valid_hotkey(key: u32) -> bool {
     let vk = key & 0xFF;
     key & !0x7FF == 0
         && key & HOTKEY_CTRL != 0
+        && (matches!(vk, 0x30..=0x39) || matches!(vk, 0x41..=0x5A))
+}
+
+/// A global hotkey needs at least one modifier and a letter or digit.
+pub fn valid_global_hotkey(key: u32) -> bool {
+    let vk = key & 0xFF;
+    key & !0x7FF == 0
+        && key & (HOTKEY_CTRL | HOTKEY_SHIFT | HOTKEY_ALT) != 0
         && (matches!(vk, 0x30..=0x39) || matches!(vk, 0x41..=0x5A))
 }
 
@@ -105,6 +115,7 @@ pub struct Config {
     pub ai_hotkey_enabled: bool,
     pub ai_translate_key: u32,
     pub ai_commit_key: u32,
+    pub screenshot_hotkey: u32,
 }
 
 impl Default for Config {
@@ -137,6 +148,7 @@ impl Default for Config {
             ai_hotkey_enabled: true,
             ai_translate_key: HOTKEY_CTRL | HOTKEY_SHIFT | 'T' as u32,
             ai_commit_key: HOTKEY_CTRL | HOTKEY_SHIFT | 'Y' as u32,
+            screenshot_hotkey: HOTKEY_ALT | 'A' as u32,
         }
     }
 }
@@ -194,8 +206,15 @@ impl Config {
             ai_enabled: flag(AI_ENABLE, d.ai_enabled),
             ai_cpu_only: flag(AI_CPU_ONLY, d.ai_cpu_only),
             ai_hotkey_enabled: flag(AI_HOTKEY_ENABLE, d.ai_hotkey_enabled),
-            ai_translate_key: get(AI_TRANSLATE_KEY).filter(|&k| valid_hotkey(k)).unwrap_or(d.ai_translate_key),
-            ai_commit_key: get(AI_COMMIT_KEY).filter(|&k| valid_hotkey(k)).unwrap_or(d.ai_commit_key),
+            ai_translate_key: get(AI_TRANSLATE_KEY)
+                .filter(|&k| valid_hotkey(k))
+                .unwrap_or(d.ai_translate_key),
+            ai_commit_key: get(AI_COMMIT_KEY)
+                .filter(|&k| valid_hotkey(k))
+                .unwrap_or(d.ai_commit_key),
+            screenshot_hotkey: get(SCREENSHOT_HOTKEY)
+                .filter(|&k| valid_global_hotkey(k))
+                .unwrap_or(d.screenshot_hotkey),
         }
     }
 
@@ -229,6 +248,7 @@ impl Config {
             (AI_HOTKEY_ENABLE, self.ai_hotkey_enabled as u32),
             (AI_TRANSLATE_KEY, self.ai_translate_key),
             (AI_COMMIT_KEY, self.ai_commit_key),
+            (SCREENSHOT_HOTKEY, self.screenshot_hotkey),
         ]
     }
 
@@ -238,7 +258,11 @@ impl Config {
             max_candidates: self.max_candidates as usize,
             auto_finalize: self.auto_finalize,
             candidate_order: self.order,
-            four_code_policy: if self.always_commit { FourCodePolicy::Always } else { FourCodePolicy::Unique },
+            four_code_policy: if self.always_commit {
+                FourCodePolicy::Always
+            } else {
+                FourCodePolicy::Unique
+            },
             auto_finalize_at_5th_key: self.fifth,
             group_candidates: self.group,
             dedup_candidates: self.dedup,

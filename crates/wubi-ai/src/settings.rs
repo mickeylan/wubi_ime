@@ -2,16 +2,24 @@
 
 use std::path::PathBuf;
 
-use windows::Win32::System::Registry::{
-    HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
-};
 use windows::core::HSTRING;
+use windows::Win32::System::Registry::{
+    RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+};
 
 // Same key and names as `wubi_ime_core::config`.
 const KEY: &str = r"Software\WubiIME\Settings";
 pub const MODEL_PATH: &str = "AiModelPath";
 /// Qwen3 GGUF used by catalog commands.
 pub const GENERAL_MODEL_PATH: &str = "AiGeneralModelPath";
+/// Qwen vision projector GGUF selected independently from Paddle OCR assets.
+pub const VISION_PROJECTOR_PATH: &str = "AiVisionProjectorPath";
+/// Process-global screenshot hotkey, encoded as modifier bits plus a virtual key.
+pub const SCREENSHOT_HOTKEY: &str = "ScreenshotHotkey";
+pub const HOTKEY_CTRL: u32 = 0x100;
+pub const HOTKEY_SHIFT: u32 = 0x200;
+pub const HOTKEY_ALT: u32 = 0x400;
+pub const DEFAULT_SCREENSHOT_HOTKEY: u32 = HOTKEY_ALT | b'A' as u32;
 const AI_ENABLE: &str = "AiEnable";
 /// Keep the model on the CPU even when a GPU backend is installed.
 pub const CPU_ONLY: &str = "AiCpuOnly";
@@ -73,4 +81,23 @@ pub fn model_path() -> PathBuf {
 /// No bundled/default general model: commands remain unavailable until configured.
 pub fn general_model_path() -> Option<PathBuf> {
     read_string(GENERAL_MODEL_PATH).map(PathBuf::from)
+}
+
+/// Configured vision projector, or `None` when the path is blank or absent.
+pub fn vision_projector_path() -> Option<PathBuf> {
+    read_string(VISION_PROJECTOR_PATH).map(PathBuf::from)
+}
+
+/// Configured process-global screenshot hotkey, defaulting to Alt+A.
+pub fn screenshot_hotkey() -> u32 {
+    read_dword(SCREENSHOT_HOTKEY)
+        .filter(|&key| valid_global_hotkey(key))
+        .unwrap_or(DEFAULT_SCREENSHOT_HOTKEY)
+}
+
+fn valid_global_hotkey(key: u32) -> bool {
+    let vk = key & 0xff;
+    key & !0x7ff == 0
+        && key & (HOTKEY_CTRL | HOTKEY_SHIFT | HOTKEY_ALT) != 0
+        && (matches!(vk, 0x30..=0x39) || matches!(vk, 0x41..=0x5a))
 }

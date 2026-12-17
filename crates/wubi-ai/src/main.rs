@@ -22,6 +22,7 @@ mod gpu;
 mod llama;
 mod ocr;
 mod screen_job;
+mod screen_png;
 mod screenshot;
 mod screenshot_table;
 mod server;
@@ -34,8 +35,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
-use wubi_ai_proto::{Request, Response, Target, win};
+use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+use wubi_ai_proto::{win, Request, Response, Target};
 
 enum Mode {
     Serve,
@@ -89,15 +90,44 @@ fn parse_args() -> Result<Args, String> {
     Ok(args)
 }
 
+// Anonymous inherited pipes carry only a fixed command byte and completion marker.
+// Give each session a fresh Win32 message queue, retaining only the inference thread.
+const SCREEN_MODES: [&str; 5] = ["unified", "clipboard", "ocr", "translate", "table"];
+fn screen_worker() -> ExitCode {
+    use std::io::{Read, Write};
+    let mut input = std::io::stdin().lock();
+    let mut output = std::io::stdout().lock();
+    let mut command = [0];
+    while input.read_exact(&mut command).is_ok() {
+        if command[0] != 255 { // connectivity check without creating a window
+            let Some(&mode) = SCREEN_MODES.get(command[0] as usize) else { return ExitCode::FAILURE; };
+            let session = std::thread::spawn(move || screenshot::run(mode, exe_dir()));
+            match session.join() {
+                Ok(Ok(())) => (),
+                Ok(Err(message)) => unsafe {
+                    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR};
+                    MessageBoxW(None, &windows::core::HSTRING::from(message), windows::core::w!("牧龙截图"), MB_ICONERROR);
+                },
+                Err(_) => return ExitCode::FAILURE,
+            }
+        }
+        if output.write_all(b"!").and_then(|_| output.flush()).is_err() { break; }
+    }
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     // A GUI-subsystem exe has no console; borrow the caller's for the test
     // modes. Redirected handles (pipes, files) are inherited regardless.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--screen-worker")) {
+        return screen_worker();
+    }
     let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     let args = match parse_args() {
         Ok(args) => args,
         Err(e) => {
             eprintln!(
-                "{e}\nusage: wubi-ai [--translate <text> | --ask <text> | --ping | --screen unified|ocr|translate|table] [--to <语言>] [--model <gguf>] [--dll-dir <dir>] [--cpu] [--verbose]"
+                "{e}\nusage: wubi-ai [--translate <text> | --ask <text> | --ping | --screen unified|clipboard|ocr|translate|table] [--to <语言>] [--model <gguf>] [--dll-dir <dir>] [--cpu] [--verbose]"
             );
             return ExitCode::from(2);
         }
@@ -108,7 +138,14 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR};
-                unsafe { MessageBoxW(None, &windows::core::HSTRING::from(e), windows::core::w!("牧龙截图"), MB_ICONERROR); }
+                unsafe {
+                    MessageBoxW(
+                        None,
+                        &windows::core::HSTRING::from(e),
+                        windows::core::w!("牧龙截图"),
+                        MB_ICONERROR,
+                    );
+                }
                 ExitCode::from(1)
             }
         },

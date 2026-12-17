@@ -58,8 +58,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SB_HORZ, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK,
     SB_TOP, SB_VERT, SCROLLBAR_COMMAND, SCROLLINFO, SIF_DISABLENOSCROLL, SIF_PAGE, SIF_POS,
     SIF_RANGE, SIF_TRACKPOS, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WHEEL_DELTA, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND,
-    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
+    SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WHEEL_DELTA, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
     WM_DRAWITEM, WM_ERASEBKGND, WM_HSCROLL, WM_KEYDOWN, WM_MOUSEWHEEL, WM_NEXTDLGCTL, WM_NOTIFY,
     WM_PAINT, WM_SETFONT, WM_SETTINGCHANGE, WM_SIZE, WM_THEMECHANGED, WM_VSCROLL, WNDCLASSEXW,
     WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CONTROLPARENT,
@@ -67,8 +67,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use wubi_ai_proto::{ErrorCode, Response};
 use wubi_ime_core::config::{
-    valid_hotkey, Config, AI_MODEL_PATH, DEFAULT_AI_MODEL, HOTKEY_ALT, HOTKEY_CTRL, HOTKEY_SHIFT,
-    KEY, MAX_CANDIDATES_LIMIT, MIN_CANDIDATES,
+    valid_global_hotkey, valid_hotkey, Config, AI_MODEL_PATH, DEFAULT_AI_MODEL, HOTKEY_ALT,
+    HOTKEY_CTRL, HOTKEY_SHIFT, KEY, MAX_CANDIDATES_LIMIT, MIN_CANDIDATES,
 };
 use wubi_ime_core::{CandidateOrder, EnterAction};
 const ID_ORDER: i32 = 117;
@@ -95,6 +95,7 @@ const ID_AI_GENERAL_BROWSE: i32 = 137;
 const AI_GENERAL_MODEL_PATH: &str = "AiGeneralModelPath";
 const AI_OCR_MODEL_PATH: &str = "AiOcrModelPath";
 const AI_OCR_PROJECTOR_PATH: &str = "AiOcrProjectorPath";
+const AI_VISION_PROJECTOR_PATH: &str = "AiVisionProjectorPath";
 const ID_AI_OCR_MODEL: i32 = 138;
 const ID_AI_OCR_MODEL_BROWSE: i32 = 139;
 const ID_AI_OCR_PROJECTOR: i32 = 140;
@@ -102,6 +103,9 @@ const ID_AI_OCR_PROJECTOR_BROWSE: i32 = 141;
 const ID_SCREEN_OCR: i32 = 142;
 const ID_SCREEN_TRANSLATE: i32 = 143;
 const ID_SCREEN_TABLE: i32 = 144;
+const ID_SCREEN_HOTKEY: i32 = 145;
+const ID_AI_VISION_PROJECTOR: i32 = 146;
+const ID_AI_VISION_PROJECTOR_BROWSE: i32 = 147;
 
 const CLASS_NAME: PCWSTR = w!("WubiReplicaSettings");
 const TITLE: &str = "牧龙五笔 设置";
@@ -131,7 +135,16 @@ const ID_HINT: i32 = 161;
 const ID_TABS: i32 = 301;
 const ID_VIEWPORT: i32 = 302;
 const ID_THEME: i32 = 307;
-const SECTIONS: [&str; 8] = ["常规", "按键", "外观", "词语联想", "AI 功能", "AI 指令", "截图识别", "码表与还原"];
+const SECTIONS: [&str; 8] = [
+    "常规",
+    "按键",
+    "外观",
+    "词语联想",
+    "AI 功能",
+    "AI 指令",
+    "截图识别",
+    "码表与还原",
+];
 
 /// Logical pixels; the viewport scrolls only the selected category on small screens.
 const VIEW_WIDTH: i32 = 656;
@@ -1149,6 +1162,12 @@ fn show_config(hwnd: HWND, config: &Config) {
             Some(WPARAM(to_hotkey_control(config.ai_translate_key))),
             None,
         );
+        SendMessageW(
+            item(hwnd, ID_SCREEN_HOTKEY),
+            HKM_SETHOTKEY,
+            Some(WPARAM(to_hotkey_control(config.screenshot_hotkey))),
+            None,
+        );
     }
     show_model(hwnd, &model_path(), config.ai_cpu_only);
 }
@@ -1339,14 +1358,26 @@ fn build_at_scale(hwnd: HWND, scale: f32) -> i32 {
     ui.begin_card("AI 指令", "通用文本处理", 5);
     ui.label("为纠错、润色、摘要等指令选择通用 Qwen3 GGUF 模型，并管理提示词模板。");
     ui.control(
-        w!("STATIC"), "通用模型", WINDOW_STYLE(0), 0,
-        (INNER_X, ui.y + 4, 80, 22), ui.fonts.body,
+        w!("STATIC"),
+        "通用模型",
+        WINDOW_STYLE(0),
+        0,
+        (INNER_X, ui.y + 4, 80, 22),
+        ui.fonts.body,
     );
     ui.control(
-        w!("EDIT"), "", WINDOW_STYLE((ES_AUTOHSCROLL | ES_READONLY) as u32) | WS_BORDER | WS_TABSTOP,
-        ID_AI_GENERAL_MODEL, (INNER_X + 80, ui.y, INNER_WIDTH - 80 - 90, 28), ui.fonts.body,
+        w!("EDIT"),
+        "",
+        WINDOW_STYLE((ES_AUTOHSCROLL | ES_READONLY) as u32) | WS_BORDER | WS_TABSTOP,
+        ID_AI_GENERAL_MODEL,
+        (INNER_X + 80, ui.y, INNER_WIDTH - 80 - 90, 28),
+        ui.fonts.body,
     );
-    ui.button(ID_AI_GENERAL_BROWSE, "浏览…", (INNER_X + INNER_WIDTH - 80, ui.y, 80, 28));
+    ui.button(
+        ID_AI_GENERAL_BROWSE,
+        "浏览…",
+        (INNER_X + INNER_WIDTH - 80, ui.y, 80, 28),
+    );
     ui.y += 42;
     ui.button(ID_AI_COMMANDS, "管理 AI 指令…", (INNER_X, ui.y, 160, 32));
     ui.y += 42;
@@ -1354,16 +1385,42 @@ fn build_at_scale(hwnd: HWND, scale: f32) -> i32 {
     ui.end_card();
 
     ui.begin_card("截图识别", "浅色原生截图工具", 6);
-    ui.label("为截图识字选择视觉 GGUF 模型及对应的 projector GGUF 文件。");
+    ui.label("为截图识字选择 Paddle 模型文件；Qwen 视觉理解另选独立的投影 GGUF。");
+    ui.hotkey(ID_SCREEN_HOTKEY, "全局截图快捷键");
     for (label, edit_id, browse_id) in [
         ("识字模型", ID_AI_OCR_MODEL, ID_AI_OCR_MODEL_BROWSE),
-        ("Projector", ID_AI_OCR_PROJECTOR, ID_AI_OCR_PROJECTOR_BROWSE),
+        (
+            "Paddle Projector",
+            ID_AI_OCR_PROJECTOR,
+            ID_AI_OCR_PROJECTOR_BROWSE,
+        ),
+        (
+            "Qwen 视觉投影",
+            ID_AI_VISION_PROJECTOR,
+            ID_AI_VISION_PROJECTOR_BROWSE,
+        ),
     ] {
-        ui.control(w!("STATIC"), label, WINDOW_STYLE(0), 0,
-            (INNER_X, ui.y + 4, 80, 22), ui.fonts.body);
-        ui.control(w!("EDIT"), "", WINDOW_STYLE((ES_AUTOHSCROLL | ES_READONLY) as u32) | WS_BORDER | WS_TABSTOP,
-            edit_id, (INNER_X + 80, ui.y, INNER_WIDTH - 80 - 90, 28), ui.fonts.body);
-        ui.button(browse_id, "浏览…", (INNER_X + INNER_WIDTH - 80, ui.y, 80, 28));
+        ui.control(
+            w!("STATIC"),
+            label,
+            WINDOW_STYLE(0),
+            0,
+            (INNER_X, ui.y + 4, 80, 22),
+            ui.fonts.body,
+        );
+        ui.control(
+            w!("EDIT"),
+            "",
+            WINDOW_STYLE((ES_AUTOHSCROLL | ES_READONLY) as u32) | WS_BORDER | WS_TABSTOP,
+            edit_id,
+            (INNER_X + 80, ui.y, INNER_WIDTH - 80 - 90, 28),
+            ui.fonts.body,
+        );
+        ui.button(
+            browse_id,
+            "浏览…",
+            (INNER_X + INNER_WIDTH - 80, ui.y, 80, 28),
+        );
         ui.y += 38;
     }
     ui.button(ID_SCREEN_OCR, "识字", (INNER_X, ui.y, 110, 32));
@@ -1417,6 +1474,10 @@ fn build_at_scale(hwnd: HWND, scale: f32) -> i32 {
         let _ = SetWindowTextW(
             item(hwnd, ID_AI_OCR_PROJECTOR),
             &HSTRING::from(read_string(AI_OCR_PROJECTOR_PATH).unwrap_or_default()),
+        );
+        let _ = SetWindowTextW(
+            item(hwnd, ID_AI_VISION_PROJECTOR),
+            &HSTRING::from(read_string(AI_VISION_PROJECTOR_PATH).unwrap_or_default()),
         );
     }
     let content = ui
@@ -1777,7 +1838,9 @@ fn choose_ocr_file(hwnd: HWND, value_name: &str, control_id: i32, description: &
         let n = wide.len().min(buffer.len() - 1);
         buffer[..n].copy_from_slice(&wide[..n]);
     }
-    let mut filter: Vec<u16> = "GGUF 模型 (*.gguf)\0*.gguf\0所有文件\0*.*\0\0".encode_utf16().collect();
+    let mut filter: Vec<u16> = "GGUF 模型 (*.gguf)\0*.gguf\0所有文件\0*.*\0\0"
+        .encode_utf16()
+        .collect();
     let mut dialog = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: hwnd,
@@ -1793,9 +1856,18 @@ fn choose_ocr_file(hwnd: HWND, value_name: &str, control_id: i32, description: &
     let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
     let path = String::from_utf16_lossy(&buffer[..len]);
     if save_string(value_name, &path) {
-        unsafe { let _ = SetWindowTextW(item(hwnd, control_id), &HSTRING::from(path)); }
+        unsafe {
+            let _ = SetWindowTextW(item(hwnd, control_id), &HSTRING::from(path));
+        }
     } else {
-        unsafe { MessageBoxW(Some(hwnd), &HSTRING::from(format!("无法保存{description}路径。")), &HSTRING::from(TITLE), MB_OK | MB_ICONWARNING); }
+        unsafe {
+            MessageBoxW(
+                Some(hwnd),
+                &HSTRING::from(format!("无法保存{description}路径。")),
+                &HSTRING::from(TITLE),
+                MB_OK | MB_ICONWARNING,
+            );
+        }
     }
 }
 
@@ -1803,17 +1875,33 @@ fn launch_screen(hwnd: HWND, mode: &str) {
     if mode == "translate" {
         let enabled = CONFIG.with(|config| config.borrow().ai_enabled);
         if !enabled {
-            unsafe { MessageBoxW(Some(hwnd), w!("翻译需要 AI 服务，请先在“AI 功能”中开启 AI。"), &HSTRING::from(TITLE), MB_OK | MB_ICONINFORMATION); }
+            unsafe {
+                MessageBoxW(
+                    Some(hwnd),
+                    w!("翻译需要 AI 服务，请先在“AI 功能”中开启 AI。"),
+                    &HSTRING::from(TITLE),
+                    MB_OK | MB_ICONINFORMATION,
+                );
+            }
             return;
         }
         ensure_ai_running(true);
     }
     let exe = exe_dir().join("wubi-ai.exe");
     if !exe.is_file() {
-        unsafe { MessageBoxW(Some(hwnd), w!("未找到同目录下的 wubi-ai.exe。"), &HSTRING::from(TITLE), MB_OK | MB_ICONWARNING); }
+        unsafe {
+            MessageBoxW(
+                Some(hwnd),
+                w!("未找到同目录下的 wubi-ai.exe。"),
+                &HSTRING::from(TITLE),
+                MB_OK | MB_ICONWARNING,
+            );
+        }
         return;
     }
-    unsafe { let _ = ShowWindow(hwnd, SW_MINIMIZE); }
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+    }
     let result = std::process::Command::new(exe)
         .args(["--screen", mode])
         .creation_flags(0x0800_0000)
@@ -1821,7 +1909,12 @@ fn launch_screen(hwnd: HWND, mode: &str) {
     if let Err(error) = result {
         unsafe {
             let _ = ShowWindow(hwnd, SW_RESTORE);
-            MessageBoxW(Some(hwnd), &HSTRING::from(format!("无法启动截图工具：{error}")), &HSTRING::from(TITLE), MB_OK | MB_ICONWARNING);
+            MessageBoxW(
+                Some(hwnd),
+                &HSTRING::from(format!("无法启动截图工具：{error}")),
+                &HSTRING::from(TITLE),
+                MB_OK | MB_ICONWARNING,
+            );
         }
     }
 }
@@ -1833,7 +1926,9 @@ fn choose_general_model(hwnd: HWND) {
         let n = wide.len().min(buffer.len() - 1);
         buffer[..n].copy_from_slice(&wide[..n]);
     }
-    let mut filter: Vec<u16> = "Qwen3 GGUF 模型 (*.gguf)\0*.gguf\0所有文件\0*.*\0\0".encode_utf16().collect();
+    let mut filter: Vec<u16> = "Qwen3 GGUF 模型 (*.gguf)\0*.gguf\0所有文件\0*.*\0\0"
+        .encode_utf16()
+        .collect();
     let mut dialog = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
         hwndOwner: hwnd,
@@ -1847,9 +1942,18 @@ fn choose_general_model(hwnd: HWND) {
         let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
         let path = String::from_utf16_lossy(&buffer[..len]);
         if save_string(AI_GENERAL_MODEL_PATH, &path) {
-            unsafe { let _ = SetWindowTextW(item(hwnd, ID_AI_GENERAL_MODEL), &HSTRING::from(path)); }
+            unsafe {
+                let _ = SetWindowTextW(item(hwnd, ID_AI_GENERAL_MODEL), &HSTRING::from(path));
+            }
         } else {
-            unsafe { MessageBoxW(Some(hwnd), w!("无法保存通用模型路径。"), &HSTRING::from(TITLE), MB_OK | MB_ICONWARNING); }
+            unsafe {
+                MessageBoxW(
+                    Some(hwnd),
+                    w!("无法保存通用模型路径。"),
+                    &HSTRING::from(TITLE),
+                    MB_OK | MB_ICONWARNING,
+                );
+            }
         }
     }
 }
@@ -1961,7 +2065,15 @@ fn clear_association_learning(hwnd: HWND) {
 fn on_command(hwnd: HWND, id: i32, code: u32) {
     // SetWindowTextW on the read-only model edit sends synchronous notifications.
     // These are not user edits and must not re-enter the settings store.
-    if matches!(id, ID_AI_MODEL | ID_AI_STATE | ID_AI_GENERAL_MODEL | ID_AI_OCR_MODEL | ID_AI_OCR_PROJECTOR) {
+    if matches!(
+        id,
+        ID_AI_MODEL
+            | ID_AI_STATE
+            | ID_AI_GENERAL_MODEL
+            | ID_AI_OCR_MODEL
+            | ID_AI_OCR_PROJECTOR
+            | ID_AI_VISION_PROJECTOR
+    ) {
         return;
     }
     if code == BN_CLICKED && id == ID_THEME {
@@ -1989,7 +2101,21 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
         return;
     }
     if code == BN_CLICKED && id == ID_AI_OCR_PROJECTOR_BROWSE {
-        choose_ocr_file(hwnd, AI_OCR_PROJECTOR_PATH, ID_AI_OCR_PROJECTOR, "Projector");
+        choose_ocr_file(
+            hwnd,
+            AI_OCR_PROJECTOR_PATH,
+            ID_AI_OCR_PROJECTOR,
+            "Paddle Projector",
+        );
+        return;
+    }
+    if code == BN_CLICKED && id == ID_AI_VISION_PROJECTOR_BROWSE {
+        choose_ocr_file(
+            hwnd,
+            AI_VISION_PROJECTOR_PATH,
+            ID_AI_VISION_PROJECTOR,
+            "Qwen 视觉投影",
+        );
         return;
     }
     if code == BN_CLICKED && matches!(id, ID_SCREEN_OCR | ID_SCREEN_TRANSLATE | ID_SCREEN_TABLE) {
@@ -2070,6 +2196,14 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
             ID_AI_ENABLE if clicked => config.ai_enabled = checked(hwnd, id),
             ID_AI_CPU_ONLY if clicked => config.ai_cpu_only = checked(hwnd, id),
             ID_AI_HOTKEY_ENABLE if clicked => config.ai_hotkey_enabled = checked(hwnd, id),
+            ID_SCREEN_HOTKEY if code == EN_CHANGE => {
+                let value = unsafe { SendMessageW(item(hwnd, id), HKM_GETHOTKEY, None, None) }.0;
+                let key = from_hotkey_control(value as usize);
+                if !valid_global_hotkey(key) || key == config.screenshot_hotkey {
+                    return None;
+                }
+                config.screenshot_hotkey = key;
+            }
             ID_AI_TRANSLATE_KEY if code == EN_CHANGE => {
                 let value = unsafe { SendMessageW(item(hwnd, id), HKM_GETHOTKEY, None, None) }.0;
                 let key = from_hotkey_control(value as usize);
