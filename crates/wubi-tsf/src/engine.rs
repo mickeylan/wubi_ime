@@ -2,6 +2,8 @@
 
 use crate::candidate_window::{CandidateAction, EXPANDED_LIMIT};
 use crate::fullscreen;
+use crate::glossary::GlossStyle;
+use crate::learn_sink;
 use crate::learning_store;
 use crate::lexicon::{dll_dir, lexicon, mix_if_ready, refresh_user_table, warm_mix};
 use crate::settings_store;
@@ -34,6 +36,7 @@ use wubi_ime_core::punct::{full_shape, has_full_width, Punctuator};
 use wubi_ime_core::{Outcome, Session};
 use wubi_lex::user_table_store::UserTableStore;
 use wubi_lex::{AssociationIndex, Candidate, Lexicon};
+use wubi_lex::learning::SourceType;
 
 const VK_BACK: u16 = 0x08;
 const VK_RETURN: u16 = 0x0D;
@@ -63,6 +66,13 @@ const SHIFT_TAP: Duration = Duration::from_millis(500);
 /// blocking the key handler on filesystem I/O.
 const ENGLISH_REFRESH: Duration = Duration::from_secs(5);
 
+/// What asked for a glossary translation: a key chord or a mouse click.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlossaryTrigger {
+    Key,
+    Mouse,
+}
+
 /// Document-side work performed inside a TSF edit session.
 #[derive(Clone, Debug)]
 pub enum DocOp {
@@ -71,6 +81,17 @@ pub enum DocOp {
     CandidateSelect {
         generation: u64,
         offset: usize,
+    },
+    /// Commit the English text of a displayed candidate's sense instead of the
+    /// Chinese word. Validated again under the document write lock.
+    GlossarySelect {
+        index: usize,
+        sense: usize,
+        trigger: GlossaryTrigger,
+        generation: Option<u64>,
+        /// Keyboard selections have no popup generation to match, so the word
+        /// captured on key-down must still be at the same displayed index.
+        expected_word: Option<String>,
     },
     /// Replace the composition text with the typed code letters.
     Update {
@@ -264,6 +285,7 @@ fn cancel_active_composition(state: &SharedState) {
                 context: ctx.clone(),
                 op: DocOp::Cancel,
                 english: None,
+                learn_word: None,
             }
             .into();
             unsafe {
@@ -324,6 +346,14 @@ impl ITfKeyEventSink_Impl for EventSink_Impl {
                 return Ok(BOOL(1));
             }
         }
+        if {
+            let st = lock(&self.state);
+            glossary_key_target(&st, vk, ctrl_down(), shift_down(), alt_down(), win_down())
+        }
+        .is_some()
+        {
+            return Ok(BOOL(1));
+        }
         if modifiers_down() {
             trace!("OnTestKeyDown vk={vk:#x} -> 0 (modifier down)");
             return Ok(BOOL(0));
@@ -379,6 +409,41 @@ impl ITfKeyEventSink_Impl for EventSink_Impl {
             if crate::ai::on_key(&self.state, context, vk) {
                 return Ok(BOOL(1));
             }
+        }
+        let glossary_target = {
+            let st = lock(&self.state);
+            glossary_key_target(&st, vk, ctrl_down(), shift_down(), alt_down(), win_down())
+                .and_then(|(index, sense)| {
+                    glossary_word_at(&st, index).map(|word| (index, sense, word))
+                })
+        };
+        if let Some((index, sense, expected_word)) = glossary_target {
+            let Some(context) = pic.cloned() else {
+                return Ok(BOOL(0));
+            };
+            let tid = {
+                let mut st = lock(&self.state);
+                st.context = Some(context.clone());
+                st.tid
+            };
+            watch_context(&self.state, &context);
+            let edited = run_edit(
+                &self.state,
+                &context,
+                tid,
+                DocOp::GlossarySelect {
+                    index,
+                    sense,
+                    trigger: GlossaryTrigger::Key,
+                    generation: None,
+                    expected_word: Some(expected_word),
+                },
+                TF_ES_ASYNCDONTCARE,
+            );
+            if !edited {
+                refresh_window(&mut lock(&self.state));
+            }
+            return Ok(BOOL(1));
         }
         if modifiers_down() {
             return Ok(BOOL(0));
@@ -608,6 +673,9 @@ pub struct EditSession {
     pub context: ITfContext,
     pub op: DocOp,
     english: Option<String>,
+    /// Original Chinese word of a glossary commit, which the English text in
+    /// `Commit` no longer carries. `None` for every other edit session.
+    learn_word: Option<String>,
 }
 
 impl ITfEditSession_Impl for EditSession_Impl {
@@ -645,7 +713,48 @@ impl EditSession {
                     state: Arc::clone(&self.state),
                     context: self.context.clone(),
                     english,
+                    learn_word: None,
                     op,
+                }
+                .apply(ec)?;
+                return Ok(());
+            }
+            DocOp::GlossarySelect {
+                index,
+                sense,
+                trigger,
+                generation,
+                expected_word,
+            } => {
+                let (text, word) = {
+                    let mut st = lock(&self.state);
+                    if st.context.as_ref().map(Interface::as_raw) != Some(self.context.as_raw())
+                        || !glossary_select_allowed(&st, *trigger, *generation)
+                    {
+                        return Ok(());
+                    }
+                    let Some(word) = glossary_word_at(&st, *index) else {
+                        return Ok(());
+                    };
+                    if expected_word.as_deref().is_some_and(|expected| expected != word) {
+                        return Ok(());
+                    }
+                    let Some(text) = st.glossary.translation(&word, *sense) else {
+                        return Ok(());
+                    };
+                    // Cancel the typed code (and any staged selection); the
+                    // translation is what reaches the document. No association
+                    // word and no separator is added.
+                    let _ = st.session.take_raw();
+                    st.candidate_window.hide();
+                    (text, word)
+                };
+                EditSession {
+                    state: Arc::clone(&self.state),
+                    context: self.context.clone(),
+                    english: None,
+                    learn_word: Some(word),
+                    op: DocOp::Commit { text, next: None },
                 }
                 .apply(ec)?;
                 return Ok(());
@@ -691,9 +800,10 @@ impl EditSession {
                 let caret = unsafe { range.Clone() }
                     .ok()
                     .filter(|r| unsafe { r.Collapse(ec, TF_ANCHOR_END).is_ok() });
+                let sensitive = crate::ai::sensitive_range(&self.context, ec, &range);
                 let eligible = self.english.as_deref().is_some_and(|w| text.trim_end() == w)
-                    && !crate::ai::sensitive_range(&self.context, ec, &range);
-                let learning = {
+                    && !sensitive;
+                let (learning, learn) = {
                     let mut st = lock(&self.state);
                     if st.thread_focus
                         && st.chinese
@@ -709,12 +819,19 @@ impl EditSession {
                         if next.is_some() || st.session.is_composing() {
                             clear_association(&mut st);
                         }
-                        learning
+                        let learn =
+                            commit_learning(&st, text, self.learn_word.as_deref(), sensitive, true);
+                        (learning, learn)
                     } else {
                         reset_association(&mut st);
-                        None
+                        (None, None)
                     }
                 };
+                // Enqueued after the state lock is released: the key path never
+                // waits for the learning file.
+                if let Some((path, word, source)) = learn {
+                    learn_sink::record(&path, &word, source);
+                }
                 if eligible {
                     if let (Some(store), Some(word)) =
                         (wubi_ime_core::config::EnglishStore::user(), learning)
@@ -815,6 +932,18 @@ fn modifiers_down() -> bool {
             .iter()
             .any(|key| GetKeyState(key.0 as i32) < 0)
     }
+}
+
+fn ctrl_down() -> bool {
+    unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 }
+}
+
+fn alt_down() -> bool {
+    unsafe { GetKeyState(VK_MENU.0 as i32) < 0 }
+}
+
+fn win_down() -> bool {
+    unsafe { [VK_LWIN, VK_RWIN].iter().any(|key| GetKeyState(key.0 as i32) < 0) }
 }
 
 fn shift_down() -> bool {
@@ -1100,6 +1229,7 @@ fn run_edit(
         state: Arc::clone(state),
         context: context.clone(),
         english: lock(state).session.take_english_learning(),
+        learn_word: None,
         op,
     }
     .into();
@@ -1222,6 +1352,68 @@ fn candidate_action_allowed(st: &State, generation: u64) -> bool {
         && st.candidate_window.is_current(generation)
 }
 
+/// The word shown at `index` in the current popup: the expanded view uses its
+/// own bound, the collapsed popup shows exactly the current keyboard page.
+fn glossary_word_at(st: &State, index: usize) -> Option<String> {
+    let limit = if st.candidate_window.is_expanded() {
+        EXPANDED_LIMIT
+    } else {
+        st.session.candidates().len()
+    };
+    st.session
+        .display_candidates(limit)
+        .get(index)
+        .map(|candidate| candidate.word.clone())
+}
+
+/// Every non-configuration precondition for committing a translation. The
+/// configured switch differs by trigger, and a mouse click additionally has to
+/// match the generation of the list it was drawn from.
+fn glossary_select_allowed(
+    st: &State,
+    trigger: GlossaryTrigger,
+    generation: Option<u64>,
+) -> bool {
+    st.thread_focus
+        && st.chinese
+        && st.glossary.is_active()
+        && st.session.is_composing()
+        && st.association_items.is_empty()
+        && !st.session.is_inline_ascii()
+        && st.candidate_window.is_visible()
+        && match trigger {
+            GlossaryTrigger::Key => st.bi_gloss_ctrl,
+            GlossaryTrigger::Mouse => {
+                st.bi_gloss_mouse && generation.is_some_and(|g| candidate_action_allowed(st, g))
+            }
+        }
+}
+
+/// Pure Ctrl+digit decision, with the modifier state passed in so tests never
+/// depend on the user's keyboard. Returns `(candidate index, sense)` only when
+/// the popup is visible, the switch is on, the list has that entry, and the
+/// dictionary really has that sense; otherwise the key is left alone.
+fn glossary_key_target(
+    st: &State,
+    vk: u16,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    win: bool,
+) -> Option<(usize, usize)> {
+    if !ctrl || alt || win || !((VK_0 + 1)..=VK_9).contains(&vk) {
+        return None;
+    }
+    if !glossary_select_allowed(st, GlossaryTrigger::Key, None) {
+        return None;
+    }
+    let index = (vk - VK_0 - 1) as usize;
+    let sense = usize::from(shift);
+    let word = glossary_word_at(st, index)?;
+    st.glossary.translation(&word, sense)?;
+    Some((index, sense))
+}
+
 fn candidate_selection(session: &mut Session, offset: usize) -> DocOp {
     let out = session.select_candidate(offset);
     outcome_to_op(out, session).1
@@ -1257,6 +1449,27 @@ fn on_candidate_action(state: &Weak<Mutex<State>>, generation: u64, action: Cand
                     context,
                     st.tid,
                     DocOp::CandidateSelect { generation, offset },
+                )
+            }
+            CandidateAction::Gloss(index) => {
+                // With the mouse switch off, a click on the definition stays a
+                // no-op; it must never fall back to selecting the Chinese word.
+                if !st.bi_gloss_mouse {
+                    return;
+                }
+                let Some(context) = st.context.clone() else {
+                    return;
+                };
+                (
+                    context,
+                    st.tid,
+                    DocOp::GlossarySelect {
+                        index,
+                        sense: 0,
+                        trigger: GlossaryTrigger::Mouse,
+                        generation: Some(generation),
+                        expected_word: None,
+                    },
                 )
             }
             CandidateAction::Page(direction) => {
@@ -1394,6 +1607,25 @@ fn apply_config(st: &mut State, activating: bool) {
         config.ai_translate_key
     } else {
         0
+    };
+    // While the option is off, neither the registry path nor the file is read.
+    let glossary_path = if config.bi_gloss {
+        settings_store::bi_gloss_path()
+    } else {
+        None
+    };
+    st.glossary.apply(config.bi_gloss, glossary_path.as_deref());
+    // Stored separately from the display switch: with both off, showing
+    // definitions changes no key and no mouse action.
+    st.bi_gloss_ctrl = config.bi_gloss_ctrl;
+    st.bi_gloss_mouse = config.bi_gloss_mouse;
+    st.bi_gloss_style = GlossStyle::from_u32(config.bi_gloss_mode);
+    st.bi_learn_enable = config.bi_learn_enable;
+    // While off, neither the registry path nor the learning file is read.
+    st.bi_learn_path = if config.bi_learn_enable {
+        settings_store::bi_learn_path()
+    } else {
+        None
     };
     if !st.association_enabled {
         clear_association(st);
@@ -1806,6 +2038,33 @@ fn is_chinese_word(text: &str) -> bool {
         })
 }
 
+/// What one successful commit may add to the local P6 learning record.
+/// `sensitive` is the fail-closed input-scope result (unknown counts as
+/// sensitive, so no password or unidentified field is ever recorded) and
+/// `same_context` says the document is still the one that was composed in.
+/// The decision is pure so tests never need a live text store.
+fn commit_learning(
+    st: &State,
+    text: &str,
+    learn_word: Option<&str>,
+    sensitive: bool,
+    same_context: bool,
+) -> Option<(std::path::PathBuf, String, SourceType)> {
+    if sensitive || !same_context || !st.thread_focus || !st.bi_learn_enable {
+        return None;
+    }
+    let path = st.bi_learn_path.clone()?;
+    let (word, source) = match learn_word {
+        // A glossary commit typed English; the original Chinese candidate is
+        // the word being learned.
+        Some(word) => (word, SourceType::Gloss),
+        None if is_chinese_word(text) => (text, SourceType::Candidate),
+        // English, digits and punctuation are not candidate words.
+        None => return None,
+    };
+    Some((path, word.to_string(), source))
+}
+
 /// Called only after EndComposition succeeds, so failed/read-only edits neither
 /// learn nor expose document text through association suggestions.
 fn association_commit_success(st: &mut State, word: &str) {
@@ -1918,9 +2177,10 @@ fn refresh_window(st: &mut State) {
         );
         return;
     }
+    let expanded = st.candidate_window.is_expanded();
     let view = if !st.thread_focus {
         None
-    } else if st.candidate_window.is_expanded() {
+    } else if expanded {
         candidate_view_limit(&st.session, EXPANDED_LIMIT)
     } else {
         candidate_view(&st.session)
@@ -1930,8 +2190,31 @@ fn refresh_window(st: &mut State) {
         let groups = (0..items.len())
             .map(|i| st.session.candidate_group_start(i))
             .collect();
-        st.candidate_window
-            .show_grouped(&code, &items, selected, anchor, groups);
+        // Annotations only decorate the ordinary candidate view, and only
+        // while a dictionary is active. Order, selection and paging stay in
+        // the unchanged item list; a missing definition is an empty string.
+        if st.glossary.is_active() {
+            let limit = if expanded {
+                EXPANDED_LIMIT
+            } else {
+                st.session.candidates().len()
+            };
+            let words: Vec<String> = st
+                .session
+                .display_candidates(limit)
+                .iter()
+                .map(|candidate| candidate.word.clone())
+                .collect();
+            let annotations = st
+                .glossary
+                .annotations_styled(&words, st.bi_gloss_style);
+            st.candidate_window.show_grouped_with_annotations(
+                &code, &items, selected, anchor, groups, annotations,
+            );
+        } else {
+            st.candidate_window
+                .show_grouped(&code, &items, selected, anchor, groups);
+        }
     } else {
         st.candidate_window.hide();
         if !st.session.is_composing() {
@@ -2021,6 +2304,210 @@ mod com_object_tests {
         st.thread_focus = true;
         refresh_window(&mut st);
         assert!(candidate_action_allowed(&st, 3));
+    }
+
+    #[test]
+    fn glossary_annotations_align_with_candidates_and_never_touch_the_plain_view() {
+        let lex = Lexicon::from_bytes(wubi_lex::build_lexicon(&[
+            ("aa", 1, "工作"),
+            ("aa", 2, "工伤"),
+            ("aa", 3, "工"),
+        ]))
+        .unwrap();
+        let path = crate::glossary::write_dictionary(
+            "engine",
+            &[
+                ("工作", "n.", "work"),
+                ("工伤", "", "injury"),
+            ],
+        );
+        let mut st = State::new();
+        st.thread_focus = true;
+        st.glossary.apply(true, Some(&path));
+        for letter in "aa".chars() {
+            st.session.type_letter(letter, &lex);
+        }
+        refresh_window(&mut st);
+        let (items, visible) = st.candidate_window.shown_items();
+        let notes = st.candidate_window.shown_annotations();
+        assert!(visible);
+        assert_eq!(items, ["1. 工作", "2. 工伤", "3. 工"]);
+        assert_eq!(notes.len(), items.len());
+        assert_eq!(notes, ["n. work", "injury", ""]);
+
+        // The association page keeps its old, annotation-free presentation.
+        st.association_items = vec!["工人".into()];
+        refresh_window(&mut st);
+        assert!(st.candidate_window.shown_annotations().is_empty());
+        assert_eq!(st.candidate_window.shown_items().0, ["1. 工人"]);
+        st.association_items.clear();
+
+        // Turning the option off drops the dictionary and the annotations;
+        // the candidate list itself is unchanged.
+        st.glossary.apply(false, Some(&path));
+        refresh_window(&mut st);
+        assert!(st.candidate_window.shown_annotations().is_empty());
+        assert_eq!(st.candidate_window.shown_items().0, items);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn glossary_style_switch_changes_annotations_and_off_hides_them() {
+        let lex = Lexicon::from_bytes(wubi_lex::build_lexicon(&[("aa", 1, "工作")])).unwrap();
+        let path = crate::glossary::write_dictionary_with_fields(
+            "engine-style",
+            &[(
+                "工作", "work", "n.", "gōngzuò", "awu", "/ɡɒn/", "I work",
+            )],
+        );
+        let mut st = State::new();
+        assert_eq!(st.bi_gloss_style, GlossStyle::Concise);
+        st.thread_focus = true;
+        st.glossary.apply(true, Some(&path));
+        for letter in "aa".chars() {
+            st.session.type_letter(letter, &lex);
+        }
+        for (style, expected) in [
+            (GlossStyle::Concise, "n. work"),
+            (GlossStyle::Standard, "gōngzuò work"),
+            (
+                GlossStyle::Detailed,
+                "gōngzuò · n. work · /ɡɒn/ · I work",
+            ),
+            (GlossStyle::Coding, "awu gōngzuò"),
+        ] {
+            st.bi_gloss_style = style;
+            refresh_window(&mut st);
+            assert_eq!(
+                st.candidate_window.shown_annotations(),
+                [expected],
+                "{style:?}"
+            );
+            assert_eq!(
+                st.candidate_window.shown_items().0,
+                ["1. 工作"],
+                "the style must not change candidates"
+            );
+        }
+
+        st.glossary.apply(false, Some(&path));
+        refresh_window(&mut st);
+        assert!(st.candidate_window.shown_annotations().is_empty());
+        assert_eq!(st.candidate_window.shown_items().0, ["1. 工作"]);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn ctrl_digits_choose_translations_only_while_every_condition_holds() {
+        let lex = Lexicon::from_bytes(wubi_lex::build_lexicon(&[
+            ("aa", 1, "工作"),
+            ("aa", 2, "工伤"),
+        ]))
+        .unwrap();
+        let path = crate::glossary::write_dictionary(
+            "engine-select",
+            &[("工作", "n.", "work"), ("工作", "v.", "do work")],
+        );
+        let mut st = State::new();
+        st.thread_focus = true;
+        st.glossary.apply(true, Some(&path));
+        st.bi_gloss_ctrl = true;
+        for letter in "aa".chars() {
+            st.session.type_letter(letter, &lex);
+        }
+        refresh_window(&mut st);
+        assert!(st.candidate_window.is_visible());
+
+        // Ctrl+1 takes the first sense; Ctrl+Shift+1 takes the second.
+        assert_eq!(
+            glossary_key_target(&st, VK_0 + 1, true, false, false, false),
+            Some((0, 0))
+        );
+        assert_eq!(
+            glossary_key_target(&st, VK_0 + 1, true, true, false, false),
+            Some((0, 1))
+        );
+        assert_eq!(st.glossary.translation("工作", 1).as_deref(), Some("do work"));
+        // A candidate without an entry, and an index past the page, pass through.
+        assert_eq!(
+            glossary_key_target(&st, VK_0 + 2, true, false, false, false),
+            None
+        );
+        assert_eq!(
+            glossary_key_target(&st, VK_0 + 9, true, false, false, false),
+            None
+        );
+        // Alt, Win, and no Ctrl are shortcuts or plain input, never this chord.
+        for (ctrl, alt, win) in [(true, true, false), (true, false, true), (false, false, false)] {
+            assert_eq!(
+                glossary_key_target(&st, VK_0 + 1, ctrl, false, alt, win),
+                None
+            );
+        }
+        // The switch keeps Ctrl+1 transparent while it is off.
+        st.bi_gloss_ctrl = false;
+        assert_eq!(
+            glossary_key_target(&st, VK_0 + 1, true, false, false, false),
+            None
+        );
+        st.bi_gloss_ctrl = true;
+        // An invisible popup has no target.
+        st.candidate_window.hide();
+        assert_eq!(
+            glossary_key_target(&st, VK_0 + 1, true, false, false, false),
+            None
+        );
+        refresh_window(&mut st);
+        assert!(st.candidate_window.is_visible());
+        // The association page keeps its old presentation and behavior.
+        st.association_items = vec!["工人".into()];
+        refresh_window(&mut st);
+        assert_eq!(
+            glossary_key_target(&st, VK_0 + 1, true, false, false, false),
+            None
+        );
+        st.association_items.clear();
+        refresh_window(&mut st);
+
+        // A missing dictionary is a miss even with the popup visible.
+        st.glossary.apply(false, Some(&path));
+        refresh_window(&mut st);
+        assert_eq!(
+            glossary_key_target(&st, VK_0 + 1, true, false, false, false),
+            None
+        );
+
+        // Mouse clicks need their own switch and the current generation.
+        st.glossary.apply(true, Some(&path));
+        refresh_window(&mut st);
+        let generation = (0..64)
+            .find(|&g| st.candidate_window.is_current(g))
+            .expect("visible generation");
+        st.bi_gloss_mouse = false;
+        assert!(!glossary_select_allowed(
+            &st,
+            GlossaryTrigger::Mouse,
+            Some(generation)
+        ));
+        st.bi_gloss_mouse = true;
+        assert!(glossary_select_allowed(
+            &st,
+            GlossaryTrigger::Mouse,
+            Some(generation)
+        ));
+        assert!(!glossary_select_allowed(
+            &st,
+            GlossaryTrigger::Mouse,
+            Some(generation + 1)
+        ));
+        // Inline English never commits a translation.
+        st.session.enter_inline_ascii(None);
+        assert!(!glossary_select_allowed(
+            &st,
+            GlossaryTrigger::Key,
+            None
+        ));
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -2487,6 +2974,54 @@ mod com_object_tests {
         st.association_index = Some(Arc::new(AssociationIndex::new(&lex, None)));
         association_commit_success(&mut st, "甲");
         assert!(st.association_items.is_empty());
+    }
+
+    #[test]
+    fn commit_learning_records_only_enabled_known_whitelisted_commits() {
+        let path = std::path::PathBuf::from(r"C:\tmp\wubi-learning.json");
+        let mut st = State::new();
+        st.bi_learn_path = Some(path.clone());
+        assert!(
+            commit_learning(&st, "中国", None, false, true).is_none(),
+            "the record stays off by default"
+        );
+        st.bi_learn_enable = true;
+        assert!(
+            commit_learning(&st, "中国", None, false, true).is_none(),
+            "an unfocused thread never records"
+        );
+        st.thread_focus = true;
+        assert_eq!(
+            commit_learning(&st, "中国", None, false, true),
+            Some((path.clone(), "中国".to_string(), SourceType::Candidate))
+        );
+        for text in ["work", "中国，", "，", "123", ""] {
+            assert!(
+                commit_learning(&st, text, None, false, true).is_none(),
+                "{text:?} is not a plain Chinese candidate"
+            );
+        }
+        assert_eq!(
+            commit_learning(&st, "work", Some("工作"), false, true),
+            Some((path.clone(), "工作".to_string(), SourceType::Gloss)),
+            "a glossary commit learns the original Chinese word"
+        );
+
+        // Password fields and fields whose input scope cannot be identified
+        // are both reported as sensitive by the fail-closed check.
+        assert!(commit_learning(&st, "中国", None, true, true).is_none());
+        st.thread_focus = false;
+        assert!(commit_learning(&st, "中国", None, false, true).is_none());
+        st.thread_focus = true;
+        assert!(commit_learning(&st, "中国", None, false, false).is_none());
+        st.bi_learn_enable = false;
+        assert!(commit_learning(&st, "中国", None, false, true).is_none());
+        st.bi_learn_enable = true;
+        st.bi_learn_path = None;
+        assert!(
+            commit_learning(&st, "中国", None, false, true).is_none(),
+            "no configured path means no record, never a guessed location"
+        );
     }
 
     #[test]

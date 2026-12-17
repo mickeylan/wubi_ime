@@ -28,6 +28,22 @@ pub const ENGLISH_SPACE: &str = "EnglishSpaceEnable";
 pub const ENGLISH_CASE: &str = "EnglishCaseEnable";
 pub const ENGLISH_MODE: &str = "EnglishMode";
 
+/// Per-candidate bilingual glossary in the candidate popup (default off).
+pub const BI_GLOSS_ENABLE: &str = "BiGlossEnable";
+/// Ctrl+digit commits the highlighted candidate's translation (default off).
+pub const BI_GLOSS_CTRL: &str = "BiGlossCtrlSelect";
+/// Clicking a candidate's translation commits it (default off).
+pub const BI_GLOSS_MOUSE: &str = "BiGlossMouseSelect";
+/// How much of the first sense the candidate annotation shows:
+/// 0 concise (part of speech and English), 1 standard (pinyin and English),
+/// 2 detailed (pinyin, part of speech, IPA and example), 3 coding (Wubi code
+/// and pinyin). Other values fall back to 0.
+pub const BI_GLOSS_MODE: &str = "BiGlossMode";
+/// Count successfully committed words in the local P6 learning record
+/// (default off). The record path itself is a TSF setting, not a `Config`
+/// option, so this crate never chooses a file location.
+pub const BI_LEARN_ENABLE: &str = "BiLearnEnable";
+
 /// Registry key under `HKEY_CURRENT_USER`.
 pub const KEY: &str = r"Software\WubiIME\Settings";
 
@@ -166,6 +182,20 @@ pub struct Config {
     pub english_case: bool,
     /// 0 Wubi, 1 smart, 2 English.
     pub english_mode: u32,
+    /// Show a short bilingual definition beside each candidate. Off by
+    /// default; no dictionary is opened while it is off.
+    pub bi_gloss: bool,
+    /// Ctrl+digit commits the translation instead of the Chinese candidate.
+    /// Off by default, so displaying definitions never changes a key.
+    pub bi_gloss_ctrl: bool,
+    /// Clicking a candidate's translation commits it. Off by default, so a
+    /// click on the definition is ignored and never changes the input.
+    pub bi_gloss_mouse: bool,
+    /// How much of the first sense the annotation shows; 0 concise.
+    pub bi_gloss_mode: u32,
+    /// Record successfully committed words locally. Off by default; while it
+    /// is off nothing is read from or written to the learning file.
+    pub bi_learn_enable: bool,
 }
 
 impl Default for Config {
@@ -208,6 +238,11 @@ impl Default for Config {
             english_space: false,
             english_case: false,
             english_mode: 0,
+            bi_gloss: false,
+            bi_gloss_ctrl: false,
+            bi_gloss_mouse: false,
+            bi_gloss_mode: 0,
+            bi_learn_enable: false,
         }
     }
 }
@@ -285,6 +320,13 @@ impl Config {
             english_mode: get(ENGLISH_MODE)
                 .filter(|&mode| mode <= 2)
                 .unwrap_or(d.english_mode),
+            bi_gloss: flag(BI_GLOSS_ENABLE, d.bi_gloss),
+            bi_gloss_ctrl: flag(BI_GLOSS_CTRL, d.bi_gloss_ctrl),
+            bi_gloss_mouse: flag(BI_GLOSS_MOUSE, d.bi_gloss_mouse),
+            bi_gloss_mode: get(BI_GLOSS_MODE)
+                .filter(|&mode| mode <= 3)
+                .unwrap_or(d.bi_gloss_mode),
+            bi_learn_enable: flag(BI_LEARN_ENABLE, d.bi_learn_enable),
         }
     }
 
@@ -328,6 +370,11 @@ impl Config {
             (ENGLISH_SPACE, self.english_space as u32),
             (ENGLISH_CASE, self.english_case as u32),
             (ENGLISH_MODE, self.english_mode),
+            (BI_GLOSS_ENABLE, self.bi_gloss as u32),
+            (BI_GLOSS_CTRL, self.bi_gloss_ctrl as u32),
+            (BI_GLOSS_MOUSE, self.bi_gloss_mouse as u32),
+            (BI_GLOSS_MODE, self.bi_gloss_mode),
+            (BI_LEARN_ENABLE, self.bi_learn_enable as u32),
         ]
     }
 
@@ -382,6 +429,11 @@ mod tests {
             english_space: true,
             english_case: true,
             english_mode: 2,
+            bi_gloss: true,
+            bi_gloss_ctrl: true,
+            bi_gloss_mouse: true,
+            bi_gloss_mode: 2,
+            bi_learn_enable: true,
             ai_enabled: false,
             ai_cpu_only: true,
             ai_hotkey_enabled: false,
@@ -407,9 +459,80 @@ mod tests {
             AI_COMMIT_KEY => Some(HOTKEY_CTRL | 0x70),
             ENTER_KEY => Some(7),
             ENGLISH_MODE => Some(3),
+            BI_GLOSS_MODE => Some(4),
             _ => None,
         });
         assert_eq!(bad, Config::default());
+    }
+
+    #[test]
+    fn bilingual_glossary_is_off_unless_explicitly_enabled() {
+        assert!(!Config::default().bi_gloss);
+        assert!(!Config::from_values(|_| None).bi_gloss);
+        let enabled = Config::from_values(|name| (name == BI_GLOSS_ENABLE).then_some(1));
+        assert!(enabled.bi_gloss);
+        let disabled = Config::from_values(|name| (name == BI_GLOSS_ENABLE).then_some(0));
+        assert!(!disabled.bi_gloss);
+        let stored: HashMap<_, _> = enabled.values().into_iter().collect();
+        assert_eq!(stored.get(BI_GLOSS_ENABLE).copied(), Some(1));
+    }
+
+    #[test]
+    fn glossary_selection_switches_default_to_passthrough() {
+        let default = Config::default();
+        assert!(!default.bi_gloss_ctrl);
+        assert!(!default.bi_gloss_mouse);
+        assert_eq!(Config::from_values(|_| None), default);
+
+        let ctrl = Config::from_values(|name| (name == BI_GLOSS_CTRL).then_some(1));
+        assert!(ctrl.bi_gloss_ctrl);
+        assert!(!ctrl.bi_gloss_mouse);
+        let mouse = Config::from_values(|name| (name == BI_GLOSS_MOUSE).then_some(1));
+        assert!(mouse.bi_gloss_mouse);
+        assert!(!mouse.bi_gloss_ctrl);
+
+        let stored: HashMap<_, _> = Config::default().values().into_iter().collect();
+        assert_eq!(stored.get(BI_GLOSS_CTRL).copied(), Some(0));
+        assert_eq!(stored.get(BI_GLOSS_MOUSE).copied(), Some(0));
+    }
+
+    #[test]
+    fn glossary_display_mode_accepts_only_four_choices_and_round_trips() {
+        assert_eq!(Config::default().bi_gloss_mode, 0);
+        assert_eq!(Config::from_values(|_| None).bi_gloss_mode, 0);
+        for mode in 0..=3 {
+            let config = Config::from_values(|name| (name == BI_GLOSS_MODE).then_some(mode));
+            assert_eq!(config.bi_gloss_mode, mode);
+            let stored: HashMap<_, _> = config.values().into_iter().collect();
+            assert_eq!(stored.get(BI_GLOSS_MODE).copied(), Some(mode));
+            assert_eq!(
+                Config::from_values(|name| stored.get(name).copied()).bi_gloss_mode,
+                mode
+            );
+        }
+        for mode in [4, 5, 100, u32::MAX] {
+            let config = Config::from_values(|name| (name == BI_GLOSS_MODE).then_some(mode));
+            assert_eq!(
+                config.bi_gloss_mode, 0,
+                "an out-of-range mode falls back to concise"
+            );
+        }
+        let stored: HashMap<_, _> = Config::default().values().into_iter().collect();
+        assert_eq!(stored.get(BI_GLOSS_MODE).copied(), Some(0));
+    }
+
+    #[test]
+    fn learning_record_is_off_unless_explicitly_enabled() {
+        assert!(!Config::default().bi_learn_enable);
+        assert!(!Config::from_values(|_| None).bi_learn_enable);
+        let enabled = Config::from_values(|name| (name == BI_LEARN_ENABLE).then_some(1));
+        assert!(enabled.bi_learn_enable);
+        let disabled = Config::from_values(|name| (name == BI_LEARN_ENABLE).then_some(0));
+        assert!(!disabled.bi_learn_enable);
+        let stored: HashMap<_, _> = enabled.values().into_iter().collect();
+        assert_eq!(stored.get(BI_LEARN_ENABLE).copied(), Some(1));
+        let stored: HashMap<_, _> = Config::default().values().into_iter().collect();
+        assert_eq!(stored.get(BI_LEARN_ENABLE).copied(), Some(0));
     }
 
     #[test]

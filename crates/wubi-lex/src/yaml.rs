@@ -479,7 +479,7 @@ fn parse_single_scalar(s: &str, line_no: usize) -> Result<String, LexError> {
     Ok(s.to_string())
 }
 
-fn quote_if_needed(word: &str) -> String {
+pub(crate) fn quote_if_needed(word: &str) -> String {
     let needs_quote = word.is_empty()
         || word.starts_with('-')
         || word.starts_with('?')

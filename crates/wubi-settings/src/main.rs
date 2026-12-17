@@ -17,8 +17,10 @@ mod user_tables;
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::os::windows::process::CommandExt;
-use std::path::{Component, PathBuf, Prefix};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use theme::ThemeMode;
@@ -87,6 +89,9 @@ use wubi_ime_core::config::{
     MIN_CANDIDATES,
 };
 use wubi_ime_core::{CandidateOrder, EnterAction};
+use wubi_lex::mldict::{Coverage, Dictionary, MldictError};
+use wubi_lex::mldict_layered::MappedDictionary;
+use wubi_lex::mldict_store::DictionaryFile;
 const ID_ORDER: i32 = 117;
 const ID_FIFTH: i32 = 118;
 const ID_GROUP: i32 = 119;
@@ -124,6 +129,24 @@ const ID_SCREEN_AUTOSAVE: i32 = 215;
 const ID_SCREEN_AUTOSAVE_DIR: i32 = 216;
 const ID_SCREEN_AUTOSAVE_BROWSE: i32 = 217;
 const ID_SCREEN_AUTOSAVE_STATE: i32 = 218;
+const ID_BI_GLOSS: i32 = 219;
+const ID_BI_GLOSS_PATH: i32 = 220;
+const ID_BI_GLOSS_BROWSE: i32 = 221;
+const ID_BI_GLOSS_STATE: i32 = 222;
+const ID_BI_GLOSS_CTRL: i32 = 223;
+const ID_BI_GLOSS_MOUSE: i32 = 224;
+const ID_BI_GLOSS_MODE: i32 = 225;
+const ID_LEARN_ENABLE: i32 = 226;
+const ID_LEARN_STATE: i32 = 227;
+const ID_LEARN_EXPORT: i32 = 228;
+const ID_LEARN_CLEAR_30: i32 = 229;
+const ID_LEARN_CLEAR_ALL: i32 = 230;
+const ID_DICT_CHOOSE: i32 = 231;
+const ID_DICT_UPDATE: i32 = 232;
+const ID_DICT_RESTORE: i32 = 233;
+const ID_DICT_EXPORT: i32 = 234;
+const ID_DICT_STATE: i32 = 235;
+const BI_GLOSS_PATH: &str = "BiGlossPath";
 const SCREENSHOT_AUTOSAVE: &str = "ScreenshotAutosave";
 const SCREENSHOT_AUTOSAVE_DIR: &str = "ScreenshotAutosaveDir";
 const DRIVE_REMOTE: u32 = 4;
@@ -212,7 +235,7 @@ const ID_HINT: i32 = 161;
 const ID_TABS: i32 = 301;
 const ID_VIEWPORT: i32 = 302;
 const ID_THEME: i32 = 307;
-const SECTIONS: [&str; 8] = [
+const SECTIONS: [&str; 10] = [
     "常规",
     "按键",
     "外观",
@@ -221,7 +244,12 @@ const SECTIONS: [&str; 8] = [
     "AI 指令",
     "截图识别",
     "码表与还原",
+    "语言学习",
+    "词典管理",
 ];
+
+/// Shown to the user instead of depending on where `%APPDATA%` happens to be.
+const LEARNING_DEFAULT_DISPLAY: &str = r"%APPDATA%\WubiIME\learning.json";
 
 /// Logical pixels; the viewport scrolls only the selected category on small screens.
 const VIEW_WIDTH: i32 = 656;
@@ -255,6 +283,14 @@ const ENTER_ACTIONS: [EnterAction; 3] = [
     EnterAction::CommitRaw,
     EnterAction::Clear,
     EnterAction::CommitTopCandidate,
+];
+
+/// Annotation display modes in list order; index equals the stored DWORD.
+const BI_GLOSS_MODES: [&str; 4] = [
+    "简洁（第一义项）",
+    "标准（拼音与释义）",
+    "详细（词性音标例句）",
+    "编码学习（五笔与拼音）",
 ];
 
 /// One laid-out child, kept in page coordinates: scrolling only has to
@@ -314,9 +350,15 @@ thread_local! {
     static FOCUS: Cell<isize> = const { Cell::new(0) };
     static ACTIVE: Cell<usize> = const { Cell::new(0) };
     static THEME_MODE: Cell<ThemeMode> = const { Cell::new(ThemeMode::System) };
+    // Set while the path field is filled in, so the resulting EN_CHANGE is not
+    // mistaken for a user edit and written back to the registry.
+    static BI_GLOSS_POPULATING: Cell<bool> = const { Cell::new(false) };
     // UI notification tests capture saves in memory, never in the user's registry.
     #[cfg(test)]
     static TEST_SAVES: RefCell<Vec<Config>> = const { RefCell::new(Vec::new()) };
+    // Tests inject their own learning file so no test reads or writes AppData.
+    #[cfg(test)]
+    static TEST_LEARN_PATH: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
 fn read_dword(name: &str) -> Option<u32> {
@@ -1255,6 +1297,11 @@ fn show_config(hwnd: HWND, config: &Config) {
         (config.max_candidates - MIN_CANDIDATES) as usize,
     );
     set_checked(hwnd, ID_EMOJI, config.emoji_button);
+    set_checked(hwnd, ID_BI_GLOSS, config.bi_gloss);
+    select(hwnd, ID_BI_GLOSS_MODE, config.bi_gloss_mode.min(3) as usize);
+    set_checked(hwnd, ID_BI_GLOSS_CTRL, config.bi_gloss_ctrl);
+    set_checked(hwnd, ID_BI_GLOSS_MOUSE, config.bi_gloss_mouse);
+    set_checked(hwnd, ID_LEARN_ENABLE, config.bi_learn_enable);
     set_checked(hwnd, ID_ASSOCIATION, config.association);
     set_checked(hwnd, ID_ASSOCIATION_CHAIN, config.association_chain);
     set_checked(hwnd, ID_ASSOCIATION_LEARN, config.association_learn);
@@ -1283,6 +1330,8 @@ fn show_config(hwnd: HWND, config: &Config) {
         );
     }
     show_model(hwnd, &model_path(), config.ai_cpu_only);
+    update_learning_state(hwnd);
+    update_dictionary_state(hwnd);
 }
 
 fn show_model(hwnd: HWND, model: &str, cpu_only: bool) {
@@ -1894,6 +1943,46 @@ fn build_at_scale(hwnd: HWND, scale: f32) -> i32 {
     let counts: Vec<&str> = counts.iter().map(String::as_str).collect();
     ui.combo(ID_CANDIDATES, "候选词数", &counts);
     ui.check(ID_EMOJI, "显示表情及符号面板按钮");
+    ui.check(ID_BI_GLOSS, "显示候选词双语释义（默认关闭）");
+    ui.combo(ID_BI_GLOSS_MODE, "释义显示模式", &BI_GLOSS_MODES);
+    ui.check(
+        ID_BI_GLOSS_CTRL,
+        "Ctrl+数字选择译词（Ctrl+Shift+数字取第二义项）",
+    );
+    ui.check(ID_BI_GLOSS_MOUSE, "点击候选右侧译词上屏");
+    ui.control(
+        w!("STATIC"),
+        "释义词典",
+        WINDOW_STYLE(0),
+        0,
+        (INNER_X, ui.y + 4, 80, 22),
+        ui.fonts.body,
+    );
+    ui.control(
+        w!("EDIT"),
+        "",
+        WINDOW_STYLE(ES_AUTOHSCROLL as u32) | WS_BORDER | WS_TABSTOP,
+        ID_BI_GLOSS_PATH,
+        (INNER_X + 80, ui.y, INNER_WIDTH - 80 - 90, 28),
+        ui.fonts.body,
+    );
+    ui.button(
+        ID_BI_GLOSS_BROWSE,
+        "浏览…",
+        (INNER_X + INNER_WIDTH - 80, ui.y, 80, 28),
+    );
+    ui.y += 34;
+    ui.control(
+        w!("STATIC"),
+        "",
+        WINDOW_STYLE(0),
+        ID_BI_GLOSS_STATE,
+        (INNER_X, ui.y, INNER_WIDTH, 20),
+        ui.fonts.small,
+    );
+    ui.y += 26;
+    ui.label("仅接受本机已存在的 .mldict 文件；关闭或不可用时不影响正常输入。");
+    ui.label("还原默认设置会关闭上述开关，但保留已保存的词典路径（未设置时用默认路径）。");
     ui.end_card();
 
     ui.begin_card("词语联想", "上屏后的候选", 3);
@@ -2313,6 +2402,69 @@ fn build_at_scale(hwnd: HWND, scale: f32) -> i32 {
     ui.label("更改后，回到正在打字的程序即可生效。");
     ui.end_card();
 
+    ui.begin_card("语言学习", "仅本机保存，默认关闭", 8);
+    ui.label("记录查词和上屏时遇到的生词，便于以后复习。只写入本机 JSON 文件，不联网、不上传；关闭时不会读取或写入学习记录。");
+    ui.check(
+        ID_LEARN_ENABLE,
+        "记录查词生词与复习（仅本机保存，默认关闭）",
+    );
+    ui.control(
+        w!("STATIC"),
+        "",
+        WINDOW_STYLE(0),
+        ID_LEARN_STATE,
+        (INNER_X, ui.y, INNER_WIDTH, 72),
+        ui.fonts.small,
+    );
+    ui.y += 78;
+    ui.button(ID_LEARN_EXPORT, "导出学习记录…", (INNER_X, ui.y, 160, 32));
+    ui.button(
+        ID_LEARN_CLEAR_30,
+        "清除30天前记录",
+        (INNER_X + 170, ui.y, 150, 32),
+    );
+    ui.button(
+        ID_LEARN_CLEAR_ALL,
+        "清除全部学习记录",
+        (INNER_X + 330, ui.y, 160, 32),
+    );
+    ui.y += 42;
+    ui.label("导出为 TSV 表格，不会覆盖已有文件；清除只删除个人学习记录，不影响词典和码表。");
+    ui.end_card();
+
+    ui.begin_card("词典管理", "仅本机文件，不联网", 9);
+    ui.label("本页只读取和替换你明确选择的本地 .mldict 文件：基准词典只读，个人词典单独保存。不联网、不下载、不后台扫描，也不会删除任何词典。");
+    ui.label("状态只报告文件本身的信息；缺失或损坏会明确显示错误，不猜测条目数，也不会自动覆盖。");
+    ui.control(
+        w!("STATIC"),
+        "",
+        WINDOW_STYLE(0),
+        ID_DICT_STATE,
+        (INNER_X, ui.y, INNER_WIDTH, 136),
+        ui.fonts.small,
+    );
+    ui.y += 142;
+    ui.button(ID_DICT_CHOOSE, "选择词典...", (INNER_X, ui.y, 120, 32));
+    ui.button(
+        ID_DICT_UPDATE,
+        "更新词典...",
+        (INNER_X + 130, ui.y, 120, 32),
+    );
+    ui.button(
+        ID_DICT_RESTORE,
+        "恢复上一版",
+        (INNER_X + 260, ui.y, 120, 32),
+    );
+    ui.button(
+        ID_DICT_EXPORT,
+        "导出当前词典...",
+        (INNER_X + 390, ui.y, 150, 32),
+    );
+    ui.y += 44;
+    ui.label("选择词典只更新双语释义使用的路径并校验文件；更新会先预览源文件的条目、来源与许可证，确认后原子替换目标，旧版保留为 .bak。");
+    ui.label("恢复上一版从 .bak 校验并恢复；导出为 TSV 表格，已有文件不会被覆盖。以上操作失败时都不会修改目标词典。");
+    ui.end_card();
+
     // The settings shell has no editable text. Keep focus changes between
     // tabs and native controls out of IME composition. This applies only to
     // existing children, not the separate dictionary editor or file picker.
@@ -2353,6 +2505,7 @@ fn build_at_scale(hwnd: HWND, scale: f32) -> i32 {
             &autosave_state_text(autosave_on, &autosave_dir),
         );
     }
+    show_bi_gloss(hwnd);
     let content = ui
         .cards
         .iter()
@@ -2616,6 +2769,8 @@ fn update_native_controls(hwnd: HWND) {
         ID_PUNCT_KEY,
         ID_SHAPE_KEY,
         ID_EMOJI,
+        ID_BI_GLOSS,
+        ID_LEARN_ENABLE,
         ID_ASSOCIATION,
         ID_ASSOCIATION_CHAIN,
         ID_ASSOCIATION_LEARN,
@@ -2923,6 +3078,821 @@ fn choose_autosave_dir(hwnd: HWND) {
     update_autosave_state(hwnd);
 }
 
+/// Default base dictionary under the user's roaming profile.
+fn bi_gloss_default_path() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("%APPDATA%"))
+        .join("WubiIME")
+        .join("bilingual")
+        .join("base.mldict")
+}
+
+/// Only an existing local `.mldict` file can feed the candidate popup. An
+/// empty choice means the default path; network shares and drives are refused
+/// so an unreachable server can never block typing.
+fn bi_gloss_file(text: &str) -> Result<PathBuf, String> {
+    let text = text.trim();
+    let path = if text.is_empty() {
+        bi_gloss_default_path()
+    } else {
+        PathBuf::from(text)
+    };
+    let display = path.to_string_lossy();
+    if display.starts_with(r"\\") || display.starts_with("//") || display.contains("://") {
+        return Err("不支持网络路径".into());
+    }
+    if !path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("mldict"))
+    {
+        return Err("请选择 .mldict 文件".into());
+    }
+    if !path.is_file() {
+        return Err("文件不存在或不是文件".into());
+    }
+    if let Some(Component::Prefix(prefix)) = path.components().next() {
+        if let Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) = prefix.kind() {
+            let root = format!("{}:\\", letter as char);
+            let wide: Vec<u16> = root.encode_utf16().chain(Some(0)).collect();
+            if unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) } == DRIVE_REMOTE {
+                return Err("不支持网络驱动器上的文件".into());
+            }
+        }
+    }
+    Ok(path)
+}
+
+fn bi_gloss_state_text(enabled: bool, text: &str) -> String {
+    if !enabled {
+        return "双语释义已关闭：候选窗口保持原样，不影响正常输入。".into();
+    }
+    let suffix = if text.trim().is_empty() {
+        "（默认路径）"
+    } else {
+        ""
+    };
+    match bi_gloss_file(text) {
+        Ok(path) => format!(
+            "双语释义可用{suffix}：{}；只在候选中附加释义，不影响正常输入。",
+            path.display()
+        ),
+        Err(error) => format!("双语释义不可用{suffix}：{error}；不影响正常输入。"),
+    }
+}
+
+fn update_bi_gloss_state(hwnd: HWND) {
+    let enabled = checked(hwnd, ID_BI_GLOSS);
+    let path = ui::window_text(item(hwnd, ID_BI_GLOSS_PATH));
+    set_text(
+        hwnd,
+        ID_BI_GLOSS_STATE,
+        &bi_gloss_state_text(enabled, &path),
+    );
+}
+
+/// Fills the field without letting its EN_CHANGE write the value back.
+fn set_bi_gloss_path_text(hwnd: HWND, text: &str) {
+    BI_GLOSS_POPULATING.with(|flag| flag.set(true));
+    unsafe {
+        let _ = SetWindowTextW(item(hwnd, ID_BI_GLOSS_PATH), &HSTRING::from(text));
+    }
+    BI_GLOSS_POPULATING.with(|flag| flag.set(false));
+}
+
+fn show_bi_gloss(hwnd: HWND) {
+    let text = read_string(BI_GLOSS_PATH)
+        .unwrap_or_else(|| bi_gloss_default_path().to_string_lossy().into_owned());
+    set_bi_gloss_path_text(hwnd, &text);
+    update_bi_gloss_state(hwnd);
+}
+
+/// A valid typed path is stored; empty falls back to the default. An invalid
+/// path is left unsaved, so editing cannot replace a working dictionary.
+fn bi_gloss_path_changed(hwnd: HWND) {
+    let text = ui::window_text(item(hwnd, ID_BI_GLOSS_PATH));
+    let text = text.trim();
+    if text.is_empty() {
+        let _ = delete_registry_value(BI_GLOSS_PATH);
+    } else if let Err(error) = bi_gloss_file(text) {
+        if checked(hwnd, ID_BI_GLOSS) {
+            set_text(
+                hwnd,
+                ID_BI_GLOSS_STATE,
+                &format!("双语释义不可用：{error}；新路径未保存，不影响正常输入。"),
+            );
+        } else {
+            update_bi_gloss_state(hwnd);
+        }
+        return;
+    } else {
+        let _ = save_string(BI_GLOSS_PATH, text);
+    }
+    update_bi_gloss_state(hwnd);
+}
+
+fn choose_bi_gloss_file(hwnd: HWND) {
+    let mut buffer = [0u16; 32768];
+    let current = read_string(BI_GLOSS_PATH)
+        .unwrap_or_else(|| bi_gloss_default_path().to_string_lossy().into_owned());
+    let wide: Vec<u16> = current.encode_utf16().collect();
+    let n = wide.len().min(buffer.len() - 1);
+    buffer[..n].copy_from_slice(&wide[..n]);
+    let mut filter: Vec<u16> = "双语词典 (*.mldict)\0*.mldict\0所有文件\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_mut_ptr()),
+        lpstrFile: windows::core::PWSTR(buffer.as_mut_ptr()),
+        nMaxFile: buffer.len() as u32,
+        lpstrDefExt: w!("mldict"),
+        Flags: OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST,
+        ..Default::default()
+    };
+    if !unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() {
+        return;
+    }
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    let text = String::from_utf16_lossy(&buffer[..len]);
+    let path = match bi_gloss_file(&text) {
+        Ok(path) => path.to_string_lossy().into_owned(),
+        Err(error) => {
+            unsafe {
+                MessageBoxW(
+                    Some(hwnd),
+                    &HSTRING::from(format!("不能使用该文件：{error}")),
+                    &HSTRING::from(TITLE),
+                    MB_OK | MB_ICONWARNING,
+                );
+            }
+            return;
+        }
+    };
+    if save_string(BI_GLOSS_PATH, &path) {
+        set_bi_gloss_path_text(hwnd, &path);
+        update_bi_gloss_state(hwnd);
+    } else {
+        unsafe {
+            MessageBoxW(
+                Some(hwnd),
+                w!("无法保存释义词典路径。"),
+                &HSTRING::from(TITLE),
+                MB_OK | MB_ICONWARNING,
+            );
+        }
+    }
+}
+
+/// Compact, validated description of one `.mldict` file. Everything shown in
+/// the dictionary page comes from the file itself; nothing is inferred from
+/// its name.
+#[derive(Clone, Debug)]
+struct DictionarySummary {
+    path: PathBuf,
+    len: u64,
+    entries: usize,
+    senses: usize,
+    source: String,
+    license: String,
+    license_version: String,
+    coverage: Coverage,
+}
+
+/// Refuses network shares, UNC paths and mapped network drives. Typing must
+/// never wait for an unreachable server.
+fn dictionary_local_only(path: &Path) -> Result<(), String> {
+    let display = path.to_string_lossy();
+    if display.starts_with(r"\\") || display.starts_with("//") || display.contains("://") {
+        return Err("不支持网络或 UNC 路径".into());
+    }
+    if let Some(Component::Prefix(prefix)) = path.components().next() {
+        if let Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) = prefix.kind() {
+            let root = format!("{}:\\", letter as char);
+            let wide: Vec<u16> = root.encode_utf16().chain(Some(0)).collect();
+            if unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) } == DRIVE_REMOTE {
+                return Err("不支持网络驱动器上的文件".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn dictionary_local_mldict(
+    path: &Path,
+    label: &str,
+    require_file: bool,
+) -> Result<(), String> {
+    dictionary_local_only(path).map_err(|error| format!("{label}：{error}"))?;
+    if !path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("mldict"))
+    {
+        return Err(format!("{label}：请选择 .mldict 文件"));
+    }
+    match fs::metadata(path) {
+        Ok(metadata) if !metadata.is_file() => {
+            Err(format!("{label}：不是文件：{}", path.display()))
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !require_file => Ok(()),
+        Err(error) => Err(format!(
+            "{label}：文件不存在或无法读取（{error}）：{}",
+            path.display()
+        )),
+    }
+}
+
+/// Case-insensitive comparison for local files, with canonicalisation when
+/// both paths exist. This is what prevents a source from updating itself.
+fn same_dictionary_path(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    if let (Ok(left), Ok(right)) = (left.canonicalize(), right.canonicalize()) {
+        if left == right {
+            return true;
+        }
+        return left
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&right.to_string_lossy());
+    }
+    left.to_string_lossy()
+        .eq_ignore_ascii_case(&right.to_string_lossy())
+}
+
+/// Reads and fully validates a local `.mldict` through `MappedDictionary`.
+/// A missing or corrupt file is reported, never replaced or guessed at.
+fn dictionary_summary(path: &Path) -> Result<DictionarySummary, String> {
+    dictionary_local_only(path).map_err(|error| format!("无法使用该路径：{error}"))?;
+    let file = fs::metadata(path).map_err(|error| format!("无法读取文件信息：{error}"))?;
+    if !file.is_file() {
+        return Err("不是文件".into());
+    }
+    let mapped = MappedDictionary::open(path)
+        .map_err(|error| format!("词典无法读取或已损坏：{error}"))?;
+    let metadata = mapped.metadata();
+    Ok(DictionarySummary {
+        path: path.to_path_buf(),
+        len: file.len(),
+        entries: mapped.entry_count(),
+        senses: mapped.sense_count(),
+        source: metadata.source.clone(),
+        license: metadata.license.clone(),
+        license_version: metadata.license_version.clone(),
+        coverage: mapped.coverage(),
+    })
+}
+
+fn coverage_percent(part: u64, total: usize) -> u64 {
+    if total == 0 {
+        0
+    } else {
+        part.saturating_mul(100) / total as u64
+    }
+}
+
+fn dictionary_coverage_text(summary: &DictionarySummary) -> String {
+    let total = summary.entries;
+    let coverage = summary.coverage;
+    format!(
+        "五笔 {}/{}（{}%）；拼音 {}/{}（{}%）；词性 {}/{}（{}%）；频率 {}/{}（{}%）；音标 {}/{}（{}%）；例句 {}/{}（{}%）",
+        coverage.with_wubi,
+        total,
+        coverage_percent(coverage.with_wubi, total),
+        coverage.with_pinyin,
+        total,
+        coverage_percent(coverage.with_pinyin, total),
+        coverage.with_pos,
+        total,
+        coverage_percent(coverage.with_pos, total),
+        coverage.with_frequency,
+        total,
+        coverage_percent(coverage.with_frequency, total),
+        coverage.with_ipa,
+        total,
+        coverage_percent(coverage.with_ipa, total),
+        coverage.with_examples,
+        total,
+        coverage_percent(coverage.with_examples, total),
+    )
+}
+
+/// Path-injected status line for the dictionary page. Only the file that is
+/// actually configured is inspected; a missing or corrupt file shows the
+/// concrete error instead of placeholder counts.
+fn dictionary_status_text(path: &Path) -> String {
+    if let Err(error) = dictionary_local_only(path) {
+        return format!(
+            "当前双语词典：{}\n状态：不可用——{error}。未访问网络，请选择一个本机 .mldict 文件。",
+            path.display()
+        );
+    }
+    match fs::metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => format!(
+            "当前双语词典：{}\n状态：缺失——文件不存在。请用“选择词典...”指定有效的 .mldict；未创建或猜测任何文件。",
+            path.display()
+        ),
+        Err(error) => format!(
+            "当前双语词典：{}\n状态：无法读取——{error}。未修改或删除该文件。",
+            path.display()
+        ),
+        Ok(metadata) if !metadata.is_file() => format!(
+            "当前双语词典：{}\n状态：不是文件。请选择一个本机 .mldict 文件。",
+            path.display()
+        ),
+        Ok(_) => match dictionary_summary(path) {
+            Ok(summary) => format!(
+                "当前双语词典：{}\n大小：{} 字节；格式版本：mldict v1\n来源：{}；许可证：{}（许可版本 {}）\n条目：{}；义项：{}\n覆盖率：{}",
+                summary.path.display(),
+                summary.len,
+                summary.source,
+                summary.license,
+                summary.license_version,
+                summary.entries,
+                summary.senses,
+                dictionary_coverage_text(&summary),
+            ),
+            Err(error) => format!(
+                "当前双语词典：{}\n状态：损坏或无法读取——{}。未修改或删除该文件。",
+                path.display(),
+                error
+            ),
+        },
+    }
+}
+
+/// Previews an update source before any file is touched. The source must be a
+/// valid local `.mldict`; it must not be the target itself.
+fn dictionary_source_preview(
+    source: &Path,
+    target: &Path,
+) -> Result<DictionarySummary, String> {
+    dictionary_local_mldict(source, "源词典", true)?;
+    dictionary_local_mldict(target, "目标词典", false)?;
+    if same_dictionary_path(source, target) {
+        return Err("源词典与目标词典是同一个文件，不能更新自身；请选择另一个文件".into());
+    }
+    dictionary_summary(source).map_err(|error| format!("源词典无效：{error}"))
+}
+
+fn dictionary_preview_text(summary: &DictionarySummary, target: &Path) -> String {
+    format!(
+        "确认更新词典？\n\n源文件：{}\n条目：{}；义项：{}\n来源：{}；许可证：{}（许可版本 {}）\n大小：{} 字节\n目标：{}\n\n确认后会先校验源文件，再原子替换目标；旧版保留为 .bak。失败不会修改目标。",
+        summary.path.display(),
+        summary.entries,
+        summary.senses,
+        summary.source,
+        summary.license,
+        summary.license_version,
+        summary.len,
+        target.display(),
+    )
+}
+
+/// Replaces `target` with `source` through the validated atomic writer. The
+/// caller has already shown the preview and received confirmation.
+fn update_dictionary_file(target: &Path, source: &Path) -> Result<String, String> {
+    dictionary_source_preview(source, target)?;
+    if !target.is_file() {
+        return Err(format!(
+            "目标词典不存在：{}。请先用“选择词典...”指定一个有效的 .mldict 文件。",
+            target.display()
+        ));
+    }
+    let dictionary = Dictionary::open(source).map_err(|error| format!("源词典无效：{error}"))?;
+    let file = DictionaryFile::new(target)
+        .map_err(|error| format!("目标词典路径无效：{error}"))?;
+    let report = file
+        .update(&dictionary)
+        .map_err(|error| format!("更新失败：{error}；本操作未替换目标。"))?;
+    let backup = report
+        .backup
+        .as_deref()
+        .map(Path::display)
+        .map(|path| path.to_string())
+        .unwrap_or_else(|| file.backup_path().display().to_string());
+    Ok(format!(
+        "词典已更新：{}\n条目：{}；义项：{}；旧版保留为 {}。",
+        target.display(),
+        report.new.entries,
+        report.new.senses,
+        backup,
+    ))
+}
+
+/// Restores the target from its `.bak`. The writer validates the backup before
+/// replacing anything, so a bad backup leaves the target untouched.
+fn restore_dictionary_file(target: &Path) -> Result<String, String> {
+    dictionary_local_mldict(target, "词典", false)?;
+    let file =
+        DictionaryFile::new(target).map_err(|error| format!("词典路径无效：{error}"))?;
+    let report = file
+        .restore()
+        .map_err(|error| format!("恢复失败：{error}；本操作未替换目标，也未删除备份。"))?;
+    Ok(format!(
+        "已从备份恢复：{}\n条目：{}；义项：{}；备份仍保留为 {}。",
+        target.display(),
+        report.new.entries,
+        report.new.senses,
+        file.backup_path().display(),
+    ))
+}
+
+/// Writes the current dictionary as eight-column TSV. `write_tsv_new` never
+/// replaces an existing file, even when the save dialog returned that name.
+fn export_dictionary_file(target: &Path, destination: &Path) -> Result<usize, String> {
+    dictionary_local_mldict(target, "词典", true)?;
+    dictionary_local_only(destination).map_err(|error| format!("导出目标：{error}"))?;
+    let dictionary =
+        Dictionary::open(target).map_err(|error| format!("词典无法读取或已损坏：{error}"))?;
+    let senses = dictionary.sense_count();
+    match dictionary.write_tsv_new(destination) {
+        Ok(()) => Ok(senses),
+        Err(MldictError::AlreadyExists(path)) => {
+            Err(format!("目标文件已存在，未覆盖：{}", path.display()))
+        }
+        Err(error) => Err(format!(
+            "写入 {} 失败：{error}",
+            destination.display()
+        )),
+    }
+}
+
+fn dictionary_target_path() -> PathBuf {
+    read_string(BI_GLOSS_PATH)
+        .map(PathBuf::from)
+        .unwrap_or_else(bi_gloss_default_path)
+}
+
+fn update_dictionary_state(hwnd: HWND) {
+    let path = dictionary_target_path();
+    set_text(hwnd, ID_DICT_STATE, &dictionary_status_text(&path));
+}
+
+fn show_dictionary_message(hwnd: HWND, text: &str, warning: bool) {
+    unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            &HSTRING::from(text),
+            &HSTRING::from(TITLE),
+            MB_OK
+                | if warning {
+                    MB_ICONWARNING
+                } else {
+                    MB_ICONINFORMATION
+                },
+        );
+    }
+}
+
+fn choose_dictionary_file(hwnd: HWND) {
+    let mut buffer = [0u16; 32768];
+    let current = dictionary_target_path();
+    let wide: Vec<u16> = current.to_string_lossy().encode_utf16().collect();
+    let n = wide.len().min(buffer.len() - 1);
+    buffer[..n].copy_from_slice(&wide[..n]);
+    let mut filter: Vec<u16> = "双语词典 (*.mldict)\0*.mldict\0所有文件\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_mut_ptr()),
+        lpstrFile: windows::core::PWSTR(buffer.as_mut_ptr()),
+        nMaxFile: buffer.len() as u32,
+        lpstrDefExt: w!("mldict"),
+        Flags: OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST,
+        ..Default::default()
+    };
+    if !unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() {
+        return;
+    }
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    let path = PathBuf::from(String::from_utf16_lossy(&buffer[..len]));
+    if let Err(error) = dictionary_local_mldict(&path, "词典", true)
+        .and_then(|()| dictionary_summary(&path).map(|_| ()))
+    {
+        show_dictionary_message(hwnd, &format!("不能使用该文件：{error}"), true);
+        return;
+    }
+    let text = path.to_string_lossy();
+    if save_string(BI_GLOSS_PATH, &text) {
+        set_bi_gloss_path_text(hwnd, &text);
+        update_bi_gloss_state(hwnd);
+        update_dictionary_state(hwnd);
+    } else {
+        show_dictionary_message(hwnd, "无法保存词典路径。", true);
+    }
+}
+
+fn update_dictionary(hwnd: HWND) {
+    let target = dictionary_target_path();
+    let mut buffer = [0u16; 32768];
+    let mut filter: Vec<u16> = "双语词典 (*.mldict)\0*.mldict\0所有文件\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_mut_ptr()),
+        lpstrFile: windows::core::PWSTR(buffer.as_mut_ptr()),
+        nMaxFile: buffer.len() as u32,
+        lpstrDefExt: w!("mldict"),
+        Flags: OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST,
+        ..Default::default()
+    };
+    if !unsafe { GetOpenFileNameW(&mut dialog) }.as_bool() {
+        return;
+    }
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    let source = PathBuf::from(String::from_utf16_lossy(&buffer[..len]));
+    let summary = match dictionary_source_preview(&source, &target) {
+        Ok(summary) => summary,
+        Err(error) => {
+            show_dictionary_message(hwnd, &format!("不能使用该源词典：{error}"), true);
+            return;
+        }
+    };
+    let question = dictionary_preview_text(&summary, &target);
+    let answer = unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            &HSTRING::from(question),
+            &HSTRING::from("更新词典"),
+            MB_OKCANCEL | MB_ICONQUESTION,
+        )
+    };
+    if answer != IDOK {
+        return;
+    }
+    match update_dictionary_file(&target, &source) {
+        Ok(text) => {
+            update_dictionary_state(hwnd);
+            update_bi_gloss_state(hwnd);
+            show_dictionary_message(hwnd, &text, false);
+        }
+        Err(error) => show_dictionary_message(hwnd, &error, true),
+    }
+}
+
+fn restore_dictionary(hwnd: HWND) {
+    let target = dictionary_target_path();
+    let backup = format!("{}.bak", target.display());
+    let question = format!(
+        "确认恢复上一版词典？\n\n目标：{}\n备份：{}\n\n恢复前会校验备份；失败不会修改目标，也不会删除备份。",
+        target.display(),
+        backup,
+    );
+    let answer = unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            &HSTRING::from(question),
+            &HSTRING::from("恢复上一版"),
+            MB_OKCANCEL | MB_ICONQUESTION,
+        )
+    };
+    if answer != IDOK {
+        return;
+    }
+    match restore_dictionary_file(&target) {
+        Ok(text) => {
+            update_dictionary_state(hwnd);
+            update_bi_gloss_state(hwnd);
+            show_dictionary_message(hwnd, &text, false);
+        }
+        Err(error) => show_dictionary_message(hwnd, &error, true),
+    }
+}
+
+fn export_dictionary(hwnd: HWND) {
+    let target = dictionary_target_path();
+    let mut buffer = [0u16; 32768];
+    let mut filter: Vec<u16> = "TSV 表格 (*.tsv)\0*.tsv\0所有文件\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_mut_ptr()),
+        lpstrFile: windows::core::PWSTR(buffer.as_mut_ptr()),
+        nMaxFile: buffer.len() as u32,
+        lpstrDefExt: w!("tsv"),
+        Flags: OFN_PATHMUSTEXIST,
+        ..Default::default()
+    };
+    if !unsafe { GetSaveFileNameW(&mut dialog) }.as_bool() {
+        return;
+    }
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    let destination = PathBuf::from(String::from_utf16_lossy(&buffer[..len]));
+    match export_dictionary_file(&target, &destination) {
+        Ok(senses) => show_dictionary_message(
+            hwnd,
+            &format!(
+                "词典已导出（{senses} 条义项）到：\n{}",
+                destination.display()
+            ),
+            false,
+        ),
+        Err(error) => show_dictionary_message(hwnd, &format!("导出失败：{error}"), true),
+    }
+}
+
+/// Default learning file under the user's roaming profile. The learning module
+/// itself never chooses this path; only the settings UI does.
+fn learning_default_path() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("%APPDATA%"))
+        .join("WubiIME")
+        .join("learning.json")
+}
+
+#[cfg(test)]
+fn set_test_learning_path(path: Option<PathBuf>) {
+    TEST_LEARN_PATH.with(|slot| *slot.borrow_mut() = path);
+}
+
+/// The file the UI reads and writes. Tests are redirected to `target/` so the
+/// user's real learning records are never touched.
+fn learning_store_path() -> PathBuf {
+    #[cfg(test)]
+    {
+        if let Some(path) = TEST_LEARN_PATH.with(|slot| slot.borrow().clone()) {
+            return path;
+        }
+        return Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/settings-learning-tests")
+            .join(format!("ui-{}.json", std::process::id()));
+    }
+    #[cfg(not(test))]
+    {
+        learning_default_path()
+    }
+}
+
+/// Path-injected status line: missing files count as zero, a corrupt file is
+/// reported and left untouched instead of being overwritten.
+fn learning_state_text(store_path: &Path, enabled: bool) -> String {
+    let switch = if enabled {
+        "已开启"
+    } else {
+        "已关闭（默认关闭）"
+    };
+    let location = if store_path == learning_default_path() {
+        LEARNING_DEFAULT_DISPLAY.to_string()
+    } else {
+        format!(
+            "{}（当前文件：{}）",
+            LEARNING_DEFAULT_DISPLAY,
+            store_path.display()
+        )
+    };
+    match wubi_lex::learning::LearningStore::new(store_path).stats() {
+        Ok(stats) => format!(
+            "学习记录：{switch}；本机路径：{location}；统计：{} 个词，{} 次接触，{} 个收藏，{} 个掌握。",
+            stats.words, stats.exposures, stats.favorites, stats.mastered
+        ),
+        Err(wubi_lex::learning::LearningError::Corrupt { .. }) => format!(
+            "学习记录：{switch}；本机路径：{location}；数据文件损坏，无法读取。未覆盖或清空该文件，请先备份再手动处理。"
+        ),
+        Err(error) => format!(
+            "学习记录：{switch}；本机路径：{location}；读取失败：{error}。未修改文件。"
+        ),
+    }
+}
+
+fn update_learning_state(hwnd: HWND) {
+    let enabled = checked(hwnd, ID_LEARN_ENABLE);
+    let text = learning_state_text(&learning_store_path(), enabled);
+    set_text(hwnd, ID_LEARN_STATE, &text);
+}
+
+/// Writes the TSV export to a new file only; an existing file is never
+/// replaced, even if the save dialog returned its name.
+fn export_learning_file(store_path: &Path, target: &Path) -> Result<usize, String> {
+    let text = wubi_lex::learning::LearningStore::new(store_path)
+        .export_tsv()
+        .map_err(|error| error.to_string())?;
+    let rows = text.lines().count().saturating_sub(1);
+    let mut file = match OpenOptions::new().write(true).create_new(true).open(target) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(format!("目标文件已存在，未覆盖：{}", target.display()));
+        }
+        Err(error) => return Err(format!("无法创建 {}：{error}", target.display())),
+    };
+    file.write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|error| format!("写入 {} 失败：{error}", target.display()))?;
+    Ok(rows)
+}
+
+fn clear_learning_before(store_path: &Path, cutoff: i64) -> Result<usize, String> {
+    wubi_lex::learning::LearningStore::new(store_path)
+        .clear_before(cutoff)
+        .map_err(|error| error.to_string())
+}
+
+fn clear_all_learning(store_path: &Path) -> Result<(), String> {
+    wubi_lex::learning::LearningStore::new(store_path)
+        .clear_all()
+        .map_err(|error| error.to_string())
+}
+
+fn choose_learning_export(hwnd: HWND) {
+    let mut buffer = [0u16; 32768];
+    let mut filter: Vec<u16> = "学习记录 (*.tsv)\0*.tsv\0所有文件\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_mut_ptr()),
+        lpstrFile: windows::core::PWSTR(buffer.as_mut_ptr()),
+        nMaxFile: buffer.len() as u32,
+        lpstrDefExt: w!("tsv"),
+        Flags: OFN_PATHMUSTEXIST,
+        ..Default::default()
+    };
+    if !unsafe { GetSaveFileNameW(&mut dialog) }.as_bool() {
+        return;
+    }
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    let target = PathBuf::from(String::from_utf16_lossy(&buffer[..len]));
+    let result = export_learning_file(&learning_store_path(), &target);
+    let (text, flags) = match result {
+        Ok(rows) => (
+            format!(
+                "学习记录已导出（{rows} 条）到：\n{}",
+                target.display()
+            ),
+            MB_OK | MB_ICONINFORMATION,
+        ),
+        Err(error) => (format!("导出失败：{error}"), MB_OK | MB_ICONWARNING),
+    };
+    unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            &HSTRING::from(text),
+            &HSTRING::from(TITLE),
+            flags,
+        );
+    }
+}
+
+fn clear_learning_records(hwnd: HWND, all: bool) {
+    let (question, title) = if all {
+        (
+            "将永久清除全部个人学习记录（词数、接触、收藏与掌握标记），不会删除词典或码表。是否继续？",
+            "清除全部学习记录",
+        )
+    } else {
+        (
+            "将清除 30 天前未再出现的个人学习记录，不会删除词典或码表。是否继续？",
+            "清除 30 天前的学习记录",
+        )
+    };
+    let answer = unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            &HSTRING::from(question),
+            &HSTRING::from(title),
+            MB_OKCANCEL | MB_ICONQUESTION,
+        )
+    };
+    if answer != IDOK {
+        return;
+    }
+    let store_path = learning_store_path();
+    let result = if all {
+        clear_all_learning(&store_path).map(|()| "全部学习记录已清除。".to_string())
+    } else {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs() as i64)
+            .unwrap_or(0);
+        const THIRTY_DAYS: i64 = 30 * 24 * 60 * 60;
+        clear_learning_before(&store_path, now.saturating_sub(THIRTY_DAYS))
+            .map(|removed| format!("已清除 {removed} 条 30 天前的学习记录。"))
+    };
+    update_learning_state(hwnd);
+    let (text, flags) = match result {
+        Ok(text) => (text, MB_OK | MB_ICONINFORMATION),
+        Err(error) => (format!("清除失败：{error}"), MB_OK | MB_ICONWARNING),
+    };
+    unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            &HSTRING::from(text),
+            &HSTRING::from(TITLE),
+            flags,
+        );
+    }
+}
+
 fn choose_general_model(hwnd: HWND) {
     let mut buffer = [0u16; 32768];
     if let Some(current) = read_string(AI_GENERAL_MODEL_PATH) {
@@ -3067,6 +4037,21 @@ fn clear_association_learning(hwnd: HWND) {
     }
 }
 
+/// Applies the input-method defaults after the confirmation. Registry values
+/// outside [`Config`] are only cleared in the real binary, never during tests.
+fn restore_defaults(hwnd: HWND, config: &mut Config) {
+    *config = Config::default();
+    #[cfg(not(test))]
+    {
+        let _ = delete_registry_value(SCREENSHOT_AUTOSAVE);
+        let _ = delete_registry_value(SCREENSHOT_AUTOSAVE_DIR);
+    }
+    set_checked(hwnd, ID_SCREEN_AUTOSAVE, false);
+    unsafe {
+        let _ = SetWindowTextW(item(hwnd, ID_SCREEN_AUTOSAVE_DIR), &HSTRING::from(""));
+    }
+}
+
 fn on_command(hwnd: HWND, id: i32, code: u32) {
     // SetWindowTextW on the read-only model edit sends synchronous notifications.
     // These are not user edits and must not re-enter the settings store.
@@ -3091,6 +4076,44 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
     }
     if code == BN_CLICKED && id == ID_AI_BROWSE {
         choose_model(hwnd);
+        return;
+    }
+    if code == BN_CLICKED && id == ID_BI_GLOSS_BROWSE {
+        choose_bi_gloss_file(hwnd);
+        return;
+    }
+    if code == BN_CLICKED && id == ID_LEARN_EXPORT {
+        choose_learning_export(hwnd);
+        return;
+    }
+    if code == BN_CLICKED && id == ID_LEARN_CLEAR_30 {
+        clear_learning_records(hwnd, false);
+        return;
+    }
+    if code == BN_CLICKED && id == ID_LEARN_CLEAR_ALL {
+        clear_learning_records(hwnd, true);
+        return;
+    }
+    if code == BN_CLICKED && id == ID_DICT_CHOOSE {
+        choose_dictionary_file(hwnd);
+        return;
+    }
+    if code == BN_CLICKED && id == ID_DICT_UPDATE {
+        update_dictionary(hwnd);
+        return;
+    }
+    if code == BN_CLICKED && id == ID_DICT_RESTORE {
+        restore_dictionary(hwnd);
+        return;
+    }
+    if code == BN_CLICKED && id == ID_DICT_EXPORT {
+        export_dictionary(hwnd);
+        return;
+    }
+    if code == EN_CHANGE && id == ID_BI_GLOSS_PATH {
+        if !BI_GLOSS_POPULATING.with(Cell::get) {
+            bi_gloss_path_changed(hwnd);
+        }
         return;
     }
     if code == BN_CLICKED && id == ID_AI_HYMT_SAVE {
@@ -3244,6 +4267,13 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
                     (MIN_CANDIDATES + selection(hwnd, id) as u32).min(MAX_CANDIDATES_LIMIT);
             }
             ID_EMOJI if clicked => config.emoji_button = checked(hwnd, id),
+            ID_BI_GLOSS if clicked => config.bi_gloss = checked(hwnd, id),
+            ID_BI_GLOSS_MODE if picked => {
+                config.bi_gloss_mode = selection(hwnd, id).min(3) as u32;
+            }
+            ID_BI_GLOSS_CTRL if clicked => config.bi_gloss_ctrl = checked(hwnd, id),
+            ID_BI_GLOSS_MOUSE if clicked => config.bi_gloss_mouse = checked(hwnd, id),
+            ID_LEARN_ENABLE if clicked => config.bi_learn_enable = checked(hwnd, id),
             ID_ASSOCIATION if clicked => config.association = checked(hwnd, id),
             ID_ASSOCIATION_CHAIN if clicked => config.association_chain = checked(hwnd, id),
             ID_ASSOCIATION_LEARN if clicked => config.association_learn = checked(hwnd, id),
@@ -3288,16 +4318,7 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
                 if answer != IDOK {
                     return None;
                 }
-                *config = Config::default();
-                let _ = delete_registry_value(SCREENSHOT_AUTOSAVE);
-                let _ = delete_registry_value(SCREENSHOT_AUTOSAVE_DIR);
-                set_checked(hwnd, ID_SCREEN_AUTOSAVE, false);
-                unsafe {
-                    let _ = SetWindowTextW(
-                        item(hwnd, ID_SCREEN_AUTOSAVE_DIR),
-                        &HSTRING::from(""),
-                    );
-                }
+                restore_defaults(hwnd, &mut config);
             }
             _ => return None,
         }
@@ -3307,6 +4328,13 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
         if id == ID_RESTORE {
             show_config(hwnd, &config);
             update_autosave_state(hwnd);
+            show_bi_gloss(hwnd);
+        }
+        if id == ID_BI_GLOSS {
+            update_bi_gloss_state(hwnd);
+        }
+        if id == ID_LEARN_ENABLE {
+            update_learning_state(hwnd);
         }
         if id == ID_AI_ENABLE {
             ensure_ai_running(config.ai_enabled);
@@ -3390,6 +4418,8 @@ fn on_control_color(_msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         || id == ID_AI_STATUS_MEMORY
         || id == ID_AI_STATUS_STATE
         || id == ID_AI_MANAGE_STATE
+        || id == ID_BI_GLOSS_STATE
+        || id == ID_LEARN_STATE
         || (ID_AI_META_TRANSLATION..=ID_AI_META_VISION).contains(&id)
         || (ID_AI_STATUS_TRANSLATION..=ID_AI_STATUS_VISION).contains(&id)
     {
@@ -3407,8 +4437,9 @@ fn on_control_color(_msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
 
 fn button_kind(id: i32) -> ui::ButtonKind {
     match id {
-        ID_TABLE_MANAGE => ui::ButtonKind::Primary,
-        ID_ASSOCIATION_CLEAR | ID_TABLE_RESET | ID_RESTORE => ui::ButtonKind::Danger,
+        ID_TABLE_MANAGE | ID_DICT_UPDATE => ui::ButtonKind::Primary,
+        ID_ASSOCIATION_CLEAR | ID_TABLE_RESET | ID_RESTORE | ID_LEARN_CLEAR_30
+        | ID_LEARN_CLEAR_ALL | ID_DICT_RESTORE => ui::ButtonKind::Danger,
         _ => ui::ButtonKind::Secondary,
     }
 }
@@ -3782,6 +4813,261 @@ fn autosave_folder_accepts_only_existing_local_directories() {
     );
     assert!(autosave_state_text(false, "").contains("已关闭"));
     assert!(autosave_state_text(true, &dir.to_string_lossy()).contains("已开启"));
+}
+
+#[test]
+fn bilingual_gloss_accepts_only_existing_local_mldict_files() {
+    let base = std::env::temp_dir().join(format!("wubi-bi-gloss-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let good = base.join("base.mldict");
+    std::fs::write(&good, b"test").unwrap();
+    let wrong = base.join("base.txt");
+    std::fs::write(&wrong, b"test").unwrap();
+    let folder = base.join("folder.mldict");
+    std::fs::create_dir_all(&folder).unwrap();
+
+    assert!(bi_gloss_file(&good.to_string_lossy()).is_ok());
+    assert!(bi_gloss_file(&wrong.to_string_lossy())
+        .unwrap_err()
+        .contains("mldict"));
+    assert!(bi_gloss_file(&base.join("missing.mldict").to_string_lossy())
+        .unwrap_err()
+        .contains("不存在"));
+    assert!(bi_gloss_file(&folder.to_string_lossy())
+        .unwrap_err()
+        .contains("不是文件"));
+    for bad in [
+        r"\\server\share\base.mldict",
+        r"//server/share/base.mldict",
+        r"\\?\UNC\server\share\base.mldict",
+    ] {
+        let error = bi_gloss_file(bad).unwrap_err();
+        assert!(error.contains("网络"), "{bad}: {error}");
+    }
+    assert!(bi_gloss_default_path()
+        .to_string_lossy()
+        .ends_with("base.mldict"));
+
+    let off = bi_gloss_state_text(false, &good.to_string_lossy());
+    assert!(off.contains("关闭"));
+    assert!(off.contains("不影响正常输入"));
+    let available = bi_gloss_state_text(true, &good.to_string_lossy());
+    assert!(available.contains("双语释义可用"));
+    assert!(available.contains("不影响正常输入"));
+    let unavailable = bi_gloss_state_text(
+        true,
+        &base.join("missing.mldict").to_string_lossy(),
+    );
+    assert!(unavailable.contains("双语释义不可用"));
+    assert!(unavailable.contains("不影响正常输入"));
+    assert!(bi_gloss_state_text(true, "").contains("默认路径"));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn appearance_card_has_bilingual_gloss_switch_path_browse_and_state() {
+    let name = w!("WubiSettingsBiGlossTest");
+    let (hwnd, module) = open_test_window(name, 720, 700);
+    select_section(hwnd, 2);
+    for id in [
+        ID_BI_GLOSS,
+        ID_BI_GLOSS_MODE,
+        ID_BI_GLOSS_PATH,
+        ID_BI_GLOSS_BROWSE,
+    ] {
+        let control = item(hwnd, id);
+        assert!(!control.is_invalid(), "missing control {id}");
+        assert_eq!(page_of(control).section, 2);
+        assert!(
+            page_tab_stops().contains(&control),
+            "control {id} must be keyboard reachable"
+        );
+    }
+    assert!(!ui::window_text(item(hwnd, ID_BI_GLOSS_PATH))
+        .trim()
+        .is_empty());
+    let state = ui::window_text(item(hwnd, ID_BI_GLOSS_STATE));
+    assert!(state.contains("不影响正常输入"), "{state}");
+
+    let original = CONFIG.with(|config| config.borrow().clone());
+    let enabled = Config {
+        bi_gloss: true,
+        ..original.clone()
+    };
+    CONFIG.with(|config| *config.borrow_mut() = enabled.clone());
+    show_config(hwnd, &enabled);
+    assert_eq!(checked(hwnd, ID_BI_GLOSS), enabled.bi_gloss);
+    CONFIG.with(|config| *config.borrow_mut() = original.clone());
+    show_config(hwnd, &original);
+    assert_eq!(checked(hwnd, ID_BI_GLOSS), original.bi_gloss);
+
+    // The click path only writes to memory in tests: no registry value changes.
+    TEST_SAVES.with(|saves| saves.borrow_mut().clear());
+    set_checked(hwnd, ID_BI_GLOSS, true);
+    unsafe {
+        SendMessageW(
+            viewport(hwnd),
+            WM_COMMAND,
+            Some(WPARAM(
+                ID_BI_GLOSS as usize | ((BN_CLICKED as usize) << 16),
+            )),
+            Some(LPARAM(item(hwnd, ID_BI_GLOSS).0 as isize)),
+        );
+    }
+    assert!(CONFIG.with(|config| config.borrow().bi_gloss));
+    TEST_SAVES.with(|saves| {
+        assert_eq!(
+            saves.borrow().last().map(|config| config.bi_gloss),
+            Some(true)
+        );
+    });
+    assert!(ui::window_text(item(hwnd, ID_BI_GLOSS_STATE)).contains("不影响正常输入"));
+
+    CONFIG.with(|config| *config.borrow_mut() = original.clone());
+    show_config(hwnd, &original);
+    update_bi_gloss_state(hwnd);
+    close_test_window(hwnd, name, module);
+}
+
+#[test]
+fn bilingual_selection_switches_exist_are_off_by_default_and_click_saves() {
+    let name = w!("WubiSettingsBiGlossSelectTest");
+    let (hwnd, module) = open_test_window(name, 720, 700);
+    select_section(hwnd, 2);
+
+    let original = CONFIG.with(|config| config.borrow().clone());
+    let defaults = Config::default();
+    CONFIG.with(|config| *config.borrow_mut() = defaults.clone());
+    show_config(hwnd, &defaults);
+    for id in [ID_BI_GLOSS_CTRL, ID_BI_GLOSS_MOUSE] {
+        let control = item(hwnd, id);
+        assert!(!control.is_invalid(), "missing control {id}");
+        assert_eq!(page_of(control).section, 2);
+        assert!(
+            page_tab_stops().contains(&control),
+            "control {id} must be keyboard reachable"
+        );
+        assert!(!checked(hwnd, id), "switch {id} must start unchecked");
+    }
+    assert!(!defaults.bi_gloss_ctrl && !defaults.bi_gloss_mouse);
+
+    // The click path only writes to memory in tests: no registry value changes.
+    TEST_SAVES.with(|saves| saves.borrow_mut().clear());
+    for (id, label) in [
+        (ID_BI_GLOSS_CTRL, "ctrl"),
+        (ID_BI_GLOSS_MOUSE, "mouse"),
+    ] {
+        set_checked(hwnd, id, true);
+        unsafe {
+            SendMessageW(
+                viewport(hwnd),
+                WM_COMMAND,
+                Some(WPARAM(id as usize | ((BN_CLICKED as usize) << 16))),
+                Some(LPARAM(item(hwnd, id).0 as isize)),
+            );
+        }
+        let saved = CONFIG.with(|config| config.borrow().clone());
+        assert!(
+            if label == "ctrl" {
+                saved.bi_gloss_ctrl
+            } else {
+                saved.bi_gloss_mouse
+            },
+            "{label} switch must be saved in memory"
+        );
+    }
+    TEST_SAVES.with(|saves| {
+        let last = saves.borrow().last().cloned().expect("a save");
+        assert!(last.bi_gloss_ctrl && last.bi_gloss_mouse);
+    });
+
+    // Stored values come back into the controls.
+    let enabled = CONFIG.with(|config| config.borrow().clone());
+    show_config(hwnd, &enabled);
+    assert!(checked(hwnd, ID_BI_GLOSS_CTRL));
+    assert!(checked(hwnd, ID_BI_GLOSS_MOUSE));
+
+    CONFIG.with(|config| *config.borrow_mut() = original.clone());
+    show_config(hwnd, &original);
+    assert_eq!(checked(hwnd, ID_BI_GLOSS_CTRL), original.bi_gloss_ctrl);
+    assert_eq!(checked(hwnd, ID_BI_GLOSS_MOUSE), original.bi_gloss_mouse);
+    close_test_window(hwnd, name, module);
+}
+
+#[test]
+fn bilingual_mode_combo_has_four_choices_saves_and_restores_concise() {
+    use windows::Win32::UI::WindowsAndMessaging::{CB_GETCOUNT, CB_GETLBTEXT};
+    let name = w!("WubiSettingsBiGlossModeTest");
+    let (hwnd, module) = open_test_window(name, 720, 760);
+    select_section(hwnd, 2);
+
+    let combo = item(hwnd, ID_BI_GLOSS_MODE);
+    assert!(!combo.is_invalid(), "missing mode combo");
+    assert_eq!(page_of(combo).section, 2);
+    assert!(page_tab_stops().contains(&combo), "mode combo must be reachable");
+    assert_eq!(
+        unsafe { SendMessageW(combo, CB_GETCOUNT, None, None) }.0,
+        4
+    );
+    for (index, label) in BI_GLOSS_MODES.iter().enumerate() {
+        let mut buffer = [0u16; 64];
+        let length = unsafe {
+            SendMessageW(
+                combo,
+                CB_GETLBTEXT,
+                Some(WPARAM(index)),
+                Some(LPARAM(buffer.as_mut_ptr() as isize)),
+            )
+        }
+        .0;
+        assert!(length > 0, "missing label {index}");
+        assert_eq!(
+            String::from_utf16_lossy(&buffer[..length as usize]),
+            *label
+        );
+    }
+
+    let original = CONFIG.with(|config| config.borrow().clone());
+    let defaults = Config::default();
+    assert_eq!(defaults.bi_gloss_mode, 0);
+    CONFIG.with(|config| *config.borrow_mut() = defaults.clone());
+    show_config(hwnd, &defaults);
+    assert_eq!(selection(hwnd, ID_BI_GLOSS_MODE), 0);
+
+    // Selecting a mode only writes to memory in tests.
+    TEST_SAVES.with(|saves| saves.borrow_mut().clear());
+    select(hwnd, ID_BI_GLOSS_MODE, 2);
+    unsafe {
+        SendMessageW(
+            viewport(hwnd),
+            WM_COMMAND,
+            Some(WPARAM(
+                ID_BI_GLOSS_MODE as usize | ((CBN_SELCHANGE as usize) << 16),
+            )),
+            Some(LPARAM(combo.0 as isize)),
+        );
+    }
+    assert_eq!(CONFIG.with(|config| config.borrow().bi_gloss_mode), 2);
+    TEST_SAVES.with(|saves| {
+        assert_eq!(
+            saves.borrow().last().map(|config| config.bi_gloss_mode),
+            Some(2)
+        );
+    });
+
+    // Restoring the defaults selects the concise first-sense mode again.
+    CONFIG.with(|config| *config.borrow_mut() = defaults.clone());
+    show_config(hwnd, &defaults);
+    assert_eq!(selection(hwnd, ID_BI_GLOSS_MODE), 0);
+
+    CONFIG.with(|config| *config.borrow_mut() = original.clone());
+    show_config(hwnd, &original);
+    assert_eq!(
+        selection(hwnd, ID_BI_GLOSS_MODE),
+        original.bi_gloss_mode.min(3) as usize
+    );
+    close_test_window(hwnd, name, module);
 }
 
 #[test]
@@ -4384,7 +5670,7 @@ fn keyboard_switches_categories_and_never_leaves_focus_on_a_hidden_control() {
         "Ctrl+Shift+Tab wraps backwards"
     );
     navigate_tab(hwnd, true, false);
-    assert_eq!(unsafe { GetFocus() }, item(hwnd, ID_TABLE_MANAGE));
+    assert_eq!(unsafe { GetFocus() }, item(hwnd, ID_DICT_CHOOSE));
     navigate_tab(hwnd, false, true);
     assert_eq!(
         unsafe { GetFocus() },
@@ -4520,6 +5806,512 @@ fn the_initial_window_fits_the_work_area() {
         fit_to_work_area(work, current, 700, 300),
         (324, 420, 700, 300)
     );
+}
+
+#[cfg(test)]
+fn learning_temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "wubi-settings-learning-{tag}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[cfg(test)]
+fn learning_request(word: &str, now: i64) -> wubi_lex::learning::RecordRequest<'_> {
+    wubi_lex::learning::RecordRequest {
+        word,
+        source: wubi_lex::learning::SourceType::Lookup,
+        app: wubi_lex::learning::AppCategory::Other,
+        now,
+        enabled: true,
+        password: false,
+    }
+}
+
+#[test]
+fn language_learning_is_the_ninth_tab_with_keyboard_reachable_controls() {
+    use windows::Win32::UI::Controls::TCM_GETITEMCOUNT;
+    let name = w!("WubiSettingsLearnTabTest");
+    let (hwnd, module) = open_test_window(name, 720, 700);
+    let tab = item(hwnd, ID_TABS);
+    assert_eq!(
+        unsafe { SendMessageW(tab, TCM_GETITEMCOUNT, None, None) }.0,
+        10
+    );
+    assert_eq!(SECTIONS.len(), 10);
+    assert_eq!(SECTIONS[8], "语言学习");
+    // The original categories keep their indices.
+    assert_eq!(SECTIONS[0], "常规");
+    assert_eq!(SECTIONS[7], "码表与还原");
+    let cards = PAGE.with(|page| page.borrow().cards.clone());
+    assert_eq!(cards.len(), 10);
+    assert_eq!(cards[8].anchor, 8);
+    assert!(cards[8].height > 0);
+
+    select_section(hwnd, 8);
+    assert_eq!(ACTIVE.with(Cell::get), 8);
+    for id in [
+        ID_LEARN_ENABLE,
+        ID_LEARN_EXPORT,
+        ID_LEARN_CLEAR_30,
+        ID_LEARN_CLEAR_ALL,
+    ] {
+        let control = item(hwnd, id);
+        assert!(!control.is_invalid(), "missing control {id}");
+        assert_eq!(page_of(control).section, 8);
+        assert!(
+            page_tab_stops().contains(&control),
+            "control {id} must be keyboard reachable"
+        );
+    }
+    let state = ui::window_text(item(hwnd, ID_LEARN_STATE));
+    assert!(!item(hwnd, ID_LEARN_STATE).is_invalid());
+    assert!(state.contains(LEARNING_DEFAULT_DISPLAY), "{state}");
+    assert!(state.contains("个词"), "{state}");
+    close_test_window(hwnd, name, module);
+}
+
+#[test]
+fn language_learning_starts_off_saves_in_memory_and_restore_defaults_returns_off() {
+    let name = w!("WubiSettingsLearnSwitchTest");
+    let (hwnd, module) = open_test_window(name, 720, 700);
+    select_section(hwnd, 8);
+    let dir = learning_temp_dir("switch");
+    let store_path = dir.join("learning.json");
+    set_test_learning_path(Some(store_path.clone()));
+
+    let original = CONFIG.with(|config| config.borrow().clone());
+    let defaults = Config::default();
+    assert!(!defaults.bi_learn_enable, "learning must default to off");
+    CONFIG.with(|config| *config.borrow_mut() = defaults.clone());
+    show_config(hwnd, &defaults);
+    assert!(!checked(hwnd, ID_LEARN_ENABLE));
+    let state = ui::window_text(item(hwnd, ID_LEARN_STATE));
+    assert!(state.contains("已关闭"), "{state}");
+
+    // The click path only writes to memory in tests: no registry value changes.
+    TEST_SAVES.with(|saves| saves.borrow_mut().clear());
+    set_checked(hwnd, ID_LEARN_ENABLE, true);
+    unsafe {
+        SendMessageW(
+            viewport(hwnd),
+            WM_COMMAND,
+            Some(WPARAM(
+                ID_LEARN_ENABLE as usize | ((BN_CLICKED as usize) << 16),
+            )),
+            Some(LPARAM(item(hwnd, ID_LEARN_ENABLE).0 as isize)),
+        );
+    }
+    assert!(CONFIG.with(|config| config.borrow().bi_learn_enable));
+    TEST_SAVES.with(|saves| {
+        assert_eq!(
+            saves.borrow().last().map(|config| config.bi_learn_enable),
+            Some(true)
+        );
+    });
+    let state = ui::window_text(item(hwnd, ID_LEARN_STATE));
+    assert!(state.contains("已开启"), "{state}");
+
+    // What the restore-defaults button does after its confirmation.
+    let mut restored = CONFIG.with(|config| config.borrow().clone());
+    restore_defaults(hwnd, &mut restored);
+    assert!(!restored.bi_learn_enable);
+    CONFIG.with(|config| *config.borrow_mut() = restored.clone());
+    show_config(hwnd, &restored);
+    assert!(!checked(hwnd, ID_LEARN_ENABLE));
+    assert!(ui::window_text(item(hwnd, ID_LEARN_STATE)).contains("已关闭"));
+
+    CONFIG.with(|config| *config.borrow_mut() = original.clone());
+    show_config(hwnd, &original);
+    set_test_learning_path(None);
+    let _ = std::fs::remove_dir_all(&dir);
+    close_test_window(hwnd, name, module);
+}
+
+#[test]
+fn language_learning_state_text_reports_off_on_missing_and_corrupt_files() {
+    let dir = learning_temp_dir("state");
+    let missing = dir.join("missing.json");
+    let off = learning_state_text(&missing, false);
+    assert!(off.contains("已关闭"), "{off}");
+    assert!(off.contains(LEARNING_DEFAULT_DISPLAY), "{off}");
+    assert!(off.contains("0 个词"), "{off}");
+    assert!(off.contains("0 次接触"), "{off}");
+    assert!(off.contains("0 个收藏"), "{off}");
+    assert!(off.contains("0 个掌握"), "{off}");
+
+    let store_path = dir.join("learning.json");
+    let store = wubi_lex::learning::LearningStore::new(&store_path);
+    store.record(learning_request("中国", 100)).unwrap();
+    store.set_favorite("中国", Some(true)).unwrap();
+    store.set_mastered("中国", Some(true)).unwrap();
+    let on = learning_state_text(&store_path, true);
+    assert!(on.contains("已开启"), "{on}");
+    assert!(on.contains("1 个词"), "{on}");
+    assert!(on.contains("1 次接触"), "{on}");
+    assert!(on.contains("1 个收藏"), "{on}");
+    assert!(on.contains("1 个掌握"), "{on}");
+
+    let corrupt = dir.join("corrupt.json");
+    std::fs::write(&corrupt, b"not a learning file").unwrap();
+    let before = std::fs::read(&corrupt).unwrap();
+    let broken = learning_state_text(&corrupt, true);
+    assert!(broken.contains("损坏"), "{broken}");
+    assert!(broken.contains("未覆盖"), "{broken}");
+    assert_eq!(std::fs::read(&corrupt).unwrap(), before);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn language_learning_export_is_readable_and_never_overwrites() {
+    let dir = learning_temp_dir("export");
+    let store_path = dir.join("learning.json");
+    let store = wubi_lex::learning::LearningStore::new(&store_path);
+    store.record(learning_request("中国", 0)).unwrap();
+    store.record(learning_request("人民", 10)).unwrap();
+    let target = dir.join("export.tsv");
+    assert_eq!(export_learning_file(&store_path, &target).unwrap(), 2);
+
+    let text = std::fs::read_to_string(&target).unwrap();
+    assert_eq!(
+        text.lines().next(),
+        Some(wubi_lex::learning::EXPORT_HEADER)
+    );
+    assert!(text.contains("中国"), "{text}");
+    assert!(text.contains("人民"), "{text}");
+    let before = std::fs::read(&target).unwrap();
+    let error = export_learning_file(&store_path, &target).unwrap_err();
+    assert!(error.contains("已存在"), "{error}");
+    assert_eq!(std::fs::read(&target).unwrap(), before);
+
+    let foreign = dir.join("keep.tsv");
+    std::fs::write(&foreign, b"keep").unwrap();
+    let error = export_learning_file(&store_path, &foreign).unwrap_err();
+    assert!(error.contains("已存在"), "{error}");
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"keep");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn language_learning_clear_keeps_new_records_then_clear_all_zeroes_stats() {
+    let dir = learning_temp_dir("clear");
+    let store_path = dir.join("learning.json");
+    let store = wubi_lex::learning::LearningStore::new(&store_path);
+    let now = 1_700_000_000i64;
+    let day = 24 * 60 * 60;
+    store.record(learning_request("旧词", now - 31 * day)).unwrap();
+    store.record(learning_request("新词", now - day)).unwrap();
+    assert_eq!(store.stats().unwrap().words, 2);
+
+    let cutoff = now - 30 * day;
+    assert_eq!(clear_learning_before(&store_path, cutoff).unwrap(), 1);
+    let stats = store.stats().unwrap();
+    assert_eq!(stats.words, 1);
+    assert_eq!(stats.exposures, 1);
+    let words: Vec<String> = store
+        .list("", wubi_lex::learning::SortOrder::Word)
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.word)
+        .collect();
+    assert_eq!(words, ["新词"]);
+
+    // Clearing learning records must leave dictionaries and user tables alone.
+    let dictionary = dir.join("user_dict.yaml");
+    std::fs::write(&dictionary, b"dict").unwrap();
+    assert!(store.backup_path().exists());
+    clear_all_learning(&store_path).unwrap();
+    assert!(!store_path.exists());
+    assert!(!store.backup_path().exists());
+    assert!(dictionary.exists());
+    assert_eq!(store.stats().unwrap().words, 0);
+    let state = learning_state_text(&store_path, true);
+    assert!(state.contains("0 个词"), "{state}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(test)]
+fn dictionary_temp_dir(tag: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/settings-dictionary-tests")
+        .join(format!("{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[cfg(test)]
+fn write_test_dictionary(
+    path: &Path,
+    rows: &str,
+    source: &str,
+    license: &str,
+) -> Dictionary {
+    let text = format!(
+        "zh\ten\tpos\tpinyin\twubi\tfrequency\tipa\texample\n{rows}"
+    );
+    let dictionary = Dictionary::from_tsv_bytes(
+        text.as_bytes(),
+        wubi_lex::mldict::Metadata::new(source, license, "1.0"),
+    )
+    .unwrap();
+    std::fs::write(path, dictionary.to_bytes().unwrap()).unwrap();
+    dictionary
+}
+
+#[cfg(test)]
+const TEST_DICT_OLD_ROWS: &str = "词典\tdictionary\tn\tci dian\tynga\t1200\tipa\tA dictionary.\n\
+学习\tstudy\tv\txue xi\t\t900\t\tWe study.\n";
+
+#[cfg(test)]
+const TEST_DICT_NEW_ROWS: &str = "词典\tdictionary\tn\tci dian\tynga\t1200\tipa\tA dictionary.\n\
+学习\tstudy\tv\txue xi\t\t900\t\tWe study.\n\
+词语\tword\tn\tci yu\tyngk\t500\t\tA word.\n";
+
+#[test]
+fn dictionary_management_is_the_tenth_tab_with_keyboard_reachable_controls() {
+    use windows::Win32::UI::Controls::TCM_GETITEMCOUNT;
+    let name = w!("WubiSettingsDictionaryTabTest");
+    let (hwnd, module) = open_test_window(name, 720, 700);
+    let tab = item(hwnd, ID_TABS);
+    assert_eq!(
+        unsafe { SendMessageW(tab, TCM_GETITEMCOUNT, None, None) }.0,
+        10
+    );
+    assert_eq!(SECTIONS.len(), 10);
+    assert_eq!(SECTIONS[9], "词典管理");
+    // The nine original categories keep their indices.
+    assert_eq!(SECTIONS[8], "语言学习");
+    assert_eq!(SECTIONS[7], "码表与还原");
+    let cards = PAGE.with(|page| page.borrow().cards.clone());
+    assert_eq!(cards.len(), 10);
+    assert_eq!(cards[9].anchor, 9);
+    assert!(cards[9].height > 0);
+
+    select_section(hwnd, 9);
+    assert_eq!(ACTIVE.with(Cell::get), 9);
+    for id in [
+        ID_DICT_CHOOSE,
+        ID_DICT_UPDATE,
+        ID_DICT_RESTORE,
+        ID_DICT_EXPORT,
+    ] {
+        let control = item(hwnd, id);
+        assert!(!control.is_invalid(), "missing control {id}");
+        assert_eq!(page_of(control).section, 9);
+        assert!(
+            page_tab_stops().contains(&control),
+            "control {id} must be keyboard reachable"
+        );
+    }
+    let state = item(hwnd, ID_DICT_STATE);
+    assert!(!state.is_invalid());
+    assert_eq!(page_of(state).section, 9);
+    close_test_window(hwnd, name, module);
+}
+
+#[test]
+fn dictionary_status_reports_valid_missing_and_corrupt_files_without_guessing() {
+    let dir = dictionary_temp_dir("status");
+    let good = dir.join("base.mldict");
+    write_test_dictionary(&good, TEST_DICT_OLD_ROWS, "test source", "CC0-1.0");
+    let text = dictionary_status_text(&good);
+    assert!(text.contains(&good.display().to_string()), "{text}");
+    assert!(text.contains("字节"), "{text}");
+    assert!(text.contains("mldict v1"), "{text}");
+    assert!(text.contains("test source"), "{text}");
+    assert!(text.contains("CC0-1.0"), "{text}");
+    assert!(text.contains("许可版本 1.0"), "{text}");
+    assert!(text.contains("条目：2"), "{text}");
+    assert!(text.contains("义项：2"), "{text}");
+    assert!(text.contains("五笔 1/2"), "{text}");
+    assert!(text.contains("拼音 2/2"), "{text}");
+
+    let missing = dir.join("missing.mldict");
+    let text = dictionary_status_text(&missing);
+    assert!(text.contains(&missing.display().to_string()), "{text}");
+    assert!(text.contains("缺失"), "{text}");
+    assert!(!text.contains("条目："), "no invented counts: {text}");
+
+    let corrupt = dir.join("corrupt.mldict");
+    std::fs::write(&corrupt, b"this is not an mldict image").unwrap();
+    let text = dictionary_status_text(&corrupt);
+    assert!(text.contains(&corrupt.display().to_string()), "{text}");
+    assert!(text.contains("损坏"), "{text}");
+    assert!(!text.contains("条目："), "no invented counts: {text}");
+    assert_eq!(
+        std::fs::read(&corrupt).unwrap(),
+        b"this is not an mldict image",
+        "status must not modify a corrupt file"
+    );
+
+    let text = dictionary_status_text(Path::new(r"\\server\share\base.mldict"));
+    assert!(text.contains("不可用"), "{text}");
+    assert!(text.contains("网络") && text.contains("UNC"), "{text}");
+    assert!(!text.contains("条目："), "no network read or counts: {text}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dictionary_source_preview_rejects_bad_same_and_network_sources() {
+    let dir = dictionary_temp_dir("preview");
+    let target = dir.join("target.mldict");
+    let source = dir.join("source.mldict");
+    write_test_dictionary(&target, TEST_DICT_OLD_ROWS, "old source", "CC0-1.0");
+    write_test_dictionary(&source, TEST_DICT_NEW_ROWS, "new source", "MIT");
+
+    let summary = dictionary_source_preview(&source, &target).unwrap();
+    assert_eq!(summary.entries, 3);
+    assert_eq!(summary.senses, 3);
+    assert_eq!(summary.source, "new source");
+    assert_eq!(summary.license, "MIT");
+    let preview = dictionary_preview_text(&summary, &target);
+    assert!(preview.contains("new source"), "{preview}");
+    assert!(preview.contains("条目：3"), "{preview}");
+    assert!(preview.contains(&target.display().to_string()), "{preview}");
+    assert!(preview.contains(".bak"), "{preview}");
+
+    let bad = dir.join("bad.mldict");
+    std::fs::write(&bad, b"bad source").unwrap();
+    let error = dictionary_source_preview(&bad, &target).unwrap_err();
+    assert!(error.contains("源词典"), "{error}");
+
+    let error = dictionary_source_preview(&target, &target).unwrap_err();
+    assert!(error.contains("同一个文件"), "{error}");
+
+    let unc = Path::new(r"\\server\share\base.mldict");
+    let error = dictionary_source_preview(unc, &target).unwrap_err();
+    assert!(error.contains("网络") && error.contains("UNC"), "{error}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dictionary_update_keeps_the_old_version_as_backup_and_bad_sources_change_nothing() {
+    let dir = dictionary_temp_dir("update");
+    let target = dir.join("target.mldict");
+    let source = dir.join("source.mldict");
+    let old = write_test_dictionary(&target, TEST_DICT_OLD_ROWS, "old source", "CC0-1.0")
+        .to_bytes()
+        .unwrap();
+    let new = write_test_dictionary(&source, TEST_DICT_NEW_ROWS, "new source", "MIT")
+        .to_bytes()
+        .unwrap();
+    assert_ne!(old, new);
+
+    let text = update_dictionary_file(&target, &source).unwrap();
+    assert!(text.contains("旧版保留为"), "{text}");
+    let backup = dir.join("target.mldict.bak");
+    assert!(backup.is_file());
+    assert_eq!(std::fs::read(&backup).unwrap(), old);
+    assert_eq!(std::fs::read(&target).unwrap(), new);
+    assert_eq!(Dictionary::open(&target).unwrap().entry_count(), 3);
+
+    let before = std::fs::read(&target).unwrap();
+    let before_hash = MappedDictionary::open(&target).unwrap().body_hash();
+    let bad = dir.join("bad.mldict");
+    std::fs::write(&bad, b"not a dictionary").unwrap();
+    let error = update_dictionary_file(&target, &bad).unwrap_err();
+    assert!(error.contains("源词典"), "{error}");
+    assert_eq!(std::fs::read(&target).unwrap(), before);
+    assert_eq!(
+        MappedDictionary::open(&target).unwrap().body_hash(),
+        before_hash,
+        "a failed update must not change the target hash"
+    );
+    assert_eq!(std::fs::read(&backup).unwrap(), old);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dictionary_restore_replaces_the_target_and_a_bad_backup_fails_cleanly() {
+    let dir = dictionary_temp_dir("restore");
+    let target = dir.join("target.mldict");
+    let source = dir.join("source.mldict");
+    let old = write_test_dictionary(&target, TEST_DICT_OLD_ROWS, "old source", "CC0-1.0")
+        .to_bytes()
+        .unwrap();
+    write_test_dictionary(&source, TEST_DICT_NEW_ROWS, "new source", "MIT");
+    update_dictionary_file(&target, &source).unwrap();
+    assert_ne!(std::fs::read(&target).unwrap(), old);
+
+    let text = restore_dictionary_file(&target).unwrap();
+    assert!(text.contains("已从备份恢复"), "{text}");
+    assert_eq!(std::fs::read(&target).unwrap(), old);
+    assert_eq!(Dictionary::open(&target).unwrap().entry_count(), 2);
+
+    let backup = dir.join("target.mldict.bak");
+    std::fs::write(&backup, b"bad backup").unwrap();
+    let before = std::fs::read(&target).unwrap();
+    let error = restore_dictionary_file(&target).unwrap_err();
+    assert!(error.contains("恢复失败"), "{error}");
+    assert_eq!(std::fs::read(&target).unwrap(), before);
+    assert_eq!(std::fs::read(&backup).unwrap(), b"bad backup");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dictionary_export_round_trips_and_never_overwrites() {
+    let dir = dictionary_temp_dir("export");
+    let target = dir.join("target.mldict");
+    let original =
+        write_test_dictionary(&target, TEST_DICT_OLD_ROWS, "test source", "CC0-1.0");
+    let export = dir.join("export.tsv");
+    assert_eq!(
+        export_dictionary_file(&target, &export).unwrap(),
+        original.sense_count()
+    );
+    let imported =
+        Dictionary::from_tsv_file(&export, original.metadata().clone()).unwrap();
+    assert_eq!(imported.entries(), original.entries());
+    assert_eq!(imported.to_tsv(), original.to_tsv());
+
+    let before = std::fs::read(&export).unwrap();
+    let error = export_dictionary_file(&target, &export).unwrap_err();
+    assert!(error.contains("已存在"), "{error}");
+    assert_eq!(std::fs::read(&export).unwrap(), before);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn clearing_learning_and_restoring_defaults_leave_dictionary_files_untouched() {
+    let name = w!("WubiSettingsDictionaryDefaultsTest");
+    let (hwnd, module) = open_test_window(name, 720, 700);
+    let dir = dictionary_temp_dir("defaults");
+    let target = dir.join("base.mldict");
+    let before = write_test_dictionary(&target, TEST_DICT_OLD_ROWS, "test source", "CC0-1.0")
+        .to_bytes()
+        .unwrap();
+
+    let store_path = dir.join("learning.json");
+    set_test_learning_path(Some(store_path.clone()));
+    wubi_lex::learning::LearningStore::new(&store_path)
+        .record(learning_request("词典", 1_700_000_000))
+        .unwrap();
+    clear_all_learning(&store_path).unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), before);
+
+    let original = CONFIG.with(|config| config.borrow().clone());
+    let mut config = Config::default();
+    restore_defaults(hwnd, &mut config);
+    show_config(hwnd, &config);
+    assert_eq!(std::fs::read(&target).unwrap(), before);
+    assert!(target.is_file());
+    assert!(!dir.join("base.mldict.bak").exists());
+    CONFIG.with(|config| *config.borrow_mut() = original);
+    set_test_learning_path(None);
+    close_test_window(hwnd, name, module);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn main() {

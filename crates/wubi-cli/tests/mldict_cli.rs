@@ -217,3 +217,426 @@ fn cli_rejects_bad_inputs_and_corrupt_files() {
         let _ = fs::remove_file(path);
     }
 }
+
+const SAMPLE_CSV: &str = "zh,en,pos,pinyin,wubi,frequency,ipa,example\n\
+词典,\"dictionary, abridged\",n,ci dian,ynya,1200,,\"A \"\"dictionary\"\" lists words.\"\n\
+学习,study,v,xue xi,ipnu,900,,We study offline.\n";
+
+const SAMPLE_TXT: &str = "# synthetic TXT\n\
+词典\tdictionary\n\
+学习\tstudy\txue xi\tipnu\t900\n";
+
+const BILINGUAL_TSV: &str = "zh\ten\tpos\tpinyin\twubi\tfrequency\tipa\texample\n\
+词典\tdictionary\tn\tci dian\t\t\t\tA dictionary lists words.\n\
+学习\tstudy\tv\txue xi\t\t\t\tWe study offline.\n";
+
+const RIME_WUBI: &str = "---\n\
+name: wubi86\n\
+columns:\n  - text\n  - code\n  - weight\n\
+import_tables:\n  - ../never-read\n\
+...\n\
+词典\tynma\t1200\n\
+学习\tipnu\t900\n\
+未收录\tabcd\t10\n";
+
+#[test]
+fn cli_builds_csv_and_txt_and_exports_them() {
+    let base = unique("formats");
+    let csv = base.with_extension("csv");
+    let txt = base.with_extension("txt");
+    let csv_mldict = base.with_extension("csv.mldict");
+    let txt_mldict = base.with_extension("txt.mldict");
+    let csv_out = base.with_extension("roundtrip.csv");
+    let txt_out = base.with_extension("roundtrip.txt");
+    let tsv_out = base.with_extension("roundtrip.tsv");
+    for path in [&csv, &txt, &csv_mldict, &txt_mldict, &csv_out, &txt_out, &tsv_out] {
+        let _ = fs::remove_file(path);
+    }
+    fs::write(&csv, SAMPLE_CSV).expect("write CSV");
+    fs::write(&txt, SAMPLE_TXT).expect("write TXT");
+
+    let build_csv = wubi(&[
+        "mldict",
+        "build",
+        csv.to_str().expect("UTF-8 path"),
+        "--format",
+        "csv",
+        "--out",
+        csv_mldict.to_str().expect("UTF-8 path"),
+        "--source",
+        "synthetic CSV",
+        "--license",
+        "CC0-1.0",
+    ]);
+    assert!(build_csv.status.success(), "{}", text(&build_csv.stderr));
+    assert!(text(&build_csv.stdout).contains("2 entries, 2 senses"));
+    let export_tsv = wubi(&[
+        "mldict",
+        "export",
+        csv_mldict.to_str().expect("UTF-8 path"),
+        "--out",
+        tsv_out.to_str().expect("UTF-8 path"),
+    ]);
+    assert!(export_tsv.status.success(), "{}", text(&export_tsv.stderr));
+    let tsv = fs::read_to_string(&tsv_out).expect("read TSV");
+    assert!(tsv.contains("dictionary, abridged"), "{tsv}");
+    assert!(tsv.contains("A \"dictionary\" lists words."), "{tsv}");
+
+    let export_csv = wubi(&[
+        "mldict",
+        "export",
+        csv_mldict.to_str().expect("UTF-8 path"),
+        "--format",
+        "csv",
+        "--out",
+        csv_out.to_str().expect("UTF-8 path"),
+    ]);
+    assert!(export_csv.status.success(), "{}", text(&export_csv.stderr));
+    let exported_csv = fs::read_to_string(&csv_out).expect("read CSV export");
+    assert!(exported_csv.starts_with("zh,en,pos,pinyin,wubi,frequency,ipa,example\n"));
+    assert!(exported_csv.contains("\"dictionary, abridged\""));
+    assert!(exported_csv.contains("\"A \"\"dictionary\"\" lists words.\""));
+
+    let build_txt = wubi(&[
+        "mldict",
+        "build",
+        txt.to_str().expect("UTF-8 path"),
+        "--format",
+        "txt",
+        "--out",
+        txt_mldict.to_str().expect("UTF-8 path"),
+        "--source",
+        "synthetic TXT",
+        "--license",
+        "CC0-1.0",
+    ]);
+    assert!(build_txt.status.success(), "{}", text(&build_txt.stderr));
+    let export_txt = wubi(&[
+        "mldict",
+        "export",
+        txt_mldict.to_str().expect("UTF-8 path"),
+        "--format",
+        "txt",
+        "--out",
+        txt_out.to_str().expect("UTF-8 path"),
+    ]);
+    assert!(export_txt.status.success(), "{}", text(&export_txt.stderr));
+    assert_eq!(
+        fs::read_to_string(&txt_out).expect("read TXT export"),
+        "词典\tdictionary\t\t\t\n学习\tstudy\txue xi\tipnu\t900\n"
+    );
+
+    let overwrite = wubi(&[
+        "mldict",
+        "build",
+        csv.to_str().expect("UTF-8 path"),
+        "--format",
+        "csv",
+        "--out",
+        csv_mldict.to_str().expect("UTF-8 path"),
+        "--source",
+        "synthetic CSV",
+        "--license",
+        "CC0-1.0",
+    ]);
+    assert!(!overwrite.status.success());
+    assert!(text(&overwrite.stderr).contains("refusing to overwrite"));
+
+    let _ = fs::remove_file(&csv);
+    let _ = fs::remove_file(&txt);
+    let _ = fs::remove_file(&csv_mldict);
+    let _ = fs::remove_file(&txt_mldict);
+    let _ = fs::remove_file(&csv_out);
+    let _ = fs::remove_file(&txt_out);
+    let _ = fs::remove_file(&tsv_out);
+}
+
+#[test]
+fn cli_rejects_malformed_csv_and_txt_with_line_numbers() {
+    let base = unique("badformats");
+    let bad_csv = base.with_extension("bad.csv");
+    let bad_txt = base.with_extension("bad.txt");
+    let csv_out = base.with_extension("bad.csv.mldict");
+    let txt_out = base.with_extension("bad.txt.mldict");
+    for path in [&bad_csv, &bad_txt, &csv_out, &txt_out] {
+        let _ = fs::remove_file(path);
+    }
+    fs::write(
+        &bad_csv,
+        "zh,en,pos,pinyin,wubi,frequency,ipa,example\n词典,\"unterminated\n",
+    )
+    .expect("bad CSV");
+    let csv_build = wubi(&[
+        "mldict",
+        "build",
+        bad_csv.to_str().expect("UTF-8 path"),
+        "--format",
+        "csv",
+        "--out",
+        csv_out.to_str().expect("UTF-8 path"),
+        "--source",
+        "synthetic",
+        "--license",
+        "CC0-1.0",
+    ]);
+    assert!(!csv_build.status.success());
+    let csv_error = text(&csv_build.stderr);
+    assert!(csv_error.contains("CSV line 2"), "{csv_error}");
+    assert!(csv_error.contains("unterminated"), "{csv_error}");
+    assert!(!csv_out.exists());
+
+    fs::write(&bad_txt, "词典\n").expect("bad TXT");
+    let txt_build = wubi(&[
+        "mldict",
+        "build",
+        bad_txt.to_str().expect("UTF-8 path"),
+        "--format",
+        "txt",
+        "--out",
+        txt_out.to_str().expect("UTF-8 path"),
+        "--source",
+        "synthetic",
+        "--license",
+        "CC0-1.0",
+    ]);
+    assert!(!txt_build.status.success());
+    let txt_error = text(&txt_build.stderr);
+    assert!(txt_error.contains("TXT line 1"), "{txt_error}");
+    assert!(txt_error.contains("2 to 5"), "{txt_error}");
+    assert!(!txt_out.exists());
+
+    let _ = fs::remove_file(&bad_csv);
+    let _ = fs::remove_file(&bad_txt);
+}
+
+#[test]
+fn cli_builds_rime_with_bilingual_and_projects_yaml_and_rime() {
+    let base = unique("rime");
+    let bilingual = base.with_extension("bilingual.tsv");
+    let rime = base.with_extension("dict.yaml");
+    let mldict = base.with_extension("mldict");
+    let exported_yaml = base.with_extension("yaml");
+    let exported_rime = base.with_extension("out.dict.yaml");
+    let roundtrip = base.with_extension("roundtrip.mldict");
+    for path in [
+        &bilingual,
+        &rime,
+        &mldict,
+        &exported_yaml,
+        &exported_rime,
+        &roundtrip,
+    ] {
+        let _ = fs::remove_file(path);
+    }
+    fs::write(&bilingual, BILINGUAL_TSV).expect("bilingual TSV");
+    fs::write(&rime, RIME_WUBI).expect("Rime dictionary");
+
+    let build = wubi(&[
+        "mldict",
+        "build",
+        rime.to_str().expect("UTF-8 path"),
+        "--format",
+        "rime",
+        "--rime-code",
+        "wubi",
+        "--bilingual",
+        bilingual.to_str().expect("UTF-8 path"),
+        "--out",
+        mldict.to_str().expect("UTF-8 path"),
+        "--source",
+        "synthetic Rime",
+        "--license",
+        "CC0-1.0",
+    ]);
+    assert!(build.status.success(), "{}", text(&build.stderr));
+    let report = text(&build.stderr);
+    assert!(report.contains("rime: 2 matched, 1 without English"), "{report}");
+    assert!(report.contains("import_tables"), "{report}");
+    assert!(report.contains("未收录"), "{report}");
+
+    let verify = wubi(&["mldict", "verify", mldict.to_str().expect("UTF-8 path")]);
+    assert!(verify.status.success(), "{}", text(&verify.stderr));
+    assert!(text(&verify.stdout).contains("coverage: wubi=2"));
+
+    let query = wubi(&["mldict", "query", mldict.to_str().expect("UTF-8 path"), "词典"]);
+    assert!(query.status.success(), "{}", text(&query.stderr));
+    let query_out = text(&query.stdout);
+    assert!(query_out.contains("ynma"), "{query_out}");
+    assert!(query_out.contains("1200"), "{query_out}");
+
+    let export_yaml = wubi(&[
+        "mldict",
+        "export",
+        mldict.to_str().expect("UTF-8 path"),
+        "--format",
+        "yaml",
+        "--out",
+        exported_yaml.to_str().expect("UTF-8 path"),
+    ]);
+    assert!(export_yaml.status.success(), "{}", text(&export_yaml.stderr));
+    assert!(text(&export_yaml.stderr).contains("keeps only wubi code + word"));
+    let yaml = fs::read_to_string(&exported_yaml).expect("read YAML");
+    assert!(yaml.contains("ynma: [词典]"), "{yaml}");
+    assert!(yaml.contains("ipnu: [学习]"), "{yaml}");
+    let table_query = wubi(&[
+        "query",
+        "ynma",
+        "--yaml",
+        exported_yaml.to_str().expect("UTF-8 path"),
+    ]);
+    assert!(table_query.status.success(), "{}", text(&table_query.stderr));
+    assert!(text(&table_query.stdout).contains("词典"), "{}", text(&table_query.stdout));
+
+    let export_rime = wubi(&[
+        "mldict",
+        "export",
+        mldict.to_str().expect("UTF-8 path"),
+        "--format",
+        "rime",
+        "--rime-code",
+        "wubi",
+        "--name",
+        "cli-test",
+        "--out",
+        exported_rime.to_str().expect("UTF-8 path"),
+    ]);
+    assert!(export_rime.status.success(), "{}", text(&export_rime.stderr));
+    assert!(text(&export_rime.stderr).contains("wubi code + weight"));
+    let projected = fs::read_to_string(&exported_rime).expect("read Rime export");
+    assert!(projected.contains("name: cli-test"), "{projected}");
+    assert!(projected.contains("columns:\n  - text\n  - code\n  - weight"));
+    assert!(!projected.contains("import_tables"));
+    assert!(projected.contains("词典\tynma\t1200"), "{projected}");
+
+    let rebuild = wubi(&[
+        "mldict",
+        "build",
+        exported_rime.to_str().expect("UTF-8 path"),
+        "--format",
+        "rime",
+        "--rime-code",
+        "wubi",
+        "--bilingual",
+        bilingual.to_str().expect("UTF-8 path"),
+        "--out",
+        roundtrip.to_str().expect("UTF-8 path"),
+        "--source",
+        "synthetic Rime roundtrip",
+        "--license",
+        "CC0-1.0",
+    ]);
+    assert!(rebuild.status.success(), "{}", text(&rebuild.stderr));
+    let verify_roundtrip = wubi(&[
+        "mldict",
+        "verify",
+        roundtrip.to_str().expect("UTF-8 path"),
+    ]);
+    assert!(verify_roundtrip.status.success(), "{}", text(&verify_roundtrip.stderr));
+    assert!(text(&verify_roundtrip.stdout).contains("coverage: wubi=2"));
+
+    let overwrite = wubi(&[
+        "mldict",
+        "export",
+        mldict.to_str().expect("UTF-8 path"),
+        "--format",
+        "yaml",
+        "--out",
+        exported_yaml.to_str().expect("UTF-8 path"),
+    ]);
+    assert!(!overwrite.status.success());
+    assert!(text(&overwrite.stderr).contains("refusing to overwrite"));
+
+    for path in [
+        &bilingual,
+        &rime,
+        &mldict,
+        &exported_yaml,
+        &exported_rime,
+        &roundtrip,
+    ] {
+        let _ = fs::remove_file(path);
+    }
+}
+
+#[test]
+fn cli_rime_requires_explicit_code_and_bilingual_and_reports_bad_weight() {
+    let base = unique("rime-neg");
+    let bilingual = base.with_extension("bilingual.tsv");
+    let rime = base.with_extension("dict.yaml");
+    let bad_weight = base.with_extension("bad-weight.dict.yaml");
+    let mldict = base.with_extension("mldict");
+    let bad_out = base.with_extension("bad.mldict");
+    for path in [&bilingual, &rime, &bad_weight, &mldict, &bad_out] {
+        let _ = fs::remove_file(path);
+    }
+    fs::write(&bilingual, BILINGUAL_TSV).expect("bilingual TSV");
+    fs::write(&rime, RIME_WUBI).expect("Rime dictionary");
+
+    let no_code = wubi(&[
+        "mldict",
+        "build",
+        rime.to_str().expect("UTF-8 path"),
+        "--format",
+        "rime",
+        "--bilingual",
+        bilingual.to_str().expect("UTF-8 path"),
+        "--out",
+        mldict.to_str().expect("UTF-8 path"),
+        "--source",
+        "synthetic",
+        "--license",
+        "CC0-1.0",
+    ]);
+    assert!(!no_code.status.success());
+    assert!(text(&no_code.stderr).contains("requires --rime-code"));
+
+    let no_bilingual = wubi(&[
+        "mldict",
+        "build",
+        rime.to_str().expect("UTF-8 path"),
+        "--format",
+        "rime",
+        "--rime-code",
+        "wubi",
+        "--out",
+        mldict.to_str().expect("UTF-8 path"),
+        "--source",
+        "synthetic",
+        "--license",
+        "CC0-1.0",
+    ]);
+    assert!(!no_bilingual.status.success());
+    assert!(text(&no_bilingual.stderr).contains("carry no English"));
+
+    fs::write(
+        &bad_weight,
+        "---\ncolumns: [text, code, weight]\n...\n词典\tynma\tmany\n",
+    )
+    .expect("bad weight");
+    let bad = wubi(&[
+        "mldict",
+        "build",
+        bad_weight.to_str().expect("UTF-8 path"),
+        "--format",
+        "rime",
+        "--rime-code",
+        "wubi",
+        "--bilingual",
+        bilingual.to_str().expect("UTF-8 path"),
+        "--out",
+        bad_out.to_str().expect("UTF-8 path"),
+        "--source",
+        "synthetic",
+        "--license",
+        "CC0-1.0",
+    ]);
+    assert!(!bad.status.success());
+    let bad_error = text(&bad.stderr);
+    assert!(bad_error.contains("Rime line 4"), "{bad_error}");
+    assert!(bad_error.contains("weight"), "{bad_error}");
+    assert!(!bad_out.exists());
+
+    for path in [&bilingual, &rime, &bad_weight, &mldict, &bad_out] {
+        let _ = fs::remove_file(path);
+    }
+}

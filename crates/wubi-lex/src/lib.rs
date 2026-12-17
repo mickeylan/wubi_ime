@@ -25,8 +25,12 @@
 mod association;
 pub mod english;
 mod format;
+pub mod learning;
 mod lookup;
 pub mod mldict;
+pub mod mldict_import;
+pub mod mldict_layered;
+pub mod mldict_store;
 mod pinyin;
 mod reverse;
 pub mod user_table;
@@ -36,6 +40,10 @@ mod yaml;
 pub use association::AssociationIndex;
 pub use format::{
     build_lexicon, Entry, LexError, Lexicon, BUCKET_COUNT, FORMAT_VERSION, HEADER_SIZE, MAGIC,
+};
+pub use learning::{
+    AppCategory, LearningEntry, LearningError, LearningStats, LearningStore, RecordOutcome,
+    RecordRequest, SortOrder, SourceType, MAX_WORDS,
 };
 pub use lookup::{normalize_code, Candidate, CodeError, NormalizedCode};
 pub use pinyin::{PinyinCandidate, PinyinLexicon};

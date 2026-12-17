@@ -40,6 +40,12 @@ const GAP: i32 = 2;
 fn px(value: i32, dpi: u32) -> i32 {
     (value * dpi.clamp(96, 768) as i32 + 48) / 96
 }
+
+/// Space between a candidate label and its per-item annotation. It is also
+/// used to place the separating hairline, so both come from one number.
+fn annotation_gap(dpi: u32) -> i32 {
+    px(8, dpi).max(2)
+}
 const BORDER: i32 = 1;
 /// Rounded corner radius of the popup and of the selected-candidate pill.
 const CORNER: i32 = 6;
@@ -49,6 +55,8 @@ pub const EXPANDED_LIMIT: usize = 36;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CandidateAction {
     Select(usize),
+    /// The translation slot of a candidate; commits its English text.
+    Gloss(usize),
     Page(i32),
     Emoji,
     ToggleExpanded,
@@ -63,6 +71,9 @@ struct Layout {
     height: i32,
     header: RECT,
     items: Vec<RECT>,
+    /// Annotation text slot for each item; `None` when the item has none or
+    /// the work area is too narrow to keep the label readable.
+    details: Vec<Option<RECT>>,
     buttons: Vec<(RECT, CandidateAction)>,
 }
 
@@ -86,6 +97,15 @@ impl Layout {
             .find(|(rc, _)| contains(rc, x, y))
             .map(|(_, a)| *a)
             .or_else(|| {
+                // Only a slot that was actually painted can commit a
+                // translation; a narrow layout without slots keeps selecting
+                // the Chinese candidate everywhere.
+                self.details
+                    .iter()
+                    .position(|slot| slot.is_some_and(|rc| contains(&rc, x, y)))
+                    .map(CandidateAction::Gloss)
+            })
+            .or_else(|| {
                 self.items
                     .iter()
                     .position(|rc| contains(rc, x, y))
@@ -94,8 +114,21 @@ impl Layout {
     }
 }
 
+/// An annotation list is trusted only when it is exactly item-aligned;
+/// anything else is discarded so a stale list can never decorate the wrong
+/// candidate. Empty entries mean "no annotation" for that item.
+fn annotations_for(items: usize, annotations: Vec<String>) -> Vec<String> {
+    if annotations.len() == items {
+        annotations
+    } else {
+        Vec::new()
+    }
+}
+
 /// Geometry uses measured pixel widths, not character counts. Collapsed mode
 /// keeps every keyboard-page candidate on one row; long text is ellipsized.
+/// This pure-width entry point remains the reference used by the layout tests.
+#[cfg(test)]
 fn layout(
     code_width: i32,
     widths: &[i32],
@@ -104,13 +137,34 @@ fn layout(
     max_height: i32,
     expanded: bool,
 ) -> Layout {
+    let cells: Vec<(i32, i32)> = widths.iter().map(|width| (*width, 0)).collect();
+    layout_annotated(
+        code_width, &cells, row, max_width, max_height, expanded, 0, 0,
+    )
+}
+
+/// Same geometry with one measured annotation width per item. The cell width
+/// already includes the annotation, so the popup grows to reserve it; the
+/// returned `details` rects are the exact paint slots, which keeps hit testing
+/// and painting aligned. `inset`/`gap` are physical pixels supplied by the
+/// measured caller; zero disables annotation slots entirely.
+fn layout_annotated(
+    code_width: i32,
+    cells: &[(i32, i32)],
+    row: i32,
+    max_width: i32,
+    max_height: i32,
+    expanded: bool,
+    inset: i32,
+    gap: i32,
+) -> Layout {
     let row = row.min((max_height - 2).max(1));
     // Only compress controls on exceptionally narrow work areas; reserve
     // positive hit widths for the header and every collapsed-page candidate.
-    let slots = 4 + if expanded { 1 } else { widths.len() as i32 + 1 };
+    let slots = 4 + if expanded { 1 } else { cells.len() as i32 + 1 };
     let button = row.min(((max_width - 2) / slots).max(1));
     let controls = button * 4;
-    let natural = code_width + widths.iter().sum::<i32>() + controls + 2;
+    let natural = code_width + cells.iter().map(|(width, _)| *width).sum::<i32>() + controls + 2;
     let width = if expanded {
         natural.clamp(420, 1000)
     } else {
@@ -147,13 +201,13 @@ fn layout(
     let mut y = if expanded { row + 1 } else { 1 };
     let right = if expanded { content_right } else { button_left };
     let rows = ((max_height - 2) / row).clamp(1, 7);
-    for (i, desired) in widths.iter().enumerate() {
+    for (i, &(desired, detail_width)) in cells.iter().enumerate() {
         let width = if expanded {
-            (*desired).min(right - 1)
+            desired.min(right - 1)
         } else if natural <= out.width {
-            *desired
+            desired
         } else {
-            (*desired).min((right - x) / (widths.len() - i) as i32)
+            desired.min((right - x) / (cells.len() - i) as i32)
         };
         if expanded && x > 1 && x + width > right {
             x = 1;
@@ -162,7 +216,17 @@ fn layout(
         if y + row + BORDER > (rows * row + 2).min(max_height) {
             break;
         }
-        out.items.push(rect(x, y, x + width, y + row));
+        let item = rect(x, y, x + width, y + row);
+        out.items.push(item);
+        // The label keeps priority: an annotation is only carved out when at
+        // least one row-height of label still fits beside it. When it does
+        // not fit it is omitted from paint, never moved to another item.
+        let inner = width - 2 * inset;
+        let shown = detail_width.min((inner - gap - row).max(0));
+        out.details.push(
+            (detail_width > 0 && shown > 0 && inner > 0)
+                .then(|| rect(item.right - inset - shown, y, item.right - inset, y + row)),
+        );
         x += width;
         out.height = out.height.max(y + row + 1);
     }
@@ -175,6 +239,8 @@ struct CandUi {
     above: bool,
     code: String,
     items: Vec<String>,
+    /// Either empty or exactly one entry per item; see `annotations_for`.
+    annotations: Vec<String>,
     group_starts: Vec<bool>,
     selected: usize,
     expanded: bool,
@@ -197,6 +263,7 @@ impl Default for CandUi {
             above: false,
             code: String::new(),
             items: Vec::new(),
+            annotations: Vec::new(),
             group_starts: Vec::new(),
             selected: 0,
             expanded: false,
@@ -434,6 +501,7 @@ unsafe fn paint_frame(hdc: HDC, rc: RECT, ui: &CandUi) {
     fill(hdc, &rc, p.surface.colorref());
     let old_font = select_candidate_font(hdc, ui.dpi);
     let inset = px(5, ui.dpi);
+    let gap = annotation_gap(ui.dpi);
     let _ = SetBkMode(hdc, TRANSPARENT);
     // The code header gets a pale jade pill, so the pinyin reading stays
     // legible without competing with the selected candidate.
@@ -480,31 +548,38 @@ unsafe fn paint_frame(hdc: HDC, rc: RECT, ui: &CandUi) {
         let (number, word) = ui.items[index]
             .split_once(". ")
             .unwrap_or(("", &ui.items[index]));
+        let detail = ui.layout.details.get(index).copied().flatten();
+        // With an annotation the label is clipped before its slot, so the two
+        // texts can never overlap even when both are ellipsized.
+        let main_right = detail.map_or(rc.right - inset, |slot| {
+            (slot.left - gap).max(rc.left + inset)
+        });
         let number_width = measure(hdc, &format!("{number}. ")).cx;
+        let number_right = (rc.left + inset + number_width)
+            .min(main_right)
+            .max(rc.left + inset);
         text(
             hdc,
             &format!("{number}."),
-            rect(
-                rc.left + inset,
-                rc.top,
-                (rc.left + inset + number_width).min(rc.right),
-                rc.bottom,
-            ),
+            rect(rc.left + inset, rc.top, number_right, rc.bottom),
             label.0,
             false,
         );
         text(
             hdc,
             word,
-            rect(
-                (rc.left + inset + number_width).min(rc.right),
-                rc.top,
-                rc.right - inset,
-                rc.bottom,
-            ),
+            rect(number_right, rc.top, main_right, rc.bottom),
             label.1,
             false,
         );
+        if let (Some(slot), Some(note)) = (detail, ui.annotations.get(index)) {
+            // A hairline plus a muted tone keeps the translation visually
+            // separate from the candidate word in every selection state.
+            let x = (slot.left - gap / 2).max(rc.left + inset);
+            let v = px(5, ui.dpi);
+            fill(hdc, &rect(x, slot.top + v, x + 1, slot.bottom - v), label.0);
+            text(hdc, note, slot, p.text_muted.colorref(), false);
+        }
     }
     for (index, (rc, action)) in ui.layout.buttons.iter().enumerate() {
         let hovered = ui.hover == Some(*action);
@@ -620,6 +695,29 @@ impl CandidateWindow {
         self.ui.lock().unwrap_or_else(|e| e.into_inner()).expanded
     }
 
+    /// Read-only visibility of the popup; key handling uses it to stay
+    /// transparent while no candidate list is on screen.
+    pub fn is_visible(&self) -> bool {
+        self.ui.lock().unwrap_or_else(|e| e.into_inner()).visible
+    }
+
+    /// Test observation: the item-aligned annotations currently shown.
+    #[cfg(test)]
+    pub fn shown_annotations(&self) -> Vec<String> {
+        self.ui
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .annotations
+            .clone()
+    }
+
+    /// Test observation: the labels currently shown and their visibility.
+    #[cfg(test)]
+    pub fn shown_items(&self) -> (Vec<String>, bool) {
+        let ui = self.ui.lock().unwrap_or_else(|e| e.into_inner());
+        (ui.items.clone(), ui.visible)
+    }
+
     pub fn toggle_expanded(&mut self) {
         let mut ui = self.ui.lock().unwrap_or_else(|e| e.into_inner());
         ui.expanded = !ui.expanded;
@@ -672,6 +770,7 @@ impl CandidateWindow {
         self.show_grouped(code, items, selected, anchor, Vec::new());
     }
 
+    /// Shows candidates without annotations, exactly as before.
     pub fn show_grouped(
         &mut self,
         code: &str,
@@ -679,6 +778,23 @@ impl CandidateWindow {
         selected: usize,
         anchor: Option<RECT>,
         group_starts: Vec<bool>,
+    ) {
+        self.show_grouped_with_annotations(code, items, selected, anchor, group_starts, Vec::new());
+    }
+
+    /// Shows candidates with an optional per-item annotation (for example a
+    /// translation). The list must be exactly parallel to `items`; an empty
+    /// list means no annotations and any other length clears them all, so an
+    /// outdated list can never decorate the wrong candidate. The popup only
+    /// paints what it is given and never reads a dictionary itself.
+    pub fn show_grouped_with_annotations(
+        &mut self,
+        code: &str,
+        items: &[String],
+        selected: usize,
+        anchor: Option<RECT>,
+        group_starts: Vec<bool>,
+        annotations: Vec<String>,
     ) {
         let Some(hwnd) = self.ensure() else {
             return;
@@ -692,6 +808,7 @@ impl CandidateWindow {
             }
             ui.code = code.to_string();
             ui.items = items.to_vec();
+            ui.annotations = annotations_for(ui.items.len(), annotations);
             ui.group_starts = group_starts;
             ui.selected = selected;
             ui.visible = true;
@@ -714,6 +831,9 @@ impl CandidateWindow {
             let mut ui = self.ui.lock().unwrap_or_else(|e| e.into_inner());
             ui.visible = false;
             ui.wheel = 0;
+            // Do not keep annotations from a query that is no longer shown;
+            // the next show supplies a freshly aligned list or none at all.
+            ui.annotations.clear();
             ui.invalidate_actions();
         }
         if self.hwnd != 0 {
@@ -750,14 +870,35 @@ unsafe fn measure_popup(hdc: HDC, ui: &CandUi, dpi: u32, bounds: (i32, i32)) -> 
     let old = select_candidate_font(hdc, dpi);
     let row = (measure(hdc, "候选Ag").cy + px(12, dpi)).max(px(28, dpi));
     let width = |s: &str| measure(hdc, s).cx + px(16, dpi);
-    let widths: Vec<_> = ui.items.iter().map(|s| width(s)).collect();
-    let result = layout(
+    let inset = px(5, dpi);
+    let gap = annotation_gap(dpi);
+    let pad = px(16, dpi);
+    let cells: Vec<(i32, i32)> = ui
+        .items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let main = measure(hdc, item).cx;
+            match ui.annotations.get(index).filter(|note| !note.is_empty()) {
+                // Reserve room for the annotation plus its separator gap so
+                // the collapsed row grows instead of truncating either side.
+                Some(note) => {
+                    let detail = measure(hdc, note).cx;
+                    (main + pad + gap + detail, detail)
+                }
+                None => (main + pad, 0),
+            }
+        })
+        .collect();
+    let result = layout_annotated(
         width(&ui.code),
-        &widths,
+        &cells,
         row,
         bounds.0,
         bounds.1,
         ui.expanded,
+        inset,
+        gap,
     );
     restore_font(hdc, old);
     result
@@ -1071,6 +1212,209 @@ mod tests {
             l.hit(second.left, second.top),
             Some(CandidateAction::Select(1))
         );
+    }
+
+    #[test]
+    fn annotations_reserve_measured_width_and_one_slot_per_item() {
+        let items = vec!["1. 工作".to_string(), "2. 工伤".to_string()];
+        let (plain, noted) = unsafe {
+            let hdc = GetDC(None);
+            let plain = CandUi {
+                code: "gong".into(),
+                items: items.clone(),
+                ..CandUi::default()
+            };
+            let noted = CandUi {
+                code: "gong".into(),
+                items: items.clone(),
+                annotations: vec!["work".into(), "injury".into()],
+                ..CandUi::default()
+            };
+            let frames = (
+                measure_popup(hdc, &plain, 96, (1920, 1040)),
+                measure_popup(hdc, &noted, 96, (1920, 1040)),
+            );
+            ReleaseDC(None, hdc);
+            frames
+        };
+        assert_eq!(plain.details, vec![None, None]);
+        assert_eq!(noted.details.len(), items.len());
+        // Painting an annotation reserves room instead of truncating text.
+        assert!(noted.width - plain.width >= 2 * annotation_gap(96));
+        assert_eq!(noted.height, plain.height, "collapsed mode stays one row");
+        for (index, item) in noted.items.iter().enumerate() {
+            let slot = noted.details[index].expect("annotation slot");
+            assert!(slot.left >= item.left + px(5, 96));
+            assert_eq!(slot.right, item.right - px(5, 96));
+            assert!(slot.right > slot.left);
+            // The annotation slot commits its translation; the label beside
+            // it still selects the candidate.
+            assert_eq!(
+                noted.hit(slot.left, slot.top),
+                Some(CandidateAction::Gloss(index))
+            );
+            assert_eq!(
+                noted.hit(item.left + 1, item.top + 1),
+                Some(CandidateAction::Select(index))
+            );
+        }
+    }
+
+    #[test]
+    fn painted_translation_slots_hit_gloss_and_absent_slots_keep_selecting() {
+        let l = layout_annotated(40, &[(160, 80), (150, 70)], 28, 800, 600, false, 5, 8);
+        for (index, slot) in l.details.iter().enumerate() {
+            let slot = slot.expect("painted slot");
+            let center = ((slot.left + slot.right) / 2, (slot.top + slot.bottom) / 2);
+            assert_eq!(l.hit(center.0, center.1), Some(CandidateAction::Gloss(index)));
+            let item = l.items[index];
+            // The Chinese label is left of the slot and still selects.
+            assert_eq!(
+                l.hit(item.left + 1, item.top + 1),
+                Some(CandidateAction::Select(index))
+            );
+            // Padding right of the slot belongs to no translation.
+            assert_eq!(
+                l.hit(item.right - 1, item.top + 1),
+                Some(CandidateAction::Select(index))
+            );
+        }
+
+        // No annotations: every point in the cell selects, as before.
+        let plain = layout(40, &[120, 120], 28, 800, 600, false);
+        assert_eq!(plain.details, vec![None, None]);
+        for (index, item) in plain.items.iter().enumerate() {
+            for x in [item.left, (item.left + item.right) / 2, item.right - 1] {
+                assert_eq!(plain.hit(x, item.top + 1), Some(CandidateAction::Select(index)));
+            }
+        }
+
+        // Too narrow to paint a slot: no invisible translation target.
+        let narrow = layout_annotated(80, &[(600, 120); 9], 28, 240, 150, false, 5, 8);
+        assert!(narrow.details.iter().all(Option::is_none));
+        for (index, item) in narrow.items.iter().enumerate() {
+            assert_eq!(
+                narrow.hit((item.left + item.right) / 2, item.top + 1),
+                Some(CandidateAction::Select(index))
+            );
+        }
+    }
+
+    #[test]
+    fn annotation_slots_stay_inside_their_item_when_narrow_or_expanded() {
+        // A narrow work area drops the annotation from paint but keeps item
+        // identity: no slot may be borrowed by a neighbour.
+        let narrow = layout_annotated(80, &[(600, 120); 9], 28, 240, 150, false, 5, 8);
+        assert_eq!(narrow.items.len(), 9);
+        assert_eq!(narrow.details.len(), 9);
+        assert!(narrow.details.iter().all(Option::is_none));
+        for (index, item) in narrow.items.iter().enumerate() {
+            assert_eq!(
+                narrow.hit(item.left, item.top),
+                Some(CandidateAction::Select(index))
+            );
+        }
+        // Expanded rows wrap; every wrapped cell keeps its own slot.
+        let expanded = layout_annotated(100, &[(140, 50); 20], 28, 700, 400, true, 5, 8);
+        assert!(expanded.items.len() > 9);
+        assert_eq!(expanded.details.len(), expanded.items.len());
+        for (index, (item, slot)) in expanded.items.iter().zip(&expanded.details).enumerate() {
+            let slot = slot.expect("expanded item keeps its annotation");
+            assert!(slot.left >= item.left + 5 && slot.right <= item.right - 5);
+            assert!(slot.right - slot.left <= 50);
+            assert_eq!(
+                expanded.hit(item.left, item.top),
+                Some(CandidateAction::Select(index))
+            );
+        }
+        // A fitting collapsed row leaves a gap before the next candidate.
+        let row = layout_annotated(40, &[(100, 30), (90, 20)], 28, 800, 600, false, 5, 8);
+        let first = row.details[0].expect("first slot");
+        assert!(first.left >= row.items[0].left + 5);
+        assert!(first.right <= row.items[0].right - 5);
+        assert!(first.right < row.items[1].left);
+    }
+
+    #[test]
+    fn annotation_hairline_takes_the_item_colour_and_stays_out_of_the_label() {
+        let ui = CandUi {
+            visible: true,
+            code: "ni".into(),
+            items: vec!["1. 你".into(), "2. 尼".into()],
+            annotations: vec!["you".into(), "nun".into()],
+            layout: layout_annotated(40, &[(60, 24), (60, 24)], 28, 800, 600, false, 5, 8),
+            ..CandUi::default()
+        };
+        let gap = annotation_gap(ui.dpi);
+        for (index, color) in [
+            (0, ui_theme::palette_for(false).accent.colorref()),
+            (1, ui_theme::palette_for(false).text_muted.colorref()),
+        ] {
+            let slot = ui.layout.details[index].unwrap();
+            let item = ui.layout.items[index];
+            // The hairline sits in the gap, beyond the label's clipped end.
+            let x = slot.left - gap / 2;
+            assert!(x >= item.left + px(5, ui.dpi));
+            assert!(x + 1 <= slot.left);
+            let y = (slot.top + slot.bottom) / 2;
+            assert_eq!(unsafe { frame_pixel(&ui, x, y) }, color);
+            assert_eq!(
+                ui.layout.hit(item.left, item.top),
+                Some(CandidateAction::Select(index))
+            );
+        }
+    }
+
+    #[test]
+    fn annotations_are_item_aligned_and_cleared_when_stale_or_hidden() {
+        let mut window = CandidateWindow::new();
+        let items = vec!["1. 你".to_string(), "2. 尼".to_string()];
+        let notes = vec!["you".to_string(), "nun".to_string()];
+        window.show_grouped_with_annotations(
+            "ni",
+            &items,
+            0,
+            Some(caret(100, 100)),
+            vec![false, false],
+            notes.clone(),
+        );
+        assert_ne!(window.hwnd, 0);
+        {
+            let ui = window.ui.lock().unwrap();
+            assert_eq!(ui.annotations, notes);
+            assert_eq!(ui.layout.details.len(), items.len());
+            assert!(ui.layout.details.iter().all(Option::is_some));
+        }
+        // A list of the wrong length is discarded wholesale: no mispairing.
+        window.show_grouped_with_annotations(
+            "ni",
+            &items,
+            0,
+            None,
+            vec![false, false],
+            vec!["only one".into()],
+        );
+        {
+            let ui = window.ui.lock().unwrap();
+            assert!(ui.annotations.is_empty());
+            assert!(ui.layout.details.iter().all(Option::is_none));
+        }
+        // The old entry point explicitly clears previous annotations.
+        window.show_grouped_with_annotations(
+            "ni",
+            &items,
+            0,
+            None,
+            vec![false, false],
+            notes.clone(),
+        );
+        window.show_grouped("ni", &items, 0, None, vec![false, false]);
+        assert!(window.ui.lock().unwrap().annotations.is_empty());
+        // Hiding drops the annotations together with the visible query.
+        window.show_grouped_with_annotations("ni", &items, 0, None, vec![false, false], notes);
+        window.hide();
+        assert!(window.ui.lock().unwrap().annotations.is_empty());
+        window.destroy();
     }
 
     #[test]

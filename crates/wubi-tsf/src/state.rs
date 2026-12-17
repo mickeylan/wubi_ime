@@ -1,7 +1,9 @@
 //! Shared mutable state of one activated text service.
 
 use crate::candidate_window::CandidateWindow;
+use crate::glossary::{GlossStyle, Glossary};
 use crate::status_window::StatusWindow;
+use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::Instant;
 use windows::Win32::Foundation::RECT;
@@ -54,6 +56,21 @@ pub struct State {
     pub association_size: usize,
     pub anchor: Option<RECT>,
     pub candidate_window: CandidateWindow,
+    /// Optional local base dictionary for per-candidate definitions.
+    pub glossary: Glossary,
+    /// Ctrl+digit commits a candidate's translation instead of the Chinese
+    /// word. Off by default so the popup changes no input key.
+    pub bi_gloss_ctrl: bool,
+    /// Clicking a candidate's translation commits it. Off by default so the
+    /// click still selects the Chinese word.
+    pub bi_gloss_mouse: bool,
+    /// How much of the first sense each annotation shows; concise by default.
+    pub bi_gloss_style: GlossStyle,
+    /// Count successfully committed words in the local P6 learning record.
+    /// Off by default; nothing is enqueued while it is off.
+    pub bi_learn_enable: bool,
+    /// The configured learning-state file, never a guessed path.
+    pub bi_learn_path: Option<PathBuf>,
     /// Chinese input mode; false passes every key to the application.
     pub chinese: bool,
     /// Chinese mode converts punctuation to full width.
@@ -126,6 +143,12 @@ impl State {
             association_size: 9,
             anchor: None,
             candidate_window: CandidateWindow::new(),
+            glossary: Glossary::new(),
+            bi_gloss_ctrl: false,
+            bi_gloss_mouse: false,
+            bi_gloss_style: GlossStyle::Concise,
+            bi_learn_enable: false,
+            bi_learn_path: None,
             chinese: true,
             full_width_punct: true,
             full_shape: false,
