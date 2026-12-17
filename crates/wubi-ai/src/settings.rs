@@ -25,6 +25,11 @@ pub const DEFAULT_SCREENSHOT_HOTKEY: u32 = HOTKEY_CTRL | HOTKEY_SHIFT | 0x71;
 /// Saved Alt+A from older versions; treated as the default so the collision
 /// does not survive an upgrade. Other custom combinations are preserved.
 pub const LEGACY_SCREENSHOT_HOTKEY: u32 = HOTKEY_ALT | b'A' as u32;
+/// Off by default. Only a successful copy of screen-derived pixels writes a
+/// PNG, and only when this is `1` and [`SCREENSHOT_AUTOSAVE_DIR`] is set.
+pub const SCREENSHOT_AUTOSAVE: &str = "ScreenshotAutosave";
+/// Existing local folder chosen in the settings app; never a network path.
+pub const SCREENSHOT_AUTOSAVE_DIR: &str = "ScreenshotAutosaveDir";
 const AI_ENABLE: &str = "AiEnable";
 /// Keep the model on the CPU even when a GPU backend is installed.
 pub const CPU_ONLY: &str = "AiCpuOnly";
@@ -192,6 +197,24 @@ fn valid_global_hotkey(key: u32) -> bool {
         && (matches!(vk, 0x30..=0x39) || matches!(vk, 0x41..=0x5a) || matches!(vk, 0x70..=0x87))
 }
 
+/// Automatic PNG saving is opt-in and needs both a flag and a non-blank folder.
+/// Directory validation and the write itself happen in the screenshot process,
+/// so a stale setting can only produce a hint, never a failed clipboard copy.
+pub fn screenshot_autosave_dir() -> Option<PathBuf> {
+    resolve_screenshot_autosave(
+        read_dword(SCREENSHOT_AUTOSAVE),
+        read_string(SCREENSHOT_AUTOSAVE_DIR),
+    )
+}
+
+fn resolve_screenshot_autosave(enabled: Option<u32>, dir: Option<String>) -> Option<PathBuf> {
+    if enabled != Some(1) {
+        return None;
+    }
+    dir.filter(|dir| !dir.trim().is_empty())
+        .map(|dir| PathBuf::from(dir.trim()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,6 +265,34 @@ mod tests {
         assert!(valid_global_hotkey(HOTKEY_CTRL | 0x70));
         assert!(valid_global_hotkey(HOTKEY_CTRL | 0x87));
         assert!(!valid_global_hotkey(HOTKEY_CTRL | 0x88));
+    }
+
+    #[test]
+    fn screenshot_autosave_requires_the_opt_in_and_a_folder() {
+        assert_eq!(resolve_screenshot_autosave(None, None), None);
+        assert_eq!(
+            resolve_screenshot_autosave(Some(0), Some(r"D:\shots".into())),
+            None,
+            "off by default and an explicit 0 stays off"
+        );
+        assert_eq!(
+            resolve_screenshot_autosave(Some(1), None),
+            None,
+            "enabled without a folder writes nothing"
+        );
+        assert_eq!(
+            resolve_screenshot_autosave(Some(1), Some("   ".into())),
+            None
+        );
+        assert_eq!(
+            resolve_screenshot_autosave(Some(1), Some(r" D:\shots ".into())),
+            Some(PathBuf::from(r"D:\shots"))
+        );
+        assert_eq!(
+            resolve_screenshot_autosave(Some(2), Some(r"D:\shots".into())),
+            None,
+            "only the settings app's enabled value is accepted"
+        );
     }
 
     #[test]

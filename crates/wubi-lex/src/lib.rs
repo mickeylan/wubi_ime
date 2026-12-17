@@ -26,6 +26,7 @@ mod association;
 pub mod english;
 mod format;
 mod lookup;
+pub mod mldict;
 mod pinyin;
 mod reverse;
 pub mod user_table;

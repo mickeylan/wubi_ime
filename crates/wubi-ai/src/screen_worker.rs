@@ -311,6 +311,16 @@ fn write_reply(out: &mut impl Write, reply: &Reply) -> io::Result<()> {
     out.flush()
 }
 
+/// Writes the single completion/connectivity marker and flushes it. Stdout is
+/// line buffered, so a one-byte marker without a newline stays in the buffer
+/// and the parent blocks in `read_exact` until this process exits. Every marker
+/// path (ping, completed screenshot, refused screenshot while busy) goes
+/// through here so none of them can forget the flush.
+fn write_ack(out: &mut impl Write) -> io::Result<()> {
+    out.write_all(b"!")?;
+    out.flush()
+}
+
 fn read_reply(input: &mut impl Read) -> io::Result<Reply> {
     let header = read_exact_bounded(input, HEADER)?;
     if header[0] != REPLY_TAG {
@@ -401,7 +411,7 @@ pub fn service() -> ExitCode {
                 };
                 if management.is_some() {
                     if let Ok(mut output) = session_out.lock() {
-                        if output.write_all(b"!").is_err() {
+                        if write_ack(&mut *output).is_err() {
                             break;
                         }
                     }
@@ -478,15 +488,13 @@ pub fn service() -> ExitCode {
             CMD_CANCEL => cancel.store(true, Ordering::Release),
             _ => return ExitCode::FAILURE,
         }
-        if command[0] == PING {
+        // A ping and a finished screenshot answer with the same marker. Status
+        // and management already sent a framed reply, and cancel never answers;
+        // an unknown command returned above. A refused screenshot (worker busy)
+        // sent its marker in its own arm and continued.
+        if command[0] == PING || matches!(command[0], 0..=4) {
             if let Ok(mut output) = out.lock() {
-                if output.write_all(b"!").is_err() {
-                    break;
-                }
-            }
-        } else if !matches!(command[0], CMD_STATUS | CMD_MANAGE | CMD_CANCEL) {
-            if let Ok(mut output) = out.lock() {
-                if output.write_all(b"!").is_err() {
+                if write_ack(&mut *output).is_err() {
                     break;
                 }
             }
@@ -1054,6 +1062,38 @@ mod tests {
         path.model = Some(r"C:\models\x.gguf".into());
         let encoded = encode(&path).unwrap();
         assert_eq!(decode(&encoded).unwrap().model, None);
+    }
+
+    /// The OS-visible side of the child's stdout: it records only the bytes
+    /// that actually left the line buffer.
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn repeated_acks_are_visible_right_away_without_exiting() {
+        let sink = Sink::default();
+        // stdout is line buffered; a marker without a newline is only visible
+        // to the waiting parent once it is flushed, not when the process ends.
+        let mut out = io::LineWriter::new(sink.clone());
+        for expected in 1..=3 {
+            write_ack(&mut out).expect("a marker write must succeed");
+            let seen = sink.0.lock().unwrap().clone();
+            assert_eq!(seen.len(), expected, "marker must be visible immediately");
+            assert!(seen.iter().all(|byte| *byte == b'!'));
+        }
+        // The writer is still alive: visibility above never depended on exit.
+        assert_eq!(sink.0.lock().unwrap().len(), 3);
     }
 
     #[test]

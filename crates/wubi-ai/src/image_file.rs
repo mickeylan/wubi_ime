@@ -84,7 +84,7 @@ fn name_problem(path: &Path) -> Option<String> {
     None
 }
 
-fn reject_remote(path: &Path) -> Result<(), String> {
+pub(crate) fn reject_remote(path: &Path) -> Result<(), String> {
     let root = match path.components().next() {
         Some(Component::Prefix(prefix)) => match prefix.kind() {
             Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {

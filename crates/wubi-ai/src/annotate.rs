@@ -16,7 +16,7 @@ use windows::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINI
 use windows::Win32::UI::Controls::{EM_GETLINECOUNT, EM_SETSEL, EM_SETLIMITTEXT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_DELETE, VK_ESCAPE,
-    VK_Z,
+    VK_Y, VK_Z,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -33,6 +33,10 @@ const TEXT_MASK_MAX_HEIGHT: i32 = 4096;
 const STROKE: i32 = 3;
 const ARROW_HEAD: i32 = 16;
 const MIN_SCALE: f64 = 0.05;
+/// The floating palette is capped to this logical width and wraps its buttons.
+/// Keeping it narrower than typical selections means it can still sit fully
+/// beside the frozen pixels instead of being clamped over the work-area edge.
+const TOOLBAR_MAX_LOGICAL_WIDTH: i32 = 840;
 
 const EDITOR_CLASS: PCWSTR = windows::core::w!("WubiAiAnnotationEditor");
 const EDIT_SUBCLASS_ID: usize = 1;
@@ -53,18 +57,42 @@ const ID_WHITE: usize = 410;
 const ID_BLACK: usize = 411;
 const ID_YELLOW: usize = 412;
 const ID_CUSTOM: usize = 413;
+const ID_ELLIPSE: usize = 414;
+const ID_PEN: usize = 415;
+const ID_HIGHLIGHT: usize = 416;
+const ID_NUMBER: usize = 417;
+const ID_WIDTH: usize = 418;
+const ID_REDO: usize = 419;
 const FONT_SIZES: [i32; 6] = [18, 24, 28, 36, 48, 64];
+/// Selectable stroke widths in image pixels. The initial 3 matches the legacy
+/// rectangle/arrow stroke, so existing images keep the same appearance.
+const STROKE_WIDTHS: [i32; 6] = [2, 3, 5, 8, 12, 18];
+const MAX_STROKE_WIDTH: i32 = 24;
+/// A freehand stroke keeps at most this many points; once full, the last point
+/// follows the pointer so the stroke still reaches it without growing memory.
+const MAX_STROKE_POINTS: usize = 1024;
+/// History snapshots clone every item (including stroke points). Keeping the
+/// budget below ~0.5 MB of point data bounds undo memory even with wide strokes.
+const MAX_HISTORY_POINTS: usize = 65_536;
+/// Coverage of one highlighter stroke: composited once per stroke, so a stroke
+/// crossing itself never darkens its own overlap.
+const HIGHLIGHT_ALPHA: u8 = 96;
 const TEXT_COLORS: [(usize, &str, [u8; 3]); 4] = [
     (ID_RED, "红", [220, 32, 32]),
     (ID_WHITE, "白", [255, 255, 255]),
     (ID_BLACK, "黑", [0, 0, 0]),
     (ID_YELLOW, "黄", [255, 214, 0]),
 ];
-const BUTTONS: [(usize, &str, i32); 13] = [
+const BUTTONS: [(usize, &str, i32); 19] = [
     (ID_RECT, "矩形", 64),
+    (ID_ELLIPSE, "椭圆", 64),
     (ID_ARROW, "箭头", 64),
+    (ID_PEN, "画笔", 64),
+    (ID_HIGHLIGHT, "荧光笔", 78),
+    (ID_NUMBER, "序号", 64),
     (ID_TEXT, "文字", 64),
     (ID_SIZE, "字号", 72),
+    (ID_WIDTH, "线宽", 72),
     (ID_RED, "红", 40),
     (ID_WHITE, "白", 40),
     (ID_BLACK, "黑", 40),
@@ -72,6 +100,7 @@ const BUTTONS: [(usize, &str, i32); 13] = [
     (ID_CUSTOM, "自定义色", 84),
     (ID_MOSAIC, "马赛克", 78),
     (ID_UNDO, "撤销", 64),
+    (ID_REDO, "重做", 64),
     (ID_DONE, "完成", 72),
     (ID_CANCEL, "取消", 64),
 ];
@@ -79,16 +108,24 @@ const BUTTONS: [(usize, &str, i32); 13] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
     Rect,
+    Ellipse,
     Arrow,
+    Pen,
+    Highlight,
+    Number,
     Text,
     Mosaic,
 }
 
 impl Tool {
     fn color(self) -> [u8; 3] {
-        // Opaque red stays legible on screenshots without an alpha channel.
+        // Opaque default stroke. The highlighter defaults to translucent yellow;
+        // the toolbar can still override every tool's colour.
         match self {
-            Tool::Rect | Tool::Arrow | Tool::Text => [220, 32, 32],
+            Tool::Rect | Tool::Ellipse | Tool::Arrow | Tool::Pen | Tool::Number | Tool::Text => {
+                [220, 32, 32]
+            }
+            Tool::Highlight => [255, 214, 0],
             Tool::Mosaic => [0, 0, 0],
         }
     }
@@ -96,9 +133,64 @@ impl Tool {
     fn label(self) -> &'static str {
         match self {
             Tool::Rect => "矩形",
+            Tool::Ellipse => "椭圆",
             Tool::Arrow => "箭头",
+            Tool::Pen => "画笔",
+            Tool::Highlight => "荧光笔",
+            Tool::Number => "序号",
             Tool::Text => "文字",
             Tool::Mosaic => "马赛克",
+        }
+    }
+
+    /// True for tools that collect freehand points between press and release.
+    fn freehand(self) -> bool {
+        matches!(self, Tool::Pen | Tool::Highlight)
+    }
+
+    /// True for tools that sweep a rectangle between press and release.
+    fn sweeping(self) -> bool {
+        matches!(self, Tool::Rect | Tool::Ellipse | Tool::Arrow | Tool::Mosaic)
+    }
+}
+
+/// Toolbar button id to tool, if the button is a tool selector.
+fn tool_for_button(id: usize) -> Option<Tool> {
+    match id {
+        ID_RECT => Some(Tool::Rect),
+        ID_ELLIPSE => Some(Tool::Ellipse),
+        ID_ARROW => Some(Tool::Arrow),
+        ID_PEN => Some(Tool::Pen),
+        ID_HIGHLIGHT => Some(Tool::Highlight),
+        ID_NUMBER => Some(Tool::Number),
+        ID_TEXT => Some(Tool::Text),
+        ID_MOSAIC => Some(Tool::Mosaic),
+        _ => None,
+    }
+}
+
+/// Colour and width shared by shapes, freehand strokes and number labels.
+/// Text keeps its own [`TextStyle`], which also carries the font size and wrap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StrokeStyle {
+    pub color: [u8; 3],
+    pub width: i32,
+}
+
+impl Default for StrokeStyle {
+    fn default() -> Self {
+        Self {
+            color: Tool::Rect.color(),
+            width: STROKE,
+        }
+    }
+}
+
+impl StrokeStyle {
+    fn normalized(self) -> Self {
+        Self {
+            color: self.color,
+            width: self.width.clamp(1, MAX_STROKE_WIDTH),
         }
     }
 }
@@ -142,6 +234,11 @@ impl Default for TextStyle {
 struct Item {
     annotation: Annotation,
     style: TextStyle,
+    /// Only meaningful for rectangles, ellipses, arrows, freehand strokes and
+    /// number labels; text uses `style` instead.
+    stroke: StrokeStyle,
+    /// Freehand points in image pixels. Empty for every other tool.
+    points: Vec<POINT>,
 }
 
 /// One immutable RGB result plus the measured rectangle of every text item.
@@ -160,6 +257,7 @@ pub struct Overlay {
     height: u32,
     items: Vec<Item>,
     history: Vec<Vec<Item>>,
+    redo: Vec<Vec<Item>>,
     gesture: bool,
 }
 
@@ -176,6 +274,7 @@ impl Overlay {
             height,
             items: Vec::new(),
             history: Vec::new(),
+            redo: Vec::new(),
             gesture: false,
         })
     }
@@ -191,6 +290,69 @@ impl Overlay {
     pub fn push(&mut self, annotation: Annotation) -> Result<(), String> {
         self.push_styled(annotation, TextStyle::default())
             .map(|_| ())
+    }
+
+    /// Adds one rectangle/ellipse/arrow/mosaic with an explicit stroke style.
+    /// Text is rejected here because it must carry a [`TextStyle`] instead.
+    pub fn push_shaped(
+        &mut self,
+        annotation: Annotation,
+        stroke: &StrokeStyle,
+    ) -> Result<usize, String> {
+        if annotation.tool == Tool::Text {
+            return Err("请使用文字接口添加文字".into());
+        }
+        let stroke = stroke.normalized();
+        self.push_styled(annotation, TextStyle::default())?;
+        let index = self.items.len() - 1;
+        self.items[index].stroke = stroke;
+        Ok(index)
+    }
+
+    /// Adds a freehand pen or highlighter stroke. Points are clipped to the
+    /// image and capped; a stroke that is too dense is downsampled instead of
+    /// growing the model without bound.
+    pub fn push_stroke(
+        &mut self,
+        tool: Tool,
+        points: &[POINT],
+        stroke: &StrokeStyle,
+    ) -> Result<usize, String> {
+        if !tool.freehand() {
+            return Err("该工具不支持自由笔迹".into());
+        }
+        let points = self.clip_points(points);
+        if points.is_empty() {
+            return Err("笔迹为空".into());
+        }
+        let annotation = Annotation {
+            tool,
+            start: points[0],
+            end: *points.last().unwrap_or(&points[0]),
+            text: String::new(),
+        };
+        let stroke = stroke.normalized();
+        self.push_styled(annotation, TextStyle::default())?;
+        let index = self.items.len() - 1;
+        self.items[index].stroke = stroke;
+        self.items[index].points = points;
+        Ok(index)
+    }
+
+    /// Click-to-number: the visible ordinal is derived from the number items in
+    /// order, so deleting or undoing one renumbers the rest 1..n automatically.
+    pub fn push_number(&mut self, at: POINT, stroke: &StrokeStyle) -> Result<usize, String> {
+        let annotation = Annotation {
+            tool: Tool::Number,
+            start: at,
+            end: at,
+            text: String::new(),
+        };
+        let stroke = stroke.normalized();
+        self.push_styled(annotation, TextStyle::default())?;
+        let index = self.items.len() - 1;
+        self.items[index].stroke = stroke;
+        Ok(index)
     }
 
     /// Adds a text item and returns its index. The text is validated with the
@@ -218,8 +380,38 @@ impl Overlay {
         let annotation = self.clip(annotation)?;
         let style = self.normalize_style(style);
         self.record();
-        self.items.push(Item { annotation, style });
+        self.items.push(Item {
+            annotation,
+            style,
+            stroke: StrokeStyle::default(),
+            points: Vec::new(),
+        });
         Ok(())
+    }
+
+    /// Clamps every point into the image and enforces the per-stroke point cap.
+    fn clip_points(&self, points: &[POINT]) -> Vec<POINT> {
+        let (w, h) = (self.width as i32, self.height as i32);
+        let mut kept: Vec<POINT> = Vec::with_capacity(points.len().min(MAX_STROKE_POINTS));
+        for point in points {
+            let point = POINT {
+                x: point.x.clamp(0, w - 1),
+                y: point.y.clamp(0, h - 1),
+            };
+            if kept.last() == Some(&point) {
+                continue;
+            }
+            if kept.len() >= MAX_STROKE_POINTS {
+                // Keep reaching the pointer while holding the memory cap: the
+                // last kept point is moved instead of appending another one.
+                if let Some(last) = kept.last_mut() {
+                    *last = point;
+                }
+                continue;
+            }
+            kept.push(point);
+        }
+        kept
     }
 
     fn normalize_style(&self, mut style: TextStyle) -> TextStyle {
@@ -232,14 +424,43 @@ impl Overlay {
         style
     }
 
+    fn history_points(&self, history: &[Vec<Item>]) -> usize {
+        history
+            .iter()
+            .flat_map(|snapshot| snapshot.iter())
+            .map(|item| item.points.len())
+            .sum()
+    }
+
+    fn push_history(&mut self, snapshot: Vec<Item>) {
+        if self.history.len() >= MAX_HISTORY {
+            self.history.remove(0);
+        }
+        self.history.push(snapshot);
+        while self.history.len() > 1
+            && self.history_points(&self.history) > MAX_HISTORY_POINTS
+        {
+            self.history.remove(0);
+        }
+    }
+
+    fn push_redo(&mut self, snapshot: Vec<Item>) {
+        if self.redo.len() >= MAX_HISTORY {
+            self.redo.remove(0);
+        }
+        self.redo.push(snapshot);
+        while self.redo.len() > 1 && self.history_points(&self.redo) > MAX_HISTORY_POINTS {
+            self.redo.remove(0);
+        }
+    }
+
     fn record(&mut self) {
         if self.gesture {
             return;
         }
-        if self.history.len() >= MAX_HISTORY {
-            self.history.remove(0);
-        }
-        self.history.push(self.items.clone());
+        // Any new operation invalidates the redo branch.
+        self.redo.clear();
+        self.push_history(self.items.clone());
     }
 
     /// Starts a mouse gesture: one snapshot is taken for the whole drag, not one
@@ -267,11 +488,30 @@ impl Overlay {
         self.gesture = false;
         match self.history.pop() {
             Some(previous) => {
-                self.items = previous;
+                let current = std::mem::replace(&mut self.items, previous);
+                self.push_redo(current);
                 true
             }
             None => false,
         }
+    }
+
+    pub fn redo(&mut self) -> bool {
+        if self.gesture {
+            return false;
+        }
+        match self.redo.pop() {
+            Some(next) => {
+                let current = std::mem::replace(&mut self.items, next);
+                self.push_history(current);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
     }
 
     pub fn remove(&mut self, index: usize) -> bool {
@@ -425,7 +665,7 @@ impl Overlay {
         let w = self.width as i32;
         let h = self.height as i32;
         match a.tool {
-            Tool::Rect | Tool::Mosaic => {
+            Tool::Rect | Tool::Ellipse | Tool::Mosaic => {
                 let l = a.start.x.min(a.end.x).clamp(0, w);
                 let t = a.start.y.min(a.end.y).clamp(0, h);
                 let r = a.start.x.max(a.end.x).clamp(0, w);
@@ -446,6 +686,26 @@ impl Overlay {
                 if dx * dx + dy * dy < 9 {
                     return Err("箭头太短".into());
                 }
+            }
+            Tool::Pen | Tool::Highlight => {
+                // Points are clipped and capped by `clip_points`; the stored
+                // endpoints only describe the stroke's extent.
+                if a.start.x < 0
+                    || a.start.y < 0
+                    || a.start.x >= w
+                    || a.start.y >= h
+                    || a.end.x < 0
+                    || a.end.y < 0
+                    || a.end.x >= w
+                    || a.end.y >= h
+                {
+                    return Err("笔迹位置在图片之外".into());
+                }
+            }
+            Tool::Number => {
+                a.start.x = a.start.x.clamp(0, w - 1);
+                a.start.y = a.start.y.clamp(0, h - 1);
+                a.end = a.start;
             }
             Tool::Text => {
                 let text = a.text.trim_end().to_string();
@@ -485,19 +745,79 @@ impl Overlay {
         }
         let mut out = base.to_vec();
         let mut text_bounds = Vec::with_capacity(self.items.len());
+        let mut number_ordinal = 0usize;
         for (index, item) in self.items.iter().enumerate() {
+            if item.annotation.tool == Tool::Number {
+                number_ordinal += 1;
+            }
             if skip == Some(index) {
                 text_bounds.push(None);
                 continue;
             }
             let bounds = match item.annotation.tool {
                 Tool::Rect => {
-                    stroke_rect(&mut out, self.width, self.height, &item.annotation);
+                    stroke_rect(
+                        &mut out,
+                        self.width,
+                        self.height,
+                        &item.annotation,
+                        item.stroke,
+                    );
+                    None
+                }
+                Tool::Ellipse => {
+                    stroke_ellipse(
+                        &mut out,
+                        self.width,
+                        self.height,
+                        &item.annotation,
+                        item.stroke,
+                    );
                     None
                 }
                 Tool::Arrow => {
-                    stroke_arrow(&mut out, self.width, self.height, &item.annotation);
+                    stroke_arrow(
+                        &mut out,
+                        self.width,
+                        self.height,
+                        &item.annotation,
+                        item.stroke,
+                    );
                     None
+                }
+                Tool::Pen => {
+                    stroke_path(
+                        &mut out,
+                        self.width,
+                        self.height,
+                        &item.points,
+                        item.stroke,
+                    );
+                    None
+                }
+                Tool::Highlight => {
+                    highlight_path(
+                        &mut out,
+                        self.width,
+                        self.height,
+                        &item.points,
+                        item.stroke,
+                    );
+                    None
+                }
+                Tool::Number => {
+                    let label = Annotation {
+                        tool: Tool::Text,
+                        start: item.annotation.start,
+                        end: item.annotation.start,
+                        text: number_ordinal.to_string(),
+                    };
+                    let style = TextStyle {
+                        font_px: number_font(item.stroke.width),
+                        color: item.stroke.color,
+                        wrap: 0,
+                    };
+                    blend_text(&mut out, self.width, self.height, &label, &style, text)
                 }
                 Tool::Mosaic => {
                     mosaic(&mut out, self.width, self.height, &item.annotation);
@@ -552,6 +872,46 @@ fn drag_preview_rect(view: &View, start: POINT, end: POINT, dpi: u32) -> RECT {
     }
 }
 
+/// Appends one freehand point, ignoring sub-pixel jitter and, once the cap is
+/// reached, extending the last point instead of allocating another. Returns the
+/// segment that actually changed so only that part of the window is invalidated.
+fn add_stroke_point(points: &mut Vec<POINT>, point: POINT) -> Option<(POINT, POINT)> {
+    let last = *points.last()?;
+    if (point.x - last.x).abs() + (point.y - last.y).abs() < 2 {
+        return None;
+    }
+    if points.len() >= MAX_STROKE_POINTS {
+        // The segment start is the second-to-last kept point: the last one is
+        // about to move, so the dirty rectangle must cover the old segment too.
+        let from = points
+            .get(points.len().saturating_sub(2))
+            .copied()
+            .unwrap_or(last);
+        if let Some(last) = points.last_mut() {
+            *last = point;
+        }
+        Some((from, point))
+    } else {
+        points.push(point);
+        Some((last, point))
+    }
+}
+
+/// Client rectangle covering one new segment plus its stroke width; the window
+/// repaints the scene off-screen, so the old preview is replaced without an
+/// erase flicker.
+fn stroke_segment_rect(view: &View, from: POINT, to: POINT, width: i32, dpi: u32) -> RECT {
+    let a = view.to_client(view.to_image_clamped(from));
+    let b = view.to_client(view.to_image_clamped(to));
+    let pad = scaled_px(width.max(1) + 3, dpi).max(3);
+    RECT {
+        left: a.x.min(b.x) - pad,
+        top: a.y.min(b.y) - pad,
+        right: a.x.max(b.x) + pad,
+        bottom: a.y.max(b.y) + pad,
+    }
+}
+
 fn set_pixel(buffer: &mut [u8], width: u32, x: i32, y: i32, color: [u8; 3]) {
     if x < 0 || y < 0 || x >= width as i32 {
         return;
@@ -564,8 +924,15 @@ fn set_pixel(buffer: &mut [u8], width: u32, x: i32, y: i32, color: [u8; 3]) {
     }
 }
 
-fn thick_point(buffer: &mut [u8], width: u32, height: u32, x: i32, y: i32, color: [u8; 3]) {
-    let radius = STROKE / 2;
+fn thick_point(
+    buffer: &mut [u8],
+    width: u32,
+    height: u32,
+    x: i32,
+    y: i32,
+    radius: i32,
+    color: [u8; 3],
+) {
     for dy in -radius..=radius {
         for dx in -radius..=radius {
             let (px, py) = (x + dx, y + dy);
@@ -576,22 +943,40 @@ fn thick_point(buffer: &mut [u8], width: u32, height: u32, x: i32, y: i32, color
     }
 }
 
-fn stroke_rect(buffer: &mut [u8], width: u32, height: u32, a: &Annotation) {
-    let color = a.tool.color();
-    let (l, t, r, b) = (a.start.x, a.start.y, a.end.x, a.end.y);
-    for step in 0..STROKE {
-        for x in l..r {
-            thick_point(buffer, width, height, x, t + step, color);
-            thick_point(buffer, width, height, x, b - 1 - step, color);
-        }
-        for y in t..b {
-            thick_point(buffer, width, height, l + step, y, color);
-            thick_point(buffer, width, height, r - 1 - step, y, color);
-        }
-    }
+fn stroke_radius(line_width: i32) -> i32 {
+    line_width.max(1) / 2
 }
 
-fn line(buffer: &mut [u8], width: u32, height: u32, from: POINT, to: POINT, color: [u8; 3]) {
+fn stroke_rect(
+    buffer: &mut [u8],
+    width: u32,
+    height: u32,
+    a: &Annotation,
+    stroke: StrokeStyle,
+) {
+    let (l, t, r, b) = (a.start.x, a.start.y, a.end.x, a.end.y);
+    if r <= l || b <= t {
+        return;
+    }
+    let radius = stroke_radius(stroke.width);
+    let color = stroke.color;
+    // Four edges with round caps: the interior stays untouched and corners are
+    // covered by the end caps instead of being missed by an inward inset.
+    line(buffer, width, height, POINT { x: l, y: t }, POINT { x: r - 1, y: t }, radius, color);
+    line(buffer, width, height, POINT { x: l, y: b - 1 }, POINT { x: r - 1, y: b - 1 }, radius, color);
+    line(buffer, width, height, POINT { x: l, y: t }, POINT { x: l, y: b - 1 }, radius, color);
+    line(buffer, width, height, POINT { x: r - 1, y: t }, POINT { x: r - 1, y: b - 1 }, radius, color);
+}
+
+fn line(
+    buffer: &mut [u8],
+    width: u32,
+    height: u32,
+    from: POINT,
+    to: POINT,
+    radius: i32,
+    color: [u8; 3],
+) {
     let (mut x, mut y) = (from.x, from.y);
     let dx = (to.x - x).abs();
     let dy = -(to.y - y).abs();
@@ -599,7 +984,7 @@ fn line(buffer: &mut [u8], width: u32, height: u32, from: POINT, to: POINT, colo
     let sy = if y < to.y { 1 } else { -1 };
     let mut err = dx + dy;
     loop {
-        thick_point(buffer, width, height, x, y, color);
+        thick_point(buffer, width, height, x, y, radius, color);
         if x == to.x && y == to.y {
             break;
         }
@@ -615,18 +1000,203 @@ fn line(buffer: &mut [u8], width: u32, height: u32, from: POINT, to: POINT, colo
     }
 }
 
-fn stroke_arrow(buffer: &mut [u8], width: u32, height: u32, a: &Annotation) {
-    let color = a.tool.color();
+fn stroke_arrow(
+    buffer: &mut [u8],
+    width: u32,
+    height: u32,
+    a: &Annotation,
+    stroke: StrokeStyle,
+) {
     let (from, tip) = (a.start, a.end);
-    line(buffer, width, height, from, tip, color);
+    let radius = stroke_radius(stroke.width);
+    line(buffer, width, height, from, tip, radius, stroke.color);
+    let head = ARROW_HEAD.max(stroke.width * 3);
     let angle = ((tip.y - from.y) as f64).atan2((tip.x - from.x) as f64);
     for spread in [2.6, -2.6] {
-        let head = POINT {
-            x: tip.x - (ARROW_HEAD as f64 * (angle + spread).cos()).round() as i32,
-            y: tip.y - (ARROW_HEAD as f64 * (angle + spread).sin()).round() as i32,
+        let point = POINT {
+            x: tip.x - (head as f64 * (angle + spread).cos()).round() as i32,
+            y: tip.y - (head as f64 * (angle + spread).sin()).round() as i32,
         };
-        line(buffer, width, height, tip, head, color);
+        line(buffer, width, height, tip, point, radius, stroke.color);
     }
+}
+
+/// Outline ellipse inside the drag rectangle. Parametric sampling with round
+/// stamps is dense enough that a width-1 outline has no visible gaps, and every
+/// stamp is clipped by `set_pixel`.
+fn stroke_ellipse(
+    buffer: &mut [u8],
+    width: u32,
+    height: u32,
+    a: &Annotation,
+    stroke: StrokeStyle,
+) {
+    let (l, t, r, b) = (a.start.x, a.start.y, a.end.x - 1, a.end.y - 1);
+    if r - l < 1 || b - t < 1 {
+        return;
+    }
+    let cx = (l + r) as f64 / 2.0;
+    let cy = (t + b) as f64 / 2.0;
+    let rx = (r - l) as f64 / 2.0;
+    let ry = (b - t) as f64 / 2.0;
+    let perimeter = std::f64::consts::PI
+        * (3.0 * (rx + ry) - ((3.0 * rx + ry) * (rx + 3.0 * ry)).sqrt());
+    let steps = (perimeter.ceil() as i64).clamp(64, 8192) as i32;
+    let radius = stroke_radius(stroke.width);
+    for step in 0..steps {
+        let angle = std::f64::consts::TAU * f64::from(step) / f64::from(steps);
+        let x = (cx + rx * angle.cos()).round() as i32;
+        let y = (cy + ry * angle.sin()).round() as i32;
+        thick_point(buffer, width, height, x, y, radius, stroke.color);
+    }
+}
+
+/// Opaque freehand stroke: each segment plus round end caps. A single click
+/// still paints a dot.
+fn stroke_path(
+    buffer: &mut [u8],
+    width: u32,
+    height: u32,
+    points: &[POINT],
+    stroke: StrokeStyle,
+) {
+    let Some(first) = points.first().copied() else {
+        return;
+    };
+    let radius = stroke_radius(stroke.width);
+    if points.len() == 1 {
+        thick_point(buffer, width, height, first.x, first.y, radius, stroke.color);
+        return;
+    }
+    for pair in points.windows(2) {
+        line(buffer, width, height, pair[0], pair[1], radius, stroke.color);
+    }
+}
+
+fn mask_pixel(mask: &mut [u8], width: usize, height: usize, x: i32, y: i32) {
+    if x < 0 || y < 0 || x >= width as i32 || y >= height as i32 {
+        return;
+    }
+    mask[y as usize * width + x as usize] = 1;
+}
+
+fn mask_stamp(mask: &mut [u8], width: usize, height: usize, x: i32, y: i32, radius: i32) {
+    for dy in -radius..=radius {
+        for dx in -radius..=radius {
+            mask_pixel(mask, width, height, x + dx, y + dy);
+        }
+    }
+}
+
+fn mask_line(
+    mask: &mut [u8],
+    width: usize,
+    height: usize,
+    from: POINT,
+    to: POINT,
+    radius: i32,
+) {
+    let (mut x, mut y) = (from.x, from.y);
+    let dx = (to.x - x).abs();
+    let dy = -(to.y - y).abs();
+    let sx = if x < to.x { 1 } else { -1 };
+    let sy = if y < to.y { 1 } else { -1 };
+    let mut err = dx + dy;
+    loop {
+        mask_stamp(mask, width, height, x, y, radius);
+        if x == to.x && y == to.y {
+            break;
+        }
+        let e2 = 2 * err;
+        if e2 >= dy {
+            err += dy;
+            x += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y += sy;
+        }
+    }
+}
+
+/// Translucent highlighter. The whole stroke is rasterized into one binary
+/// coverage mask first and blended exactly once, so a stroke crossing itself
+/// (or a retraced segment) never stacks its own alpha. The mask is limited to
+/// the stroke's bounding box, which is never larger than the image.
+fn highlight_path(
+    buffer: &mut [u8],
+    width: u32,
+    height: u32,
+    points: &[POINT],
+    stroke: StrokeStyle,
+) {
+    let Some(first) = points.first().copied() else {
+        return;
+    };
+    let radius = stroke_radius(stroke.width);
+    let mut left = first.x;
+    let mut top = first.y;
+    let mut right = first.x;
+    let mut bottom = first.y;
+    for point in points {
+        left = left.min(point.x);
+        top = top.min(point.y);
+        right = right.max(point.x);
+        bottom = bottom.max(point.y);
+    }
+    left = left.saturating_sub(radius).max(0);
+    top = top.saturating_sub(radius).max(0);
+    right = right.saturating_add(radius).min(width as i32 - 1);
+    bottom = bottom.saturating_add(radius).min(height as i32 - 1);
+    if right < left || bottom < top {
+        return;
+    }
+    let mask_w = (right - left + 1) as usize;
+    let mask_h = (bottom - top + 1) as usize;
+    let mut mask = vec![0u8; mask_w * mask_h];
+    let offset = |point: POINT| POINT {
+        x: point.x - left,
+        y: point.y - top,
+    };
+    for point in points {
+        let point = offset(*point);
+        mask_stamp(&mut mask, mask_w, mask_h, point.x, point.y, radius);
+    }
+    for pair in points.windows(2) {
+        mask_line(
+            &mut mask,
+            mask_w,
+            mask_h,
+            offset(pair[0]),
+            offset(pair[1]),
+            radius,
+        );
+    }
+    let alpha = u32::from(HIGHLIGHT_ALPHA);
+    for my in 0..mask_h {
+        for mx in 0..mask_w {
+            if mask[my * mask_w + mx] == 0 {
+                continue;
+            }
+            let x = left + mx as i32;
+            let y = top + my as i32;
+            let index = (y as usize * width as usize + x as usize) * 3;
+            if index + 3 > buffer.len() {
+                continue;
+            }
+            for channel in 0..3 {
+                let under = u32::from(buffer[index + channel]);
+                let over = u32::from(stroke.color[channel]);
+                buffer[index + channel] = ((under * (255 - alpha) + over * alpha + 127) / 255) as u8;
+            }
+        }
+    }
+}
+
+/// Number labels scale with the selected stroke width so a wide shape and its
+/// badge stay visually related; the value is autonumbered by composition order.
+fn number_font(line_width: i32) -> i32 {
+    (line_width.clamp(1, MAX_STROKE_WIDTH) * 6 + 10).clamp(MIN_FONT_PX, MAX_FONT_PX)
 }
 
 /// Replaces the region with block averages aligned to its own origin. Every
@@ -1104,7 +1674,8 @@ fn toolbar_natural_width(dpi: u32) -> i32 {
     let pad = scaled_px(6, dpi).max(2);
     let gap = scaled_px(6, dpi).max(2);
     let buttons: i32 = BUTTONS.iter().map(|(_, _, logical)| scaled_px(*logical, dpi)).sum();
-    pad * 2 + buttons + gap * (BUTTONS.len().saturating_sub(1) as i32)
+    (pad * 2 + buttons + gap * (BUTTONS.len().saturating_sub(1) as i32))
+        .min(scaled_px(TOOLBAR_MAX_LOGICAL_WIDTH, dpi))
 }
 
 /// Places the floating palette just outside the selection: above first, below
@@ -1183,6 +1754,12 @@ struct Editor {
     edit_background: COLORREF,
     composing: bool,
     style: TextStyle,
+    /// Current width for shapes, freehand strokes and number badges. Text uses
+    /// `style.font_px` instead.
+    stroke_width: i32,
+    /// Pending freehand points between button-down and button-up. Kept out of
+    /// the model until release, so one stroke is one undo step.
+    points: Option<Vec<POINT>>,
     selected: Option<usize>,
     /// Bounds from the last composition; exactly what was drawn.
     text_bounds: Vec<Option<RECT>>,
@@ -1296,26 +1873,32 @@ unsafe fn refresh_tool_buttons(hwnd: HWND) {
     let Some(e) = (unsafe { editor_state(hwnd) }) else { return };
     for (id, label, _) in BUTTONS {
         if let Some((_, button)) = e.buttons.iter().find(|(key, _)| *key == id) {
-            let text = match id {
-                ID_RECT if e.tool == Tool::Rect => format!("◆ {label}"),
-                ID_ARROW if e.tool == Tool::Arrow => format!("◆ {label}"),
-                ID_TEXT if e.tool == Tool::Text => format!("◆ {label}"),
-                ID_MOSAIC if e.tool == Tool::Mosaic => format!("◆ {label}"),
-                ID_SIZE => format!("字号 {}", e.style.font_px),
-                ID_RED | ID_WHITE | ID_BLACK | ID_YELLOW => {
-                    let active = TEXT_COLORS
-                        .iter()
-                        .find(|(key, _, _)| *key == id)
-                        .is_some_and(|(_, _, color)| *color == e.style.color);
-                    format!("{} {label}", if active { "●" } else { "○" })
+            let text = if let Some(tool) = tool_for_button(id) {
+                if e.tool == tool {
+                    format!("◆ {label}")
+                } else {
+                    label.to_string()
                 }
-                ID_CUSTOM => {
-                    let custom = !TEXT_COLORS
-                        .iter()
-                        .any(|(_, _, color)| *color == e.style.color);
-                    format!("{} {label}", if custom { "●" } else { "○" })
+            } else {
+                match id {
+                    ID_SIZE => format!("字号 {}", e.style.font_px),
+                    ID_WIDTH => format!("线宽 {}", e.stroke_width),
+                    ID_RED | ID_WHITE | ID_BLACK | ID_YELLOW => {
+                        let active = TEXT_COLORS
+                            .iter()
+                            .find(|(key, _, _)| *key == id)
+                            .is_some_and(|(_, _, color)| *color == e.style.color);
+                        format!("{} {label}", if active { "●" } else { "○" })
+                    }
+                    ID_CUSTOM => {
+                        let custom = !TEXT_COLORS
+                            .iter()
+                            .any(|(_, _, color)| *color == e.style.color);
+                        format!("{} {label}", if custom { "●" } else { "○" })
+                    }
+                    ID_REDO => format!("{label}{}", if e.overlay.can_redo() { "" } else { "×" }),
+                    _ => label.to_string(),
                 }
-                _ => label.to_string(),
             };
             unsafe { set_window_text(*button, &text) };
         }
@@ -1329,7 +1912,7 @@ unsafe fn refresh_tool_buttons(hwnd: HWND) {
         format!("　已选文字 #{}：拖动移动，双击编辑，手柄调宽，Delete 删除", index + 1)
     });
     let hint = format!(
-        "工具：{}　{}　Enter 换行，点击空白提交，Ctrl+Z 撤销{}　图片 {} × {} px",
+        "工具：{}　{}　Ctrl+Z 撤销 / Ctrl+Y 重做{}　图片 {} × {} px",
         e.tool.label(),
         count,
         selection,
@@ -1900,7 +2483,7 @@ unsafe fn handle_shortcut(hwnd: HWND, msg: &MSG) -> bool {
         && GetKeyState(VK_CONTROL.0 as i32) < 0
     {
         if let Some(e) = unsafe { editor_state(hwnd) } {
-            if e.text_drag.take().is_some() {
+            if e.text_drag.take().is_some() || e.points.take().is_some() {
                 unsafe {
                     let _ = ReleaseCapture();
                 }
@@ -1913,6 +2496,33 @@ unsafe fn handle_shortcut(hwnd: HWND, msg: &MSG) -> bool {
                 }
             } else if let Some(e) = editor_state(hwnd) {
                 e.hint = "没有可撤销的操作".into();
+            }
+            unsafe {
+                refresh_tool_buttons(hwnd);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+        return true;
+    }
+    if !in_edit
+        && msg.message == WM_KEYDOWN
+        && msg.wParam.0 == VK_Y.0 as usize
+        && GetKeyState(VK_CONTROL.0 as i32) < 0
+    {
+        if let Some(e) = unsafe { editor_state(hwnd) } {
+            if e.points.take().is_some() {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+            }
+            if e.overlay.redo() {
+                e.selected = None;
+                unsafe { rebuild_preview(hwnd) };
+                if let Some(e) = editor_state(hwnd) {
+                    e.hint = "已重做上一步操作".into();
+                }
+            } else if let Some(e) = editor_state(hwnd) {
+                e.hint = "没有可重做的操作".into();
             }
             unsafe {
                 refresh_tool_buttons(hwnd);
@@ -2177,27 +2787,73 @@ unsafe fn draw_editor_scene(dc: HDC, e: &Editor, client: RECT) {
         draw_selection(dc, e);
 
         if let Some((start, end)) = e.drag {
-            let color = colorref(e.tool.color());
-            let pen = CreatePen(PS_SOLID, scaled_px(1, e.dpi).max(1), color);
+            let color = colorref(e.style.color);
+            let preview_width = if e.tool == Tool::Mosaic {
+                1
+            } else {
+                scaled_px(e.stroke_width, e.dpi).max(1)
+            };
+            let pen = CreatePen(PS_SOLID, preview_width, color);
             let old = SelectObject(dc, pen.into());
             let to = |p: POINT| -> POINT { e.view.to_client(e.view.to_image_clamped(p)) };
             let (a, b) = (to(start), to(end));
             match e.tool {
-                Tool::Rect | Tool::Mosaic => {
-                    let _ = MoveToEx(dc, a.x, a.y, None);
-                    let _ = LineTo(dc, b.x, a.y);
-                    let _ = LineTo(dc, b.x, b.y);
-                    let _ = LineTo(dc, a.x, b.y);
-                    let _ = LineTo(dc, a.x, a.y);
+                Tool::Rect | Tool::Mosaic | Tool::Ellipse => {
+                    if e.tool == Tool::Ellipse {
+                        let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+                        let (left, top) = (a.x.min(b.x), a.y.min(b.y));
+                        let (right, bottom) = (a.x.max(b.x) - 1, a.y.max(b.y) - 1);
+                        if right > left && bottom > top {
+                            let _ = Ellipse(dc, left, top, right, bottom);
+                        }
+                        SelectObject(dc, old_brush);
+                    } else {
+                        let _ = MoveToEx(dc, a.x, a.y, None);
+                        let _ = LineTo(dc, b.x, a.y);
+                        let _ = LineTo(dc, b.x, b.y);
+                        let _ = LineTo(dc, a.x, b.y);
+                        let _ = LineTo(dc, a.x, a.y);
+                    }
                 }
                 Tool::Arrow => {
                     let _ = MoveToEx(dc, a.x, a.y, None);
                     let _ = LineTo(dc, b.x, b.y);
                 }
-                Tool::Text => {}
+                Tool::Pen | Tool::Highlight | Tool::Number | Tool::Text => {}
             }
             SelectObject(dc, old);
             let _ = DeleteObject(pen.into());
+        }
+
+        // Freehand preview is drawn from the pending points only; the committed
+        // pixels are composed from the same points through the model rasterizer.
+        if let Some(points) = e.points.as_ref() {
+            if !points.is_empty() {
+                let color = colorref(e.style.color);
+                let width = scaled_px(e.stroke_width, e.dpi).max(1);
+                let pen = CreatePen(PS_SOLID, width, color);
+                let old = SelectObject(dc, pen.into());
+                let client_points: Vec<POINT> = points
+                    .iter()
+                    .map(|point| e.view.to_client(*point))
+                    .collect();
+                if client_points.len() >= 2 {
+                    let _ = Polyline(dc, &client_points);
+                } else if let Some(point) = client_points.first() {
+                    let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+                    let radius = width / 2 + 1;
+                    let _ = Ellipse(
+                        dc,
+                        point.x - radius,
+                        point.y - radius,
+                        point.x + radius,
+                        point.y + radius,
+                    );
+                    SelectObject(dc, old_brush);
+                }
+                SelectObject(dc, old);
+                let _ = DeleteObject(pen.into());
+            }
         }
 
         let hint = hint_rect(client.right, client.bottom, e.dpi);
@@ -2272,6 +2928,28 @@ unsafe fn paint_editor(hwnd: HWND, dc: HDC, paint: RECT) {
     }
 }
 
+/// Commits the pending freehand stroke as one undoable item. Called on button
+/// release and when capture is lost, so a stroke is never silently discarded.
+unsafe fn finish_stroke(hwnd: HWND, commit: bool) {
+    let Some(e) = (unsafe { editor_state(hwnd) }) else { return };
+    let Some(points) = e.points.take() else { return };
+    if commit && e.tool.freehand() {
+        let style = StrokeStyle {
+            color: e.style.color,
+            width: e.stroke_width,
+        };
+        match e.overlay.push_stroke(e.tool, &points, &style) {
+            Ok(_) => e.hint = format!("已添加{}，Ctrl+Z 可撤销", e.tool.label()),
+            Err(error) => e.hint = error,
+        }
+    }
+    unsafe {
+        rebuild_preview(hwnd);
+        refresh_tool_buttons(hwnd);
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
 unsafe extern "system" fn editor_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -2289,6 +2967,7 @@ unsafe extern "system" fn editor_wndproc(
             let point = client_point(lp);
             let mut capture = false;
             let mut rectangle = false;
+            let mut numbered = false;
             if let Some(e) = unsafe { editor_state(hwnd) } {
                 if let Some(image) = e.view.to_image(point) {
                     if e.tool == Tool::Text {
@@ -2346,7 +3025,28 @@ unsafe extern "system" fn editor_wndproc(
                             capture = true;
                             rectangle = true;
                         }
-                    } else {
+                    } else if e.tool == Tool::Number {
+                        e.selected = None;
+                        e.drag = None;
+                        let style = StrokeStyle {
+                            color: e.style.color,
+                            width: e.stroke_width,
+                        };
+                        match e.overlay.push_number(image, &style) {
+                            Ok(_) => {
+                                e.hint = "已添加序号，Ctrl+Z 可撤销".into();
+                                numbered = true;
+                            }
+                            Err(error) => e.hint = error,
+                        }
+                    } else if e.tool.freehand() {
+                        e.selected = None;
+                        e.drag = None;
+                        // One press = one point; the model turns a click into a
+                        // round dot and a drag into a connected stroke.
+                        e.points = Some(vec![image]);
+                        capture = true;
+                    } else if e.tool.sweeping() {
                         e.selected = None;
                         e.drag = Some((point, point));
                         capture = true;
@@ -2371,6 +3071,13 @@ unsafe extern "system" fn editor_wndproc(
                         dirty.as_ref().map(|rect| rect as *const RECT),
                         false,
                     );
+                }
+            }
+            if numbered {
+                unsafe {
+                    rebuild_preview(hwnd);
+                    refresh_tool_buttons(hwnd);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
                 }
             }
             LRESULT(0)
@@ -2405,6 +3112,18 @@ unsafe extern "system" fn editor_wndproc(
         WM_MOUSEMOVE => {
             if wp.0 & 1 != 0 {
                 if let Some(e) = unsafe { editor_state(hwnd) } {
+                    if let Some(mut points) = e.points.take() {
+                        let image = e.view.to_image_clamped(client_point(lp));
+                        if let Some((from, to)) = add_stroke_point(&mut points, image) {
+                            let dirty =
+                                stroke_segment_rect(&e.view, from, to, e.stroke_width, e.dpi);
+                            e.points = Some(points);
+                            let _ = InvalidateRect(Some(hwnd), Some(&dirty), false);
+                        } else {
+                            e.points = Some(points);
+                        }
+                        return LRESULT(0);
+                    }
                     if let Some(mut drag) = e.text_drag {
                         let image = e.view.to_image_clamped(client_point(lp));
                         if !drag.moved {
@@ -2453,6 +3172,10 @@ unsafe extern "system" fn editor_wndproc(
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
+            if unsafe { editor_state(hwnd) }.is_some_and(|e| e.points.is_some()) {
+                unsafe { finish_stroke(hwnd, true) };
+                return LRESULT(0);
+            }
             if let Some(e) = unsafe { editor_state(hwnd) } {
                 let dirty = e
                     .drag
@@ -2471,6 +3194,11 @@ unsafe extern "system" fn editor_wndproc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            if unsafe { editor_state(hwnd) }.is_some_and(|e| e.points.is_some()) {
+                let _ = unsafe { ReleaseCapture() };
+                unsafe { finish_stroke(hwnd, true) };
+                return LRESULT(0);
+            }
             let mut released_text = None;
             if let Some(e) = unsafe { editor_state(hwnd) } {
                 if let Some(drag) = e.text_drag.take() {
@@ -2513,8 +3241,12 @@ unsafe extern "system" fn editor_wndproc(
                         text: String::new(),
                     };
                     let pushed = if let Some(e) = unsafe { editor_state(hwnd) } {
-                        match e.overlay.push(annotation) {
-                            Ok(()) => Ok(()),
+                        let style = StrokeStyle {
+                            color: e.style.color,
+                            width: e.stroke_width,
+                        };
+                        match e.overlay.push_shaped(annotation, &style) {
+                            Ok(_) => Ok(()),
                             Err(error) => Err(error),
                         }
                     } else {
@@ -2570,16 +3302,30 @@ unsafe extern "system" fn editor_wndproc(
                     }
                 }
                 match id {
-                    ID_RECT | ID_ARROW | ID_TEXT | ID_MOSAIC => {
-                        if let Some(e) = unsafe { editor_state(hwnd) } {
-                            e.tool = match id {
-                                ID_RECT => Tool::Rect,
-                                ID_ARROW => Tool::Arrow,
-                                ID_TEXT => Tool::Text,
-                                _ => Tool::Mosaic,
-                            };
+                    ID_RECT | ID_ELLIPSE | ID_ARROW | ID_PEN | ID_HIGHLIGHT | ID_NUMBER
+                    | ID_TEXT | ID_MOSAIC => {
+                        if let Some(tool) = tool_for_button(id) {
+                            if let Some(e) = unsafe { editor_state(hwnd) } {
+                                e.tool = tool;
+                                e.points = None;
+                                e.drag = None;
+                            }
                         }
                         unsafe { refresh_tool_buttons(hwnd) };
+                    }
+                    ID_WIDTH => {
+                        if let Some(e) = unsafe { editor_state(hwnd) } {
+                            let current = e.stroke_width;
+                            e.stroke_width = STROKE_WIDTHS
+                                .iter()
+                                .copied()
+                                .find(|width| *width > current)
+                                .unwrap_or(STROKE_WIDTHS[0]);
+                        }
+                        unsafe {
+                            refresh_tool_buttons(hwnd);
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
                     }
                     ID_SIZE => {
                         if let Some(e) = unsafe { editor_state(hwnd) } {
@@ -2627,6 +3373,9 @@ unsafe extern "system" fn editor_wndproc(
                         if let Some(e) = unsafe { editor_state(hwnd) } {
                             e.text_drag = None;
                             e.selected = None;
+                            if e.points.take().is_some() {
+                                let _ = ReleaseCapture();
+                            }
                         }
                         let changed = unsafe { editor_state(hwnd) }
                             .is_some_and(|e| e.overlay.undo());
@@ -2638,6 +3387,31 @@ unsafe extern "system" fn editor_wndproc(
                                 "已撤销上一步操作".into()
                             } else {
                                 "没有可撤销的操作".into()
+                            };
+                        }
+                        unsafe {
+                            refresh_tool_buttons(hwnd);
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    }
+                    ID_REDO => {
+                        if let Some(e) = unsafe { editor_state(hwnd) } {
+                            e.text_drag = None;
+                            e.selected = None;
+                            if e.points.take().is_some() {
+                                let _ = ReleaseCapture();
+                            }
+                        }
+                        let changed = unsafe { editor_state(hwnd) }
+                            .is_some_and(|e| e.overlay.redo());
+                        if changed {
+                            unsafe { rebuild_preview(hwnd) };
+                        }
+                        if let Some(e) = unsafe { editor_state(hwnd) } {
+                            e.hint = if changed {
+                                "已重做上一步操作".into()
+                            } else {
+                                "没有可重做的操作".into()
                             };
                         }
                         unsafe {
@@ -3085,6 +3859,8 @@ fn run_editor(
             edit_background: COLORREF(0x0020_2020),
             composing: false,
             style: TextStyle::default(),
+            stroke_width: STROKE,
+            points: None,
             selected: None,
             text_bounds: Vec::new(),
             text_drag: None,
@@ -4183,4 +4959,347 @@ mod tests {
         let big = gdi.rasterize_styled("one", &large, 200).expect("large");
         assert!(big.height > one.height, "font size changes the mask");
     }
+
+    #[test]
+    fn ellipse_outline_keeps_the_interior_and_is_clipped_to_the_image() {
+        let mut model = overlay(40, 40);
+        let style = StrokeStyle {
+            color: [1, 2, 3],
+            width: 3,
+        };
+        model
+            .push_shaped(
+                rect(Tool::Ellipse, 5, 5, 35, 25),
+                &style,
+            )
+            .unwrap();
+        let base = vec![9u8; 40 * 40 * 3];
+        let mut text = FixedMask {
+            alpha: vec![],
+            width: 0,
+            height: 0,
+        };
+        let out = model.flatten(&base, &mut text).unwrap();
+        assert_eq!(pixel(&out, 40, 5, 14), style.color, "left edge drawn");
+        assert_eq!(pixel(&out, 40, 19, 5), style.color, "top edge drawn");
+        assert_eq!(pixel(&out, 40, 19, 14), [9, 9, 9], "centre untouched");
+        assert_eq!(pixel(&out, 40, 0, 0), [9, 9, 9], "outside untouched");
+        assert_eq!(pixel(&out, 40, 5, 5), [9, 9, 9], "corner outside the curve");
+
+        // Huge coordinates are clipped, never indexed outside the buffer.
+        let extreme = Annotation {
+            tool: Tool::Ellipse,
+            start: POINT { x: -500, y: -500 },
+            end: POINT { x: 900, y: 900 },
+            text: String::new(),
+        };
+        model.push_shaped(extreme, &style).unwrap();
+        assert_eq!(model.flatten(&base, &mut text).unwrap().len(), base.len());
+    }
+
+    #[test]
+    fn pen_stroke_caps_points_and_still_reaches_the_pointer() {
+        let mut model = overlay(120, 120);
+        let style = StrokeStyle {
+            color: [250, 10, 10],
+            width: 3,
+        };
+        let mut points = Vec::new();
+        for index in 0..(MAX_STROKE_POINTS * 2) {
+            points.push(POINT {
+                x: (index % 100) as i32,
+                y: ((index / 100) % 100) as i32,
+            });
+        }
+        points.push(POINT { x: 110, y: 110 });
+        model.push_stroke(Tool::Pen, &points, &style).unwrap();
+        assert_eq!(
+            model.items[0].points.len(),
+            MAX_STROKE_POINTS,
+            "the model never stores more than the point cap"
+        );
+        assert_eq!(
+            *model.items[0].points.last().unwrap(),
+            POINT { x: 110, y: 110 },
+            "the capped stroke still follows the final pointer position"
+        );
+        let base = vec![0u8; 120 * 120 * 3];
+        let mut text = FixedMask {
+            alpha: vec![],
+            width: 0,
+            height: 0,
+        };
+        let out = model.flatten(&base, &mut text).unwrap();
+        assert_eq!(pixel(&out, 120, 110, 110), style.color);
+        assert!(model.push_stroke(Tool::Rect, &[POINT { x: 1, y: 1 }], &style).is_err());
+        assert!(model.push_stroke(Tool::Pen, &[], &style).is_err());
+    }
+
+    #[test]
+    fn freehand_points_filter_jitter_and_keep_the_dirty_rect_over_the_moved_tail() {
+        let mut points = vec![POINT { x: 5, y: 5 }];
+        assert!(add_stroke_point(&mut points, POINT { x: 6, y: 5 }).is_none());
+        assert_eq!(
+            add_stroke_point(&mut points, POINT { x: 10, y: 5 }),
+            Some((POINT { x: 5, y: 5 }, POINT { x: 10, y: 5 }))
+        );
+        while points.len() < MAX_STROKE_POINTS {
+            let index = points.len() as i32;
+            points.push(POINT {
+                x: index % 90,
+                y: index / 90,
+            });
+        }
+        let second_last = points[points.len() - 2];
+        let tail = POINT { x: 60, y: 40 };
+        let segment = add_stroke_point(&mut points, tail).unwrap();
+        assert_eq!(points.len(), MAX_STROKE_POINTS);
+        assert_eq!(*points.last().unwrap(), tail);
+        assert_eq!(
+            segment.0, second_last,
+            "the dirty rect must include the segment whose endpoint moved"
+        );
+        let view = View {
+            left: 0,
+            top: 0,
+            scale: 1.0,
+            width: 100,
+            height: 100,
+        };
+        let dirty = stroke_segment_rect(&view, segment.0, segment.1, 12, 96);
+        for point in [segment.0, segment.1] {
+            let client = view.to_client(point);
+            assert!(dirty.left <= client.x && client.x < dirty.right);
+            assert!(dirty.top <= client.y && client.y < dirty.bottom);
+        }
+        assert!(dirty.right - dirty.left > 12, "stroke width is padded");
+    }
+
+    #[test]
+    fn highlighter_blends_once_even_where_one_stroke_crosses_itself() {
+        let style = StrokeStyle {
+            color: [220, 32, 32],
+            width: 9,
+        };
+        let mut model = overlay(60, 60);
+        let points = [
+            POINT { x: 10, y: 30 },
+            POINT { x: 50, y: 30 },
+            POINT { x: 30, y: 10 },
+            POINT { x: 30, y: 50 },
+        ];
+        model.push_stroke(Tool::Highlight, &points, &style).unwrap();
+        let base = vec![200u8; 60 * 60 * 3];
+        let mut text = FixedMask {
+            alpha: vec![],
+            width: 0,
+            height: 0,
+        };
+        let out = model.flatten(&base, &mut text).unwrap();
+        // 200 * (255 - 96) + 220 * 96, rounded once.
+        assert_eq!(pixel(&out, 60, 30, 30), [208, 137, 137]);
+        // The crossing is exactly as dark as a single pass, not stacked.
+        assert_eq!(pixel(&out, 60, 20, 30), [208, 137, 137]);
+        // A separate highlighter item is a separate blend and is therefore
+        // slightly darker, which is the expected, documented difference.
+        model.push_stroke(Tool::Highlight, &points, &style).unwrap();
+        let twice = model.flatten(&base, &mut text).unwrap();
+        assert_ne!(pixel(&twice, 60, 30, 30), [208, 137, 137]);
+    }
+
+    #[test]
+    fn numbers_autonumber_in_order_and_renumber_after_a_delete() {
+        let mut model = overlay(100, 60);
+        let style = StrokeStyle {
+            color: [11, 22, 33],
+            width: 3,
+        };
+        for at in [(10, 10), (30, 10), (50, 10)] {
+            model
+                .push_number(POINT { x: at.0, y: at.1 }, &style)
+                .unwrap();
+        }
+        let base = vec![0u8; 100 * 60 * 3];
+        let mut labels = CapturingMask::new(8, 8);
+        let _ = model.compose(&base, &mut labels, None).unwrap();
+        let seen: Vec<&str> = labels.seen.iter().map(|entry| entry.0.as_str()).collect();
+        assert_eq!(seen, ["1", "2", "3"]);
+        assert_eq!(labels.seen[0].1.color, style.color);
+        assert!(labels.seen[0].1.wrap == 0);
+
+        assert!(model.remove(1));
+        let mut renumbered = CapturingMask::new(8, 8);
+        let _ = model.compose(&base, &mut renumbered, None).unwrap();
+        let seen: Vec<&str> = renumbered
+            .seen
+            .iter()
+            .map(|entry| entry.0.as_str())
+            .collect();
+        assert_eq!(seen, ["1", "2"], "remaining badges are numbered 1..n");
+
+        assert!(model.undo());
+        let mut restored = CapturingMask::new(8, 8);
+        let _ = model.compose(&base, &mut restored, None).unwrap();
+        assert_eq!(restored.seen.len(), 3);
+    }
+
+    #[test]
+    fn redo_restores_undo_and_new_operations_discard_the_redo_branch() {
+        let mut model = overlay(20, 20);
+        model.push(rect(Tool::Rect, 1, 1, 10, 10)).unwrap();
+        model.push(rect(Tool::Rect, 3, 3, 12, 12)).unwrap();
+        assert!(!model.can_redo());
+        assert!(model.undo());
+        assert_eq!(model.len(), 1);
+        assert!(model.can_redo());
+        assert!(model.redo());
+        assert_eq!(model.len(), 2);
+        assert!(!model.redo(), "the redo branch is consumed");
+        assert!(!model.can_redo());
+
+        // Undo, then draw something new: the old future is unreachable.
+        assert!(model.undo());
+        assert!(model.can_redo());
+        model.push(rect(Tool::Ellipse, 2, 2, 18, 18)).unwrap();
+        assert!(!model.can_redo());
+        assert!(!model.redo());
+        assert_eq!(model.len(), 2);
+
+        // A drag gesture also clears redo once it records its snapshot.
+        assert!(model.undo());
+        assert!(model.can_redo());
+        assert!(model.begin_gesture());
+        model.end_gesture();
+        assert!(!model.can_redo());
+
+        // Text edits and styles stay in the same undo/redo history.
+        let mut text = overlay(80, 40);
+        let index = text
+            .push_text(POINT { x: 4, y: 4 }, "one", &TextStyle::default())
+            .unwrap();
+        text.replace_text(index, "two").unwrap();
+        text.set_text_style(index, 48, [4, 5, 6]).unwrap();
+        assert!(text.undo());
+        assert_eq!(text.style(index).unwrap().font_px, TEXT_FONT_PX);
+        assert!(text.undo());
+        assert_eq!(text.annotation(index).unwrap().text, "one");
+        assert!(text.redo());
+        assert_eq!(text.annotation(index).unwrap().text, "two");
+        assert!(text.redo());
+        assert_eq!(text.style(index).unwrap().font_px, 48);
+    }
+
+    #[test]
+    fn stroke_width_and_colour_reach_the_flattened_pixels() {
+        let mut model = overlay(40, 40);
+        let style = StrokeStyle {
+            color: [3, 200, 90],
+            width: 9,
+        };
+        model
+            .push_shaped(rect(Tool::Rect, 6, 6, 34, 34), &style)
+            .unwrap();
+        let base = vec![100u8; 40 * 40 * 3];
+        let mut text = FixedMask {
+            alpha: vec![],
+            width: 0,
+            height: 0,
+        };
+        let out = model.flatten(&base, &mut text).unwrap();
+        assert_eq!(pixel(&out, 40, 6, 20), style.color);
+        assert_eq!(pixel(&out, 40, 9, 20), style.color, "wide stroke covers");
+        assert_eq!(pixel(&out, 40, 20, 20), [100, 100, 100], "interior intact");
+        // The default width is unchanged, so legacy items keep their look.
+        assert_eq!(StrokeStyle::default().width, STROKE);
+        assert_eq!(StrokeStyle::default().color, Tool::Rect.color());
+    }
+
+    #[test]
+    fn compose_preview_matches_flatten_for_every_new_tool() {
+        let mut model = overlay(80, 60);
+        let style = StrokeStyle {
+            color: [40, 120, 220],
+            width: 5,
+        };
+        model
+            .push_shaped(rect(Tool::Rect, 2, 2, 20, 20), &style)
+            .unwrap();
+        model
+            .push_shaped(rect(Tool::Ellipse, 10, 10, 40, 40), &style)
+            .unwrap();
+        model
+            .push_shaped(
+                Annotation {
+                    tool: Tool::Arrow,
+                    start: POINT { x: 4, y: 50 },
+                    end: POINT { x: 60, y: 30 },
+                    text: String::new(),
+                },
+                &style,
+            )
+            .unwrap();
+        model
+            .push_stroke(
+                Tool::Pen,
+                &[POINT { x: 5, y: 55 }, POINT { x: 30, y: 35 }, POINT { x: 70, y: 58 }],
+                &style,
+            )
+            .unwrap();
+        model
+            .push_stroke(
+                Tool::Highlight,
+                &[POINT { x: 6, y: 8 }, POINT { x: 70, y: 8 }],
+                &style,
+            )
+            .unwrap();
+        model.push_number(POINT { x: 50, y: 45 }, &style).unwrap();
+        let base = vec![25u8; 80 * 60 * 3];
+        let mut first = CapturingMask::new(8, 8);
+        let composed = model.compose(&base, &mut first, None).unwrap();
+        let mut second = CapturingMask::new(8, 8);
+        let flattened = model.flatten(&base, &mut second).unwrap();
+        assert_eq!(composed.rgb, flattened, "commit receives the preview exactly");
+        assert_eq!(composed.text_bounds.len(), model.len());
+        assert_eq!(composed.rgb.len(), base.len());
+    }
+
+    #[test]
+    fn capped_palette_wraps_new_controls_inside_its_width() {
+        for dpi in [96u32, 144, 192] {
+            let width = toolbar_natural_width(dpi);
+            assert!(width > 0);
+            assert!(width <= scaled_px(TOOLBAR_MAX_LOGICAL_WIDTH, dpi));
+            let (buttons, height) = button_layout(width, dpi);
+            assert_eq!(buttons.len(), BUTTONS.len());
+            for (_, rect) in &buttons {
+                assert!(rect.left >= 0 && rect.right <= width);
+                assert!(rect.bottom <= height);
+            }
+            assert_eq!(
+                BUTTONS.iter().filter(|(id, _, _)| tool_for_button(*id).is_some()).count(),
+                8,
+                "all drawing tools are present"
+            );
+            assert!(WIDTH_TEST_IDS.iter().all(|id| BUTTONS.iter().any(|(key, _, _)| key == id)));
+        }
+        // Narrow work areas keep the palette fully on-screen and wrapped.
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 420,
+            bottom: 900,
+        };
+        let selection = RECT {
+            left: 40,
+            top: 300,
+            right: 400,
+            bottom: 600,
+        };
+        let (palette, width) = toolbar_geometry(selection, work, 96);
+        assert!(width <= work.right - work.left);
+        assert!(palette.left >= work.left && palette.right <= work.right);
+        assert!(palette.top >= work.top && palette.bottom <= work.bottom);
+    }
+
+    const WIDTH_TEST_IDS: [usize; 3] = [ID_WIDTH, ID_REDO, ID_NUMBER];
 }

@@ -2,7 +2,9 @@
 //! The caller must invoke `run` on its GUI/main thread.
 
 use std::ffi::c_void;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Receiver, TryRecvError},
@@ -10,7 +12,7 @@ use std::sync::{
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    GlobalFree, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+    GlobalFree, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, SYSTEMTIME, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::DataExchange::{
@@ -20,6 +22,7 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Controls::Dialogs::{
     CommDlgExtendedError, GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
@@ -29,7 +32,7 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_ESCAPE,
+    VK_ESCAPE, VK_RETURN,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -50,6 +53,7 @@ const ID_OVERLAY: usize = 208;
 const ID_PIN_IMAGE: usize = 209;
 const ID_ANNOTATE: usize = 210;
 const ID_LONGSHOT: usize = 211;
+const ID_ADJUST: usize = 212;
 const ID_TOGGLE: usize = 301;
 const ID_PIN: usize = 302;
 const ID_RESULT_IMAGE: usize = 303;
@@ -61,7 +65,9 @@ const ID_LS_FINISH: usize = 402;
 const ID_LS_CANCEL: usize = 403;
 const ID_LS_TOP: usize = 404;
 const ID_LS_BOTTOM: usize = 405;
-const ACTIONS: [(usize, &str, i32); 12] = [
+const ID_ADJUST_OK: usize = 501;
+const ID_ADJUST_CANCEL: usize = 502;
+const ACTIONS: [(usize, &str, i32); 13] = [
     (ID_OCR, "识字", 62),
     (ID_TRANSLATE, "翻译", 62),
     (ID_TABLE, "表格", 62),
@@ -72,6 +78,7 @@ const ACTIONS: [(usize, &str, i32); 12] = [
     (ID_SAVE, "另存图片", 94),
     (ID_PIN_IMAGE, "钉图", 62),
     (ID_ANNOTATE, "标注", 62),
+    (ID_ADJUST, "调整", 62),
     (ID_LONGSHOT, "长截图", 62),
     (ID_CANCEL, "取消", 62),
 ];
@@ -84,6 +91,10 @@ const MAGNIFIER_ZOOM: i32 = 4;
 const PIN_MIN_SCALE: f64 = 0.05;
 const PIN_MAX_SCALE: f64 = 4.0;
 const PIN_MAX_DISPLAY_PIXELS: f64 = 40_000_000.0;
+/// Ctrl+wheel stops here so a pinned image can never be dialled to invisibility.
+const PIN_MIN_ALPHA: u8 = 64;
+const PIN_TIMER: usize = 1;
+const MK_CONTROL_KEY: usize = 0x0008;
 
 type JobResult = Result<(String, String, Option<Vec<u8>>), String>;
 
@@ -450,6 +461,297 @@ fn size_badge_rect(selection: RECT, text: SIZE, pad: i32, bounds: RECT) -> RECT 
     rect
 }
 
+// ---------------------------------------------------------------------------
+// Re-adjusting the frozen selection
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdjustGrip {
+    NorthWest,
+    North,
+    NorthEast,
+    East,
+    SouthEast,
+    South,
+    SouthWest,
+    West,
+    Move,
+}
+
+/// Everything needed to grow/shrink/move the selection over the *same* frozen
+/// desktop snapshot. `rect` and `original` are physical screen coordinates.
+struct AdjustState {
+    rect: RECT,
+    original: RECT,
+    grip: Option<AdjustGrip>,
+    start: POINT,
+    start_rect: RECT,
+    confirm: HWND,
+    cancel: HWND,
+}
+
+/// Confirm/cancel buttons plus the instruction strip, in client coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AdjustBar {
+    confirm: RECT,
+    cancel: RECT,
+    hint: RECT,
+}
+
+fn offset_rect(rect: RECT, dx: i32, dy: i32) -> RECT {
+    RECT {
+        left: rect.left.saturating_add(dx),
+        top: rect.top.saturating_add(dy),
+        right: rect.right.saturating_add(dx),
+        bottom: rect.bottom.saturating_add(dy),
+    }
+}
+
+fn snapshot_bounds(origin: POINT, width: u32, height: u32) -> RECT {
+    RECT {
+        left: origin.x,
+        top: origin.y,
+        right: origin.x.saturating_add(width as i32),
+        bottom: origin.y.saturating_add(height as i32),
+    }
+}
+
+fn adjust_handle(dpi: u32) -> i32 {
+    scaled_px(10, dpi).clamp(6, 24)
+}
+
+/// Hit test for the eight resize grips and the move interior. The handle band
+/// is scaled by DPI and clamped to half the rectangle; a selection too small
+/// for a separate band is split at its centre so every corner stays reachable.
+fn adjust_grip_at(rect: RECT, point: POINT, dpi: u32) -> Option<AdjustGrip> {
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let size = adjust_handle(dpi)
+        .min((width / 2).max(1))
+        .min((height / 2).max(1));
+    // The handles are drawn centred on the frame, so half of each one lies
+    // outside the rectangle and must still respond to clicks.
+    let half = (size / 2).max(1);
+    if point.x < rect.left - half
+        || point.x > rect.right + half
+        || point.y < rect.top - half
+        || point.y > rect.bottom + half
+    {
+        return None;
+    }
+    let near_left = point.x - rect.left <= half;
+    let near_right = rect.right - point.x <= half;
+    let near_top = point.y - rect.top <= half;
+    let near_bottom = rect.bottom - point.y <= half;
+    // A rectangle thinner than a handle has no interior band; split it at the
+    // centre so all four corners stay reachable.
+    let mid_x = rect.left + width / 2;
+    let mid_y = rect.top + height / 2;
+    let (near_left, near_right) = if near_left && near_right {
+        (point.x < mid_x, point.x >= mid_x)
+    } else {
+        (near_left, near_right)
+    };
+    let (near_top, near_bottom) = if near_top && near_bottom {
+        (point.y < mid_y, point.y >= mid_y)
+    } else {
+        (near_top, near_bottom)
+    };
+    Some(match (near_top, near_bottom, near_left, near_right) {
+        (true, _, true, _) => AdjustGrip::NorthWest,
+        (true, _, _, true) => AdjustGrip::NorthEast,
+        (_, true, true, _) => AdjustGrip::SouthWest,
+        (_, true, _, true) => AdjustGrip::SouthEast,
+        (true, _, _, _) => AdjustGrip::North,
+        (_, true, _, _) => AdjustGrip::South,
+        (_, _, true, _) => AdjustGrip::West,
+        (_, _, _, true) => AdjustGrip::East,
+        _ => AdjustGrip::Move,
+    })
+}
+
+/// Applies a pointer delta to the dragged grip and keeps the result inside
+/// `bounds` with at least `min` pixels per side. Negative origins need no
+/// special case because everything stays in physical screen pixels.
+fn adjust_drag(rect: RECT, grip: AdjustGrip, delta: POINT, bounds: RECT, min: i32) -> RECT {
+    let min = min.max(1);
+    let max_w = (bounds.right - bounds.left).max(min);
+    let max_h = (bounds.bottom - bounds.top).max(min);
+    if grip == AdjustGrip::Move {
+        let w = (rect.right - rect.left).clamp(min, max_w);
+        let h = (rect.bottom - rect.top).clamp(min, max_h);
+        let left = rect
+            .left
+            .saturating_add(delta.x)
+            .clamp(bounds.left, (bounds.right - w).max(bounds.left));
+        let top = rect
+            .top
+            .saturating_add(delta.y)
+            .clamp(bounds.top, (bounds.bottom - h).max(bounds.top));
+        return RECT {
+            left,
+            top,
+            right: left + w,
+            bottom: top + h,
+        };
+    }
+    let west = matches!(
+        grip,
+        AdjustGrip::NorthWest | AdjustGrip::West | AdjustGrip::SouthWest
+    );
+    let east = matches!(
+        grip,
+        AdjustGrip::NorthEast | AdjustGrip::East | AdjustGrip::SouthEast
+    );
+    let north = matches!(
+        grip,
+        AdjustGrip::NorthWest | AdjustGrip::North | AdjustGrip::NorthEast
+    );
+    let south = matches!(
+        grip,
+        AdjustGrip::SouthWest | AdjustGrip::South | AdjustGrip::SouthEast
+    );
+    let mut r = rect;
+    if west {
+        r.left = r.left.saturating_add(delta.x);
+    }
+    if east {
+        r.right = r.right.saturating_add(delta.x);
+    }
+    if north {
+        r.top = r.top.saturating_add(delta.y);
+    }
+    if south {
+        r.bottom = r.bottom.saturating_add(delta.y);
+    }
+    r.right = r
+        .right
+        .clamp(bounds.left.saturating_add(min), bounds.right.max(bounds.left));
+    r.bottom = r
+        .bottom
+        .clamp(bounds.top.saturating_add(min), bounds.bottom.max(bounds.top));
+    r.left = r
+        .left
+        .clamp(bounds.left, (bounds.right - min).max(bounds.left));
+    r.top = r
+        .top
+        .clamp(bounds.top, (bounds.bottom - min).max(bounds.top));
+    if r.right - r.left < min {
+        if west {
+            r.left = r.right - min;
+        } else {
+            r.right = r.left + min;
+        }
+    }
+    if r.bottom - r.top < min {
+        if north {
+            r.top = r.bottom - min;
+        } else {
+            r.bottom = r.top + min;
+        }
+    }
+    r
+}
+
+fn clamp_rect(rect: RECT, bounds: RECT, min: i32) -> RECT {
+    let min = min.max(1);
+    let max_w = (bounds.right - bounds.left).max(min);
+    let max_h = (bounds.bottom - bounds.top).max(min);
+    let w = (rect.right - rect.left).clamp(min, max_w);
+    let h = (rect.bottom - rect.top).clamp(min, max_h);
+    let left = rect
+        .left
+        .clamp(bounds.left, (bounds.right - w).max(bounds.left));
+    let top = rect
+        .top
+        .clamp(bounds.top, (bounds.bottom - h).max(bounds.top));
+    RECT {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    }
+}
+
+/// A frozen selection may only be re-cropped while the image is still the
+/// untouched screen capture: annotations, dropped files and stitched long
+/// screenshots clear `from_screen`, and the snapshot must still exist.
+fn adjust_allowed(
+    from_screen: bool,
+    has_frozen: bool,
+    image: (u32, u32),
+    selection: RECT,
+) -> bool {
+    let width = selection.right - selection.left;
+    let height = selection.bottom - selection.top;
+    from_screen
+        && has_frozen
+        && width > 0
+        && height > 0
+        && image == (width as u32, height as u32)
+}
+
+fn adjust_bar_layout(rect: RECT, bounds: RECT, dpi: u32) -> AdjustBar {
+    let dpi = dpi.clamp(96, 768);
+    let gap = scaled_px(6, dpi).max(2);
+    let margin = scaled_px(6, dpi).max(2);
+    let row = scaled_px(30, dpi).max(16);
+    let hint_h = scaled_px(22, dpi).max(12);
+    let available = (bounds.right - bounds.left).max(1);
+    let button_w = scaled_px(96, dpi).max(24).min(((available - gap) / 2).max(1));
+    let total_w = button_w * 2 + gap;
+    let total_h = row + gap + hint_h;
+    let mut block = if rect.bottom + margin + total_h <= bounds.bottom {
+        RECT {
+            left: rect.left,
+            top: rect.bottom + margin,
+            right: rect.left + total_w,
+            bottom: rect.bottom + margin + total_h,
+        }
+    } else {
+        RECT {
+            left: rect.left,
+            top: rect.top - margin - total_h,
+            right: rect.left + total_w,
+            bottom: rect.top - margin,
+        }
+    };
+    block.left = block
+        .left
+        .clamp(bounds.left, (bounds.right - total_w).max(bounds.left));
+    block.top = block
+        .top
+        .clamp(bounds.top, (bounds.bottom - total_h).max(bounds.top));
+    block.right = block.left + total_w;
+    block.bottom = block.top + total_h;
+    let hint = RECT {
+        left: block.left,
+        top: block.top,
+        right: block.right,
+        bottom: block.top + hint_h,
+    };
+    let confirm = RECT {
+        left: block.left,
+        top: hint.bottom + gap,
+        right: block.left + button_w,
+        bottom: hint.bottom + gap + row,
+    };
+    let cancel = RECT {
+        left: confirm.right + gap,
+        top: confirm.top,
+        right: confirm.right + gap + button_w,
+        bottom: confirm.bottom,
+    };
+    AdjustBar {
+        confirm,
+        cancel,
+        hint,
+    }
+}
+
 fn pin_scale_limit(image_width: u32, image_height: u32) -> f64 {
     let pixels = u64::from(image_width.max(1)) * u64::from(image_height.max(1));
     let fit = (PIN_MAX_DISPLAY_PIXELS / pixels as f64).sqrt();
@@ -514,6 +816,44 @@ fn pin_zoom(
             bottom: top + height,
         },
     ))
+}
+
+/// How a wheel event on a pinned image is interpreted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PinWheel {
+    Opacity(u8),
+    Zoom(f64),
+}
+
+/// Ctrl+wheel nudges opacity in 12/255 steps per notch; a plain wheel keeps the
+/// existing zoom. Both are display-only and never touch the pinned pixels.
+fn pin_wheel_action(keys: usize, delta: i32, alpha: u8) -> Option<PinWheel> {
+    if delta == 0 {
+        return None;
+    }
+    if keys & MK_CONTROL_KEY != 0 {
+        let step = (f64::from(delta) / 120.0 * 12.0).round() as i32;
+        Some(PinWheel::Opacity(pin_opacity(alpha, step)))
+    } else {
+        Some(PinWheel::Zoom(
+            1.1f64.powf((f64::from(delta) / 120.0).clamp(-4.0, 4.0)),
+        ))
+    }
+}
+
+fn pin_opacity(alpha: u8, step: i32) -> u8 {
+    (i32::from(alpha) + step).clamp(i32::from(PIN_MIN_ALPHA), 255) as u8
+}
+
+fn pin_opacity_text(alpha: u8) -> String {
+    let percent = ((u32::from(alpha) * 100 + 127) / 255).min(100);
+    format!("不透明度 {percent}%（Ctrl+滚轮）")
+}
+
+const PIN_NOTICE: Duration = Duration::from_millis(1800);
+
+fn pin_notice_active(shown: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(shown) < PIN_NOTICE
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -617,6 +957,16 @@ fn pin_dib(image: &Image) -> PinDib {
     }
 }
 
+/// Where the current pixels came from. This is independent of `from_screen`
+/// (which tracks whether the frozen desktop still matches the crop): annotating
+/// or stitching clears `from_screen` but keeps `Screen`, so a later copy still
+/// autosaves the confirmed final image. Imported pixels never autosave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImageOrigin {
+    Screen,
+    Imported,
+}
+
 struct State {
     task: String,
     dll_dir: PathBuf,
@@ -648,7 +998,9 @@ struct State {
     formatted: bool,
     result_ready: bool,
     longshot: Option<LongshotState>,
+    adjust: Option<AdjustState>,
     from_screen: bool,
+    image_origin: ImageOrigin,
 }
 
 /// Manual scrolling capture. The original snapshot is retained here and is the
@@ -1318,11 +1670,16 @@ unsafe fn finish_selection(hwnd: HWND, rect: RECT) {
                 rgb,
             }))
     });
-    // The frozen desktop is only needed while selecting; release it before the
-    // toolbar or inference window takes over.
-    if let Some(s) = unsafe { state(hwnd) } {
-        s.desktop = None;
+    if frozen.is_none() {
+        // Only a live fallback capture is available, so there is no frozen
+        // frame to re-crop later.
+        if let Some(s) = unsafe { state(hwnd) } {
+            s.desktop = None;
+        }
     }
+    // While the action bar owns an untouched screen capture the frozen desktop
+    // stays alive so "调整" can re-crop it; every path that changes the pixels
+    // (annotation, import, longshot, inference) releases it first.
     let image = match frozen {
         Some(image) => image,
         None => match capture(rect) {
@@ -1341,6 +1698,7 @@ unsafe fn finish_selection(hwnd: HWND, rect: RECT) {
     };
     if let Some(s) = state(hwnd) {
         s.from_screen = true;
+        s.image_origin = ImageOrigin::Screen;
     }
     show_toolbar_or_job(hwnd, image, rect);
 }
@@ -1407,6 +1765,10 @@ unsafe fn accept_dropped_image(hwnd: HWND, image: Arc<Image>) {
             s.translated = None;
             s.show_translated = false;
             s.from_screen = false;
+            s.image_origin = ImageOrigin::Imported;
+            // The imported pixels no longer match the frozen desktop, so a later
+            // re-adjust must not crop over them.
+            s.desktop = None;
             s.toolbar_hint = "已载入拖入的图片".into();
         }
         unsafe {
@@ -1432,6 +1794,7 @@ unsafe fn accept_dropped_image(hwnd: HWND, image: Arc<Image>) {
             s.desktop = None;
             s.start = None;
             s.from_screen = false;
+            s.image_origin = ImageOrigin::Imported;
         }
         show_toolbar_or_job(hwnd, image, rect);
     }
@@ -1464,6 +1827,11 @@ unsafe fn show_toolbar_or_job(hwnd: HWND, image: Arc<Image>, rect: RECT) {
         matches!(s.task.as_str(), "unified" | "clipboard")
     };
     if !unified {
+        // A one-shot job window never offers re-adjust, so release the frozen
+        // desktop before the inference window takes over.
+        if let Some(s) = state(hwnd) {
+            s.desktop = None;
+        }
         begin_job(hwnd);
         return;
     }
@@ -1647,10 +2015,456 @@ unsafe fn annotate_selection(
                 // The flattened annotations are no longer the live screen, so a
                 // long screenshot must not silently discard them later.
                 s.from_screen = false;
+                // The frozen desktop no longer corresponds to the snapshot and
+                // must never be re-cropped over the annotations.
+                s.desktop = None;
             }
             Ok("已应用标注，复制、另存与钉图使用标注后的图片".into())
         }
     }
+}
+
+/// Paints the frozen snapshot rectangle 1:1. The 32-bit DIB is top-down and
+/// opaque, so GDI never resamples or blends the captured pixels.
+unsafe fn blit_rgb(dc: HDC, image: &Image, dest: RECT) {
+    let width = dest.right - dest.left;
+    let height = dest.bottom - dest.top;
+    if width <= 0 || height <= 0 || width as u32 != image.width || height as u32 != image.height {
+        return;
+    }
+    let Ok(dib) = image.dib() else { return };
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: image.width as i32,
+            biHeight: -(image.height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    unsafe {
+        StretchDIBits(
+            dc,
+            dest.left,
+            dest.top,
+            width,
+            height,
+            0,
+            0,
+            width,
+            height,
+            Some(dib[40..].as_ptr().cast()),
+            &info,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+    }
+}
+
+unsafe fn draw_adjust_handles(dc: HDC, rect: RECT, dpi: u32) {
+    let size = adjust_handle(dpi);
+    let half = size / 2;
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    if width < size * 2 || height < size * 2 {
+        return;
+    }
+    let mid_x = rect.left + width / 2;
+    let mid_y = rect.top + height / 2;
+    let white = unsafe { CreateSolidBrush(COLORREF(0xffffff)) };
+    let black = unsafe { CreateSolidBrush(COLORREF(0x202020)) };
+    for (x, y) in [
+        (rect.left, rect.top),
+        (mid_x, rect.top),
+        (rect.right, rect.top),
+        (rect.left, mid_y),
+        (rect.right, mid_y),
+        (rect.left, rect.bottom),
+        (mid_x, rect.bottom),
+        (rect.right, rect.bottom),
+    ] {
+        let square = RECT {
+            left: x - half,
+            top: y - half,
+            right: x - half + size,
+            bottom: y - half + size,
+        };
+        unsafe {
+            FillRect(dc, &square, white);
+            FrameRect(dc, &square, black);
+        }
+    }
+    unsafe {
+        let _ = DeleteObject(white.into());
+        let _ = DeleteObject(black.into());
+    }
+}
+
+unsafe fn draw_adjust_hint(dc: HDC, font: HFONT, rect: RECT, dpi: u32) {
+    if rect.right <= rect.left || rect.bottom <= rect.top {
+        return;
+    }
+    let brush = unsafe { CreateSolidBrush(COLORREF(0x202020)) };
+    unsafe {
+        FillRect(dc, &rect, brush);
+        let _ = DeleteObject(brush.into());
+    }
+    let temporary = font.is_invalid();
+    let font = if temporary { pin_font(dpi) } else { font };
+    let saved = unsafe { SaveDC(dc) };
+    unsafe {
+        SelectObject(dc, font.into());
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, COLORREF(0xffffff));
+        let mut text: Vec<u16> = "拖动边角调整大小，拖动内部移动 · Enter 确认 · Esc 取消"
+            .encode_utf16()
+            .collect();
+        let mut at = rect;
+        DrawTextW(
+            dc,
+            &mut text,
+            &mut at,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        let _ = RestoreDC(dc, saved);
+    }
+    if temporary && !font.is_invalid() {
+        unsafe {
+            let _ = DeleteObject(font.into());
+        }
+    }
+}
+
+/// Adjust mode shows the same frozen pixels as the first selection. While a
+/// grip is being dragged only the frame moves, so resizing stays responsive.
+unsafe fn draw_adjust(hwnd: HWND, dc: HDC, client: RECT) {
+    let Some((rect, origin, desktop, font, dragging)) = (unsafe { state(hwnd) }).and_then(|s| {
+        let adjust = s.adjust.as_ref()?;
+        Some((
+            adjust.rect,
+            s.origin,
+            s.desktop.clone(),
+            s.body_font,
+            adjust.grip.is_some(),
+        ))
+    }) else {
+        return;
+    };
+    let view = offset_rect(rect, -origin.x, -origin.y);
+    let dpi = dpi_for_point(POINT {
+        x: rect.left + (rect.right - rect.left) / 2,
+        y: rect.top + (rect.bottom - rect.top) / 2,
+    });
+    if !dragging {
+        if let Some(desktop) = desktop.as_deref() {
+            if let Some((width, height, rgb)) = crop_from_snapshot(desktop, origin, rect) {
+                unsafe {
+                    blit_rgb(
+                        dc,
+                        &Image {
+                            width,
+                            height,
+                            rgb,
+                        },
+                        view,
+                    );
+                }
+            }
+        }
+    }
+    unsafe {
+        draw_frame(dc, view, dpi);
+        draw_adjust_handles(dc, view, dpi);
+        draw_size_badge(dc, font, view, client, dpi);
+    }
+    let bounds = RECT {
+        left: 0,
+        top: 0,
+        right: client.right.max(1),
+        bottom: client.bottom.max(1),
+    };
+    let bar = adjust_bar_layout(view, bounds, dpi);
+    unsafe { draw_adjust_hint(dc, font, bar.hint, dpi) };
+}
+
+unsafe fn layout_adjust(hwnd: HWND, dpi: u32) {
+    let Some((rect, origin, size, confirm, cancel)) = (unsafe { state(hwnd) }).and_then(|s| {
+        let adjust = s.adjust.as_ref()?;
+        let desktop = s.desktop.as_ref()?;
+        Some((
+            adjust.rect,
+            s.origin,
+            (desktop.width, desktop.height),
+            adjust.confirm,
+            adjust.cancel,
+        ))
+    }) else {
+        return;
+    };
+    let bounds = RECT {
+        left: 0,
+        top: 0,
+        right: size.0 as i32,
+        bottom: size.1 as i32,
+    };
+    let view = offset_rect(rect, -origin.x, -origin.y);
+    let bar = adjust_bar_layout(view, bounds, dpi);
+    for (window, rect) in [(confirm, bar.confirm), (cancel, bar.cancel)] {
+        if !window.is_invalid() {
+            unsafe {
+                let _ = MoveWindow(
+                    window,
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    true,
+                );
+            }
+        }
+    }
+}
+
+/// Re-opens the frozen desktop around the current selection. The image itself
+/// is untouched until the user confirms; Cancel leaves the pixels as they were.
+unsafe fn enter_adjust(hwnd: HWND) -> Result<(), String> {
+    let (selection, image_size, desktop, origin, from_screen) = (unsafe { state(hwnd) })
+        .map(|s| {
+            (
+                s.selection,
+                s.image.as_ref().map(|image| (image.width, image.height)),
+                s.desktop.clone(),
+                s.origin,
+                s.from_screen,
+            )
+        })
+        .ok_or("截图窗口不可用")?;
+    let Some(image_size) = image_size else {
+        return Err("没有可调整的截图".into());
+    };
+    let allowed = unsafe {
+        state(hwnd).is_some_and(|s| s.toolbar && !s.busy && !s.closing && s.longshot.is_none())
+    };
+    if !allowed {
+        return Err("当前无法调整选区".into());
+    }
+    let Some(desktop) = desktop else {
+        return Err("冻结画面已释放，无法调整；请重新框选".into());
+    };
+    if !from_screen || !adjust_allowed(from_screen, true, image_size, selection) {
+        return Err("只有未经标注、导入或拼接的屏幕选区可以调整；请重新框选".into());
+    }
+    let bounds = snapshot_bounds(origin, desktop.width, desktop.height);
+    let rect = clamp_rect(selection, bounds, 2);
+    let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP;
+    let confirm = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            windows::core::w!("BUTTON"),
+            windows::core::w!("确认调整"),
+            style,
+            0,
+            0,
+            1,
+            1,
+            Some(hwnd),
+            Some(HMENU(ID_ADJUST_OK as *mut c_void)),
+            None,
+            None,
+        )
+    }
+    .map_err(|_| "无法创建调整按钮".to_string())?;
+    let cancel = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            windows::core::w!("BUTTON"),
+            windows::core::w!("取消调整"),
+            style,
+            0,
+            0,
+            1,
+            1,
+            Some(hwnd),
+            Some(HMENU(ID_ADJUST_CANCEL as *mut c_void)),
+            None,
+            None,
+        )
+    };
+    let cancel = match cancel {
+        Ok(cancel) => cancel,
+        Err(_) => {
+            unsafe {
+                let _ = DestroyWindow(confirm);
+            }
+            return Err("无法创建调整按钮".into());
+        }
+    };
+    if let Some(s) = unsafe { state(hwnd) } {
+        s.start = None;
+        s.current = POINT::default();
+        s.toolbar = false;
+        s.adjust = Some(AdjustState {
+            rect,
+            original: selection,
+            grip: None,
+            start: POINT::default(),
+            start_rect: rect,
+            confirm,
+            cancel,
+        });
+        let controls = s.controls.clone();
+        for (_, control) in controls {
+            unsafe {
+                let _ = ShowWindow(control, SW_HIDE);
+            }
+        }
+        let question = s.question;
+        if !question.is_invalid() {
+            unsafe {
+                let _ = ShowWindow(question, SW_HIDE);
+            }
+        }
+    }
+    let dpi = dpi_for_point(POINT {
+        x: rect.left + (rect.right - rect.left) / 2,
+        y: rect.top + (rect.bottom - rect.top) / 2,
+    });
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE).0 as isize);
+        SetWindowLongPtrW(
+            hwnd,
+            GWL_EXSTYLE,
+            (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED).0 as isize,
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            origin.x,
+            origin.y,
+            desktop.width as i32,
+            desktop.height as i32,
+            SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+        );
+        let _ = SetLayeredWindowAttributes(hwnd, MASK, 255, LWA_COLORKEY | LWA_ALPHA);
+        set_text(hwnd, "牧龙截图 · 调整冻结选区（Enter 确认，Esc 取消）");
+        update_selection_font(hwnd, dpi);
+        layout_adjust(hwnd, dpi);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+        let _ = InvalidateRect(Some(hwnd), None, true);
+    }
+    Ok(())
+}
+
+/// Restores the action bar. `image`/`rect` are `None` when the original pixels
+/// and selection must stay exactly as they were (cancel or failed crop).
+unsafe fn leave_adjust(hwnd: HWND, image: Option<Arc<Image>>, rect: Option<RECT>, hint: String) {
+    let Some(adjust) = (unsafe { state(hwnd) }).and_then(|s| s.adjust.take()) else {
+        return;
+    };
+    for window in [adjust.confirm, adjust.cancel] {
+        if !window.is_invalid() {
+            unsafe {
+                let _ = DestroyWindow(window);
+            }
+        }
+    }
+    let selection = rect.unwrap_or(adjust.original);
+    if let Some(s) = unsafe { state(hwnd) } {
+        if let Some(image) = image {
+            s.image = Some(image);
+        }
+        if rect.is_some() {
+            s.selection = selection;
+        }
+        s.toolbar = true;
+        s.original = None;
+        s.translated = None;
+        s.show_translated = false;
+        s.toolbar_hint = hint;
+    }
+    let dpi = dpi_for_point(POINT {
+        x: selection.left + (selection.right - selection.left) / 2,
+        y: selection.top + (selection.bottom - selection.top) / 2,
+    });
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWL_STYLE, WS_POPUP.0 as isize);
+        SetWindowLongPtrW(
+            hwnd,
+            GWL_EXSTYLE,
+            (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_CONTROLPARENT).0 as isize,
+        );
+        // Apply the style change (dropping WS_EX_LAYERED) before the bar is
+        // moved back into place.
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+        if let Some(s) = state(hwnd) {
+            let controls = s.controls.clone();
+            for (_, control) in controls {
+                let _ = ShowWindow(control, SW_SHOW);
+            }
+            let question = s.question;
+            if !question.is_invalid() {
+                let _ = ShowWindow(question, SW_SHOW);
+            }
+        }
+        layout_toolbar(hwnd, dpi);
+        update_body_font(hwnd, dpi);
+        let _ = SetForegroundWindow(hwnd);
+        if let Some(s) = state(hwnd) {
+            let _ = SetFocus(Some(s.question));
+        }
+        let _ = InvalidateRect(Some(hwnd), None, true);
+    }
+}
+
+/// Crops the adjusted rectangle out of the same frozen snapshot. Nothing is
+/// written to disk or the clipboard here, and a rectangle that fell outside the
+/// snapshot falls back to keeping the original image.
+unsafe fn confirm_adjust(hwnd: HWND) {
+    let Some((rect, origin, desktop)) = (unsafe { state(hwnd) }).and_then(|s| {
+        let adjust = s.adjust.as_ref()?;
+        Some((adjust.rect, s.origin, s.desktop.clone()))
+    }) else {
+        return;
+    };
+    let Some(desktop) = desktop else {
+        unsafe { leave_adjust(hwnd, None, None, "冻结画面已释放，已保留原图".into()) };
+        return;
+    };
+    let bounds = snapshot_bounds(origin, desktop.width, desktop.height);
+    let rect = clamp_rect(rect, bounds, 2);
+    match crop_from_snapshot(&desktop, origin, rect) {
+        Some((width, height, rgb)) => unsafe {
+            leave_adjust(
+                hwnd,
+                Some(Arc::new(Image {
+                    width,
+                    height,
+                    rgb,
+                })),
+                Some(rect),
+                format!("已调整选区：{width} × {height} px（来自同一冻结画面）"),
+            )
+        },
+        None => unsafe {
+            leave_adjust(hwnd, None, None, "调整区域超出冻结画面，已保留原图".into())
+        },
+    }
+}
+
+unsafe fn cancel_adjust(hwnd: HWND) {
+    unsafe { leave_adjust(hwnd, None, None, "已取消调整，图片未修改".into()) };
 }
 
 fn copy_image(owner: HWND, image: &Image) -> Result<(), String> {
@@ -1715,6 +2529,98 @@ fn save_image(owner: HWND, image: &Image) -> Result<bool, String> {
     let bytes = image.encode_for_path(&path)?;
     std::fs::write(path, bytes).map_err(|_| "保存图片失败".to_string())?;
     Ok(true)
+}
+
+const AUTOSAVE_MAX_ATTEMPTS: u32 = 1000;
+
+fn autosave_stamp(time: &SYSTEMTIME) -> String {
+    format!(
+        "{:04}{:02}{:02}_{:02}{:02}{:02}",
+        time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute, time.wSecond
+    )
+}
+
+fn local_stamp() -> String {
+    let time = unsafe { GetLocalTime() };
+    autosave_stamp(&time)
+}
+
+fn autosave_file_name(stamp: &str, attempt: u32) -> String {
+    if attempt <= 1 {
+        format!("牧龙截图_{stamp}.png")
+    } else {
+        format!("牧龙截图_{stamp}_{attempt}.png")
+    }
+}
+
+/// Automatic saving accepts only an existing local folder. Network shares and
+/// mapped network drives are refused here as well as in the settings app.
+fn validate_autosave_dir(dir: &Path) -> Result<(), String> {
+    let raw = dir.to_string_lossy();
+    if raw.trim().is_empty() {
+        return Err("未设置自动保存目录".into());
+    }
+    if raw.starts_with(r"\\") || raw.starts_with("//") || raw.contains("://") {
+        return Err("自动保存目录必须是本机文件夹，不能使用网络路径".into());
+    }
+    let meta = std::fs::metadata(dir)
+        .map_err(|_| "自动保存目录不存在或不可访问".to_string())?;
+    if !meta.is_dir() {
+        return Err("自动保存目录不是文件夹".into());
+    }
+    crate::image_file::reject_remote(dir)
+        .map_err(|_| "自动保存目录不能位于网络驱动器".to_string())?;
+    Ok(())
+}
+
+/// Writes the PNG with an exclusive create and never replaces an existing file.
+/// A failed write removes its new, partial file.
+fn write_autosave_png(dir: &Path, stamp: &str, png: &[u8]) -> Result<PathBuf, String> {
+    for attempt in 1..=AUTOSAVE_MAX_ATTEMPTS {
+        let path = dir.join(autosave_file_name(stamp, attempt));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(png) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(format!("无法写入自动保存图片：{error}"));
+                }
+                return Ok(path);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("无法创建自动保存文件：{error}")),
+        }
+    }
+    Err("同名文件过多，未自动保存".into())
+}
+
+/// Encodes exactly the pixels that were just copied, using the existing
+/// dependency-free PNG encoder.
+fn autosave_png(image: &Image, dir: &Path) -> Result<PathBuf, String> {
+    validate_autosave_dir(dir)?;
+    let png = crate::screen_png::encode_rgb(image.width, image.height, &image.rgb)
+        .map_err(|_| "无法编码自动保存的 PNG（数据无效或内存不足）".to_string())?;
+    write_autosave_png(dir, &local_stamp(), &png)
+}
+
+/// Imported/unknown pixels are never eligible, even when autosave is enabled.
+fn autosave_target(origin: ImageOrigin, configured: Option<PathBuf>) -> Option<PathBuf> {
+    (origin == ImageOrigin::Screen).then_some(configured).flatten()
+}
+
+/// Called only after the clipboard copy succeeded, and only for screen-derived
+/// pixels. `None` means the opt-in is off or the image came from a file or the
+/// clipboard. A save failure becomes a status suffix, never a copy failure.
+fn autosave_notice(image: &Image, origin: ImageOrigin) -> Option<String> {
+    let dir = autosave_target(origin, crate::settings::screenshot_autosave_dir())?;
+    Some(match autosave_png(image, &dir) {
+        Ok(path) => format!("，已自动保存：{}", path.display()),
+        Err(error) => format!("；自动保存失败：{error}（图片已复制）"),
+    })
 }
 
 unsafe fn control(hwnd: HWND, id: usize) -> Option<HWND> {
@@ -1791,8 +2697,15 @@ unsafe fn toolbar_action(hwnd: HWND, id: usize) {
     let Some(image) = s.image.clone() else { return };
     let question = s.question;
     let selection = s.selection;
+    let origin = s.image_origin;
     let hint = match id {
-        ID_IMAGE => copy_image(hwnd, &image).map(|_| "已复制图片".into()),
+        ID_IMAGE => copy_image(hwnd, &image).map(|_| {
+            let mut message = String::from("已复制图片");
+            if let Some(extra) = autosave_notice(&image, origin) {
+                message.push_str(&extra);
+            }
+            message
+        }),
         ID_SAVE => save_image(hwnd, &image).map(|saved| {
             if saved {
                 "已保存图片".into()
@@ -1821,6 +2734,17 @@ unsafe fn toolbar_action(hwnd: HWND, id: usize) {
         }
         ID_LONGSHOT => {
             if let Err(error) = start_longshot(hwnd) {
+                if let Some(s) = state(hwnd) {
+                    s.toolbar_hint = error;
+                }
+                let _ = InvalidateRect(Some(hwnd), None, true);
+            }
+            return;
+        }
+        ID_ADJUST => {
+            // Re-enter the frozen selection. The image stays untouched until the
+            // user confirms the new rectangle.
+            if let Err(error) = enter_adjust(hwnd) {
                 if let Some(s) = state(hwnd) {
                     s.toolbar_hint = error;
                 }
@@ -2393,6 +3317,9 @@ unsafe fn start_longshot(hwnd: HWND) -> Result<(), String> {
             overlay,
             last_failed: false,
         });
+        // Frames are captured live from here on; the frozen desktop must not be
+        // reused over the stitched result.
+        s.desktop = None;
         s.controls = controls;
         s.question = HWND::default();
         s.edit = HWND::default();
@@ -2587,6 +3514,7 @@ unsafe fn leave_longshot(hwnd: HWND, image: Arc<Image>, hint: String) {
     if let Some(s) = unsafe { state(hwnd) } {
         s.toolbar_hint = hint;
         s.from_screen = false;
+        s.image_origin = ImageOrigin::Screen;
         s.original = None;
         s.translated = None;
         s.show_translated = false;
@@ -2738,6 +3666,9 @@ unsafe fn begin_job(hwnd: HWND) {
         let Some(s) = state(hwnd) else { return };
         let Some(image) = s.image.take() else { return };
         s.original = (s.task == "overlay").then(|| image.clone());
+        // The live/frozen screen pixels are no longer needed once inference owns
+        // this snapshot.
+        s.desktop = None;
         let question = if matches!(s.task.as_str(), "ask" | "vision") {
             window_text(s.question)
         } else {
@@ -2986,6 +3917,9 @@ struct PinState {
     hover: bool,
     tracking: bool,
     font: HFONT,
+    /// Display-only opacity; the DIB itself is never modified.
+    alpha: u8,
+    notice: Option<Instant>,
 }
 
 impl Drop for PinState {
@@ -3128,6 +4062,8 @@ fn pin_thread(image: Arc<Image>, selection: RECT) {
             hover: false,
             tracking: false,
             font: HFONT::default(),
+            alpha: 255,
+            notice: None,
         });
         // The padded DIB is now the only pixel copy the pin needs.
         drop(image);
@@ -3140,7 +4076,7 @@ fn pin_thread(image: Arc<Image>, selection: RECT) {
             }
         };
         let hwnd = match CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
             PIN_CLASS,
             windows::core::w!("牧龙钉图"),
             WS_POPUP,
@@ -3160,6 +4096,9 @@ fn pin_thread(image: Arc<Image>, selection: RECT) {
             }
         };
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+        // A layered window stays unpainted until its attributes are set; full
+        // opacity here keeps the original look, Ctrl+wheel lowers it later.
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
         update_pin_font(hwnd, windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd));
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let mut msg = MSG::default();
@@ -3232,6 +4171,41 @@ unsafe fn pin_paint(hwnd: HWND) {
                     );
                     let _ = RestoreDC(dc, saved);
                 }
+            }
+            if s.notice
+                .is_some_and(|shown| pin_notice_active(shown, Instant::now()))
+            {
+                let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd);
+                let margin = scaled_px(4, dpi).max(1);
+                let height = scaled_px(22, dpi).max(12).min(client.bottom.max(12));
+                let width = scaled_px(210, dpi)
+                    .max(60)
+                    .min((client.right - margin * 2).max(1));
+                let rect = RECT {
+                    left: margin,
+                    top: margin,
+                    right: margin + width,
+                    bottom: margin + height,
+                };
+                let brush = CreateSolidBrush(COLORREF(0x202020));
+                FillRect(dc, &rect, brush);
+                let _ = DeleteObject(brush.into());
+                let border = CreateSolidBrush(COLORREF(0x808080));
+                FrameRect(dc, &rect, border);
+                let _ = DeleteObject(border.into());
+                let saved = SaveDC(dc);
+                SelectObject(dc, s.font.into());
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, COLORREF(0xffffff));
+                let mut text: Vec<u16> = pin_opacity_text(s.alpha).encode_utf16().collect();
+                let mut at = rect;
+                DrawTextW(
+                    dc,
+                    &mut text,
+                    &mut at,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+                let _ = RestoreDC(dc, saved);
             }
         }
         let _ = EndPaint(hwnd, &ps);
@@ -3418,12 +4392,30 @@ unsafe extern "system" fn pin_wndproc(
         }
         WM_MOUSEWHEEL => {
             let delta = ((wp.0 >> 16) & 0xffff) as u16 as i16 as i32;
+            let keys = (wp.0 & 0xffff) as usize;
             let Some(s) = (unsafe { pin_state(hwnd) }) else {
                 return LRESULT(0);
             };
-            if delta == 0 {
+            let Some(action) = pin_wheel_action(keys, delta, s.alpha) else {
+                return LRESULT(0);
+            };
+            if let PinWheel::Opacity(alpha) = action {
+                let changed = alpha != s.alpha;
+                s.alpha = alpha;
+                // Keep the notice even at the floor so the clamp is visible.
+                s.notice = Some(Instant::now());
+                unsafe {
+                    if changed {
+                        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                    }
+                    let _ = SetTimer(Some(hwnd), PIN_TIMER, 120, None);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
                 return LRESULT(0);
             }
+            let PinWheel::Zoom(factor) = action else {
+                return LRESULT(0);
+            };
             let anchor = POINT {
                 x: (lp.0 as u32 & 0xffff) as i16 as i32,
                 y: ((lp.0 as u32 >> 16) & 0xffff) as i16 as i32,
@@ -3432,7 +4424,6 @@ unsafe extern "system" fn pin_wndproc(
             if unsafe { GetWindowRect(hwnd, &mut window) }.is_err() {
                 return LRESULT(0);
             }
-            let factor = 1.1f64.powf((delta as f64 / 120.0).clamp(-4.0, 4.0));
             if let Some((scale, rect)) = pin_zoom(
                 s.width,
                 s.height,
@@ -3452,6 +4443,21 @@ unsafe extern "system" fn pin_wndproc(
                         rect.bottom - rect.top,
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
+                }
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == PIN_TIMER => {
+            if let Some(s) = unsafe { pin_state(hwnd) } {
+                if !s
+                    .notice
+                    .is_some_and(|shown| pin_notice_active(shown, Instant::now()))
+                {
+                    s.notice = None;
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), PIN_TIMER);
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
                 }
             }
             LRESULT(0)
@@ -3494,10 +4500,54 @@ unsafe extern "system" fn pin_wndproc(
     }
 }
 
+/// Pointer shape for the eight resize grips. Visual only; the hit test itself
+/// is `adjust_grip_at`, so the cursor and the drag always agree.
+unsafe fn adjust_cursor(hwnd: HWND) -> PCWSTR {
+    let Some((view, dpi)) = (unsafe { state(hwnd) }).and_then(|s| {
+        let adjust = s.adjust.as_ref()?;
+        Some((
+            offset_rect(adjust.rect, -s.origin.x, -s.origin.y),
+            windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd),
+        ))
+    }) else {
+        return IDC_ARROW;
+    };
+    let mut at = POINT::default();
+    if unsafe { GetCursorPos(&mut at) }.is_err()
+        || !unsafe { ScreenToClient(hwnd, &mut at) }.as_bool()
+    {
+        return IDC_ARROW;
+    }
+    match adjust_grip_at(view, at, dpi) {
+        Some(AdjustGrip::NorthWest | AdjustGrip::SouthEast) => IDC_SIZENWSE,
+        Some(AdjustGrip::NorthEast | AdjustGrip::SouthWest) => IDC_SIZENESW,
+        Some(AdjustGrip::North | AdjustGrip::South) => IDC_SIZENS,
+        Some(AdjustGrip::West | AdjustGrip::East) => IDC_SIZEWE,
+        Some(AdjustGrip::Move) => IDC_SIZEALL,
+        None => IDC_ARROW,
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_LBUTTONDOWN => {
             let p = client_point(lp);
+            if let Some(s) = unsafe { state(hwnd) } {
+                if s.adjust.is_some() {
+                    let origin = s.origin;
+                    let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd);
+                    if let Some(adjust) = s.adjust.as_mut() {
+                        let view = offset_rect(adjust.rect, -origin.x, -origin.y);
+                        if let Some(grip) = adjust_grip_at(view, p, dpi) {
+                            adjust.grip = Some(grip);
+                            adjust.start = p;
+                            adjust.start_rect = adjust.rect;
+                            unsafe { SetCapture(hwnd) };
+                        }
+                    }
+                    return LRESULT(0);
+                }
+            }
             let selecting = if let Some(s) = unsafe { state(hwnd) } {
                 if !s.result_window && !s.toolbar {
                     s.start = Some(p);
@@ -3519,6 +4569,40 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            if unsafe { state(hwnd) }.is_some_and(|s| s.adjust.is_some()) {
+                let point = client_point(lp);
+                let mut moved = false;
+                if let Some(s) = unsafe { state(hwnd) } {
+                    s.current = point;
+                    let origin = s.origin;
+                    let bounds = s
+                        .desktop
+                        .as_ref()
+                        .map(|d| snapshot_bounds(origin, d.width, d.height));
+                    if wp.0 & 1 != 0 {
+                        if let (Some(adjust), Some(bounds)) = (s.adjust.as_mut(), bounds) {
+                            if let Some(grip) = adjust.grip {
+                                let delta = POINT {
+                                    x: point.x - adjust.start.x,
+                                    y: point.y - adjust.start.y,
+                                };
+                                let next =
+                                    adjust_drag(adjust.start_rect, grip, delta, bounds, 2);
+                                moved = next != adjust.rect;
+                                adjust.rect = next;
+                            }
+                        }
+                    }
+                }
+                if moved {
+                    let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) };
+                    unsafe {
+                        layout_adjust(hwnd, dpi);
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                return LRESULT(0);
+            }
             let repaint = if wp.0 & 1 != 0 {
                 if let Some(s) = unsafe { state(hwnd) } {
                     if !s.result_window && !s.toolbar {
@@ -3563,6 +4647,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
+            if unsafe { state(hwnd) }.is_some_and(|s| s.adjust.is_some()) {
+                if let Some(adjust) = unsafe { state(hwnd) }.and_then(|s| s.adjust.as_mut()) {
+                    adjust.grip = None;
+                }
+                return LRESULT(0);
+            }
             if unsafe { state(hwnd) }
                 .is_some_and(|s| !s.result_window && !s.toolbar && s.start.take().is_some())
             {
@@ -3573,7 +4663,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_DROPFILES => {
-            if unsafe { state(hwnd) }.is_some_and(|s| s.longshot.is_some()) {
+            if unsafe { state(hwnd) }.is_some_and(|s| s.adjust.is_some()) {
+                unsafe {
+                    show_drop_error(hwnd, "正在调整选区，请先确认或取消");
+                    DragFinish(HDROP(wp.0 as *mut c_void));
+                }
+            } else if unsafe { state(hwnd) }.is_some_and(|s| s.longshot.is_some()) {
                 unsafe {
                     show_drop_error(hwnd, "长截图进行中，请先完成或取消");
                     DragFinish(HDROP(wp.0 as *mut c_void));
@@ -3584,6 +4679,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            if unsafe { state(hwnd) }.is_some_and(|s| s.adjust.is_some()) {
+                if let Some(adjust) = unsafe { state(hwnd) }.and_then(|s| s.adjust.as_mut()) {
+                    adjust.grip = None;
+                }
+                let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) };
+                unsafe {
+                    let _ = ReleaseCapture();
+                    layout_adjust(hwnd, dpi);
+                    let _ = InvalidateRect(Some(hwnd), None, true);
+                }
+                return LRESULT(0);
+            }
             let mut r = None;
             if let Some(s) = unsafe { state(hwnd) } {
                 if let Some(a) = s.start.take().filter(|_| !s.result_window && !s.toolbar) {
@@ -3605,14 +4712,37 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => {
-            if unsafe { state(hwnd) }.is_some_and(|s| s.longshot.is_some()) {
+            if unsafe { state(hwnd) }.is_some_and(|s| s.adjust.is_some()) {
+                unsafe { cancel_adjust(hwnd) };
+            } else if unsafe { state(hwnd) }.is_some_and(|s| s.longshot.is_some()) {
                 unsafe { cancel_longshot(hwnd) };
             } else {
                 unsafe { request_close(hwnd) };
             }
             LRESULT(0)
         }
+        WM_KEYDOWN
+            if wp.0 == VK_RETURN.0 as usize
+                && unsafe { state(hwnd) }.is_some_and(|s| s.adjust.is_some()) =>
+        {
+            unsafe { confirm_adjust(hwnd) };
+            LRESULT(0)
+        }
         WM_COMMAND => {
+            if unsafe { state(hwnd) }.is_some_and(|s| s.adjust.is_some()) {
+                let target = unsafe { state(hwnd) }
+                    .and_then(|s| s.adjust.as_ref().map(|a| (a.confirm, a.cancel)));
+                if let Some((confirm, cancel)) = target {
+                    let id = wp.0 & 0xffff;
+                    let from = HWND(lp.0 as *mut c_void);
+                    if id == ID_ADJUST_OK && from == confirm {
+                        unsafe { confirm_adjust(hwnd) };
+                    } else if id == ID_ADJUST_CANCEL && from == cancel {
+                        unsafe { cancel_adjust(hwnd) };
+                    }
+                }
+                return LRESULT(0);
+            }
             let id = wp.0 & 0xffff;
             if unsafe { state(hwnd) }.is_some_and(|s| s.longshot.is_some()) {
                 // Longshot controls only; ignore edit notifications and any
@@ -3686,9 +4816,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             };
                             set_text(status, &message);
                         }
-                    } else if let Some(image) = state(hwnd).and_then(|s| displayed_image(s)) {
+                    } else if let Some((image, origin)) =
+                        state(hwnd).and_then(|s| displayed_image(s).map(|image| (image, s.image_origin)))
+                    {
                         let message = if id == ID_RESULT_IMAGE {
-                            copy_image(hwnd, &image).map(|_| "已复制".into())
+                            copy_image(hwnd, &image).map(|_| {
+                                let mut message = String::from("已复制");
+                                if let Some(extra) = autosave_notice(&image, origin) {
+                                    message.push_str(&extra);
+                                }
+                                message
+                            })
                         } else {
                             save_image(hwnd, &image).map(|ok| {
                                 if ok {
@@ -3866,11 +5004,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if state(hwnd).is_some_and(|s| s.longshot.is_some()) {
                 unsafe { layout_longshot_panel(hwnd, dpi) };
             }
+            if state(hwnd).is_some_and(|s| s.adjust.is_some()) {
+                unsafe { layout_adjust(hwnd, dpi) };
+            }
             if state(hwnd).is_some_and(|s| !s.toolbar && !s.result_window) {
                 update_selection_font(hwnd, dpi);
             }
             update_body_font(hwnd, dpi);
             LRESULT(0)
+        }
+        WM_SETCURSOR if state(hwnd).is_some_and(|s| s.adjust.is_some()) => {
+            unsafe {
+                let cursor = LoadCursorW(None, adjust_cursor(hwnd)).unwrap_or_default();
+                let _ = SetCursor(Some(cursor));
+            }
+            LRESULT(1)
         }
         WM_SETCURSOR if state(hwnd).is_some_and(|s| s.toolbar) => {
             SetCursor(LoadCursorW(None, IDC_ARROW).ok());
@@ -3961,6 +5109,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     );
                     let _ = RestoreDC(dc, saved);
                 }
+            }
+            if state(hwnd).is_some_and(|s| s.adjust.is_some()) {
+                unsafe { draw_adjust(hwnd, dc, rc) };
             }
             let selection = unsafe { state(hwnd) }.and_then(|s| {
                 (!s.toolbar && !s.result_window).then_some((
@@ -4115,7 +5266,11 @@ pub fn run(task: &str, dll_dir: PathBuf) -> Result<(), String> {
             formatted: true,
             result_ready: false,
             longshot: None,
+            adjust: None,
             from_screen: false,
+            // Anything not produced by `finish_selection` (clipboard, drop)
+            // starts as imported and can never autosave.
+            image_origin: ImageOrigin::Imported,
         });
         let ptr = Box::into_raw(st);
         let hwnd = CreateWindowExW(
@@ -4173,7 +5328,9 @@ pub fn run(task: &str, dll_dir: PathBuf) -> Result<(), String> {
             if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize {
                 let root = GetAncestor(msg.hwnd, GA_ROOT);
                 if !root.is_invalid() && GetClassLongPtrW(root, GCW_ATOM) == class_atom as usize {
-                    if state(root).is_some_and(|s| s.longshot.is_some()) {
+                    if state(root).is_some_and(|s| s.adjust.is_some()) {
+                        cancel_adjust(root);
+                    } else if state(root).is_some_and(|s| s.longshot.is_some()) {
                         cancel_longshot(root);
                     } else {
                         request_close(root);
@@ -4606,5 +5763,342 @@ mod tests {
         assert_eq!((image.top + image.bottom) / 2, placeholder.top + 1);
         assert!(image.left >= work.left && image.right <= work.right);
         assert!(image.top >= work.top && image.bottom <= work.bottom);
+    }
+
+    #[test]
+    fn adjust_drag_moves_resizes_and_clamps_inside_frozen_bounds() {
+        // A negative-origin monitor: nothing may leave the frozen snapshot.
+        let bounds = RECT {
+            left: -1920,
+            top: -200,
+            right: 0,
+            bottom: 880,
+        };
+        let rect = RECT {
+            left: -1000,
+            top: 100,
+            right: -600,
+            bottom: 400,
+        };
+        assert_eq!(
+            adjust_drag(rect, AdjustGrip::Move, POINT { x: -5, y: 7 }, bounds, 2),
+            RECT {
+                left: -1005,
+                top: 107,
+                right: -605,
+                bottom: 407
+            }
+        );
+        let moved = adjust_drag(rect, AdjustGrip::Move, POINT { x: -9000, y: -9000 }, bounds, 2);
+        assert_eq!((moved.left, moved.top), (bounds.left, bounds.top));
+        assert_eq!((moved.right - moved.left, moved.bottom - moved.top), (400, 300));
+        let nw = adjust_drag(rect, AdjustGrip::NorthWest, POINT { x: -9000, y: -9000 }, bounds, 2);
+        assert_eq!((nw.left, nw.top), (bounds.left, bounds.top));
+        assert_eq!((nw.right, nw.bottom), (rect.right, rect.bottom));
+        let se = adjust_drag(rect, AdjustGrip::SouthEast, POINT { x: 9000, y: 9000 }, bounds, 2);
+        assert_eq!((se.right, se.bottom), (bounds.right, bounds.bottom));
+        // Dragging a grip past the opposite edge stops at the 2 px capture minimum.
+        let tiny = adjust_drag(rect, AdjustGrip::SouthEast, POINT { x: -9000, y: -9000 }, bounds, 2);
+        assert_eq!((tiny.right - tiny.left, tiny.bottom - tiny.top), (2, 2));
+        assert!(tiny.left >= bounds.left && tiny.top >= bounds.top);
+        // Edges only move the edge that was grabbed.
+        let west = adjust_drag(rect, AdjustGrip::West, POINT { x: 50, y: 50 }, bounds, 2);
+        assert_eq!((west.left, west.top, west.right, west.bottom), (-950, 100, -600, 400));
+        let north = adjust_drag(rect, AdjustGrip::North, POINT { x: 50, y: 50 }, bounds, 2);
+        assert_eq!((north.left, north.top, north.right, north.bottom), (-1000, 150, -600, 400));
+    }
+
+    #[test]
+    fn adjust_grips_scale_with_dpi_and_cover_every_pointer_position() {
+        for dpi in [96, 120, 144, 192] {
+            let rect = RECT {
+                left: -700,
+                top: 120,
+                right: -300,
+                bottom: 320,
+            };
+            let cases = [
+                (POINT { x: -700, y: 120 }, AdjustGrip::NorthWest),
+                (POINT { x: -300, y: 120 }, AdjustGrip::NorthEast),
+                (POINT { x: -700, y: 320 }, AdjustGrip::SouthWest),
+                (POINT { x: -300, y: 320 }, AdjustGrip::SouthEast),
+                (POINT { x: -500, y: 120 }, AdjustGrip::North),
+                (POINT { x: -500, y: 320 }, AdjustGrip::South),
+                (POINT { x: -700, y: 220 }, AdjustGrip::West),
+                (POINT { x: -300, y: 220 }, AdjustGrip::East),
+                (POINT { x: -500, y: 220 }, AdjustGrip::Move),
+            ];
+            for (point, grip) in cases {
+                assert_eq!(adjust_grip_at(rect, point, dpi), Some(grip), "dpi {dpi}");
+            }
+            // Just outside the handle band is never a grip.
+            assert_eq!(adjust_grip_at(rect, POINT { x: -900, y: 220 }, dpi), None);
+            assert_eq!(adjust_grip_at(rect, POINT { x: -500, y: 400 }, dpi), None);
+        }
+        // A rectangle smaller than two handles still resolves to a corner.
+        let tiny = RECT {
+            left: 0,
+            top: 0,
+            right: 3,
+            bottom: 3,
+        };
+        assert_eq!(
+            adjust_grip_at(tiny, POINT { x: 0, y: 0 }, 192),
+            Some(AdjustGrip::NorthWest)
+        );
+        assert_eq!(
+            adjust_grip_at(tiny, POINT { x: 2, y: 2 }, 192),
+            Some(AdjustGrip::SouthEast)
+        );
+    }
+
+    #[test]
+    fn adjust_bar_sits_beside_the_selection_and_never_leaves_the_client() {
+        let bounds = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let rect = RECT {
+            left: 100,
+            top: 100,
+            right: 700,
+            bottom: 500,
+        };
+        for dpi in [96, 144, 192] {
+            let bar = adjust_bar_layout(rect, bounds, dpi);
+            assert!(bar.confirm.top >= rect.bottom, "prefers below the selection");
+            assert!(bar.confirm.left >= 0 && bar.cancel.right <= bounds.right);
+            assert!(bar.hint.top >= 0 && bar.hint.bottom <= bar.confirm.top);
+            assert!(bar.confirm.right <= bar.cancel.left);
+        }
+        // Near the bottom edge the block flips above and is clamped horizontally.
+        let bottom = RECT {
+            left: 1900,
+            top: 900,
+            right: 1920,
+            bottom: 1070,
+        };
+        let bar = adjust_bar_layout(bottom, bounds, 144);
+        assert!(bar.confirm.bottom <= bottom.top);
+        assert!(bar.confirm.left >= bounds.left);
+        assert!(bar.cancel.right <= bounds.right);
+        assert!(bar.confirm.top >= bounds.top);
+    }
+
+    #[test]
+    fn frozen_readjust_uses_the_snapshot_and_refuses_modified_images() {
+        let snapshot = Image {
+            width: 4,
+            height: 3,
+            rgb: (0u8..36).collect(),
+        };
+        let origin = POINT { x: -6, y: -5 };
+        let bounds = snapshot_bounds(origin, 4, 3);
+        assert_eq!(
+            bounds,
+            RECT {
+                left: -6,
+                top: -5,
+                right: -2,
+                bottom: -2
+            }
+        );
+        // Anything dragged outside is clamped before cropping.
+        let clamped = clamp_rect(
+            RECT {
+                left: -20,
+                top: -20,
+                right: 20,
+                bottom: 20,
+            },
+            bounds,
+            2,
+        );
+        assert_eq!(clamped, bounds);
+        let (width, height, rgb) = crop_from_snapshot(&snapshot, origin, clamped).unwrap();
+        assert_eq!((width, height), (4, 3));
+        assert_eq!(rgb, snapshot.rgb, "the frozen pixels are reused unchanged");
+
+        let selection = RECT {
+            left: -5,
+            top: -4,
+            right: -3,
+            bottom: -2,
+        };
+        assert!(adjust_allowed(true, true, (2, 2), selection));
+        assert_eq!(
+            crop_from_snapshot(&snapshot, origin, selection).unwrap().0,
+            2
+        );
+        // An annotated, imported or stitched image is never re-cropped over.
+        assert!(!adjust_allowed(false, true, (2, 2), selection));
+        assert!(!adjust_allowed(true, false, (2, 2), selection));
+        assert!(!adjust_allowed(true, true, (3, 2), selection));
+        assert!(!adjust_allowed(
+            true,
+            true,
+            (2, 2),
+            RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 40
+            }
+        ));
+    }
+
+    #[test]
+    fn pin_ctrl_wheel_nudges_opacity_while_plain_wheel_keeps_zooming() {
+        assert_eq!(pin_opacity(255, -1000), PIN_MIN_ALPHA);
+        assert_eq!(pin_opacity(PIN_MIN_ALPHA, -1), PIN_MIN_ALPHA);
+        assert_eq!(pin_opacity(128, 1000), 255);
+        assert_eq!(pin_opacity(255, -12), 243);
+        assert!(PIN_MIN_ALPHA >= 32, "the floor must stay visible");
+
+        assert_eq!(pin_opacity_text(255), "不透明度 100%（Ctrl+滚轮）");
+        assert_eq!(pin_opacity_text(PIN_MIN_ALPHA), "不透明度 25%（Ctrl+滚轮）");
+
+        match pin_wheel_action(0, 120, 200) {
+            Some(PinWheel::Zoom(factor)) => assert!((factor - 1.1).abs() < 1e-12),
+            other => panic!("plain wheel must zoom, got {other:?}"),
+        }
+        match pin_wheel_action(0, -120, 200) {
+            Some(PinWheel::Zoom(factor)) => assert!((factor - 1.1f64.powf(-1.0)).abs() < 1e-12),
+            other => panic!("plain wheel must zoom, got {other:?}"),
+        }
+        assert_eq!(
+            pin_wheel_action(MK_CONTROL_KEY, 120, 200),
+            Some(PinWheel::Opacity(212))
+        );
+        assert_eq!(
+            pin_wheel_action(MK_CONTROL_KEY, -120, 200),
+            Some(PinWheel::Opacity(188))
+        );
+        assert_eq!(pin_wheel_action(MK_CONTROL_KEY, 0, 200), None);
+        for delta in [-2400, 2400] {
+            let value = match pin_wheel_action(MK_CONTROL_KEY, delta, 255).unwrap() {
+                PinWheel::Opacity(value) => value,
+                other => panic!("ctrl wheel must change opacity, got {other:?}"),
+            };
+            assert!((PIN_MIN_ALPHA..=255).contains(&value));
+        }
+
+        let shown = Instant::now();
+        assert!(pin_notice_active(shown, shown));
+        assert!(pin_notice_active(shown, shown + Duration::from_millis(500)));
+        assert!(!pin_notice_active(shown, shown + PIN_NOTICE));
+    }
+
+    fn autosave_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(format!("wubi-ai-autosave-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn autosave_names_are_stamped_and_numbered_without_overwriting() {
+        let time = SYSTEMTIME {
+            wYear: 2026,
+            wMonth: 12,
+            wDay: 17,
+            wHour: 17,
+            wMinute: 33,
+            wSecond: 4,
+            ..Default::default()
+        };
+        assert_eq!(autosave_stamp(&time), "20261217_173304");
+        assert_eq!(
+            autosave_file_name("20261217_173304", 1),
+            "牧龙截图_20261217_173304.png"
+        );
+        assert_eq!(
+            autosave_file_name("20261217_173304", 2),
+            "牧龙截图_20261217_173304_2.png"
+        );
+    }
+
+    #[test]
+    fn autosave_is_opt_in_and_never_accepts_imported_pixels() {
+        let configured = Some(PathBuf::from(r"D:\shots"));
+        assert_eq!(
+            autosave_target(ImageOrigin::Imported, configured.clone()),
+            None,
+            "a dropped or clipboard image must never be written"
+        );
+        assert_eq!(
+            autosave_target(ImageOrigin::Screen, None),
+            None,
+            "the setting defaults to off"
+        );
+        assert_eq!(
+            autosave_target(ImageOrigin::Screen, configured.clone()),
+            configured
+        );
+        // Provenance outlives `from_screen`: annotation/stitching clears the
+        // latter but must still be eligible after an explicit copy.
+        assert_ne!(ImageOrigin::Screen, ImageOrigin::Imported);
+    }
+
+    #[test]
+    fn autosave_writes_the_final_png_and_never_replaces_an_existing_file() {
+        let dir = autosave_test_dir("write");
+        let image = Image {
+            width: 2,
+            height: 1,
+            rgb: vec![255, 0, 0, 0, 255, 0],
+        };
+        assert!(validate_autosave_dir(&dir).is_ok());
+        let expected = crate::screen_png::encode_rgb(2, 1, &image.rgb).unwrap();
+        let first = autosave_png(&image, &dir).unwrap();
+        assert_eq!(std::fs::read(&first).unwrap(), expected);
+        assert!(first
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(".png"));
+
+        let sentinel = dir.join("牧龙截图_20200101_010101.png");
+        std::fs::write(&sentinel, b"sentinel").unwrap();
+        let second = write_autosave_png(&dir, "20200101_010101", b"new").unwrap();
+        assert_eq!(
+            second.file_name().unwrap().to_string_lossy(),
+            "牧龙截图_20200101_010101_2.png"
+        );
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"sentinel");
+        assert_eq!(std::fs::read(&second).unwrap(), b"new");
+        let third = write_autosave_png(&dir, "20200101_010101", b"third").unwrap();
+        assert_eq!(
+            third.file_name().unwrap().to_string_lossy(),
+            "牧龙截图_20200101_010101_3.png"
+        );
+
+        let again = autosave_png(&image, &dir).unwrap();
+        assert_ne!(again, first, "a second copy must use a fresh file");
+        assert_eq!(std::fs::read(&again).unwrap(), expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn autosave_directory_must_exist_locally_and_be_a_folder() {
+        let dir = autosave_test_dir("validation");
+        assert!(validate_autosave_dir(&dir).is_ok());
+        for network in [r"\\server\share", r"//server/share", r"\\?\UNC\server\share"] {
+            let error = validate_autosave_dir(Path::new(network)).unwrap_err();
+            assert!(error.contains("网络"), "{network}: {error}");
+        }
+        let missing = dir.join("missing");
+        assert!(validate_autosave_dir(&missing).is_err());
+        let file = dir.join("not-a-folder.png");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(validate_autosave_dir(&file).is_err());
+        assert!(validate_autosave_dir(Path::new("")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

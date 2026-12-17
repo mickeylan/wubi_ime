@@ -11,6 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use wubi_ime_core::{EnterAction, Session, Settings};
+use wubi_lex::mldict::{Dictionary, Metadata, FORMAT_MAJOR, FORMAT_MINOR};
 use wubi_lex::Lexicon;
 
 const DEFAULT_NEW: &str = r"C:\Windows\InputMethod\CHS\ChsWubiNew.lex";
@@ -34,6 +35,13 @@ fn usage() -> &'static str {
   wubi dump <bucket> [--yaml PATH | --lex PATH] [--limit N]
   wubi sim <step>... [--yaml PATH | --lex PATH] [--max-candidates N] [--no-auto-finalize] [--enter raw|top]
   wubi import-lex <file.lex> [--out FILE]
+  wubi mldict build <input.tsv> --out <file.mldict> --source NAME --license NAME
+                    [--license-version VER] [--source-url URL] [--generated TEXT] [--language TAG]
+  wubi mldict verify <file.mldict>
+  wubi mldict query <file.mldict> <chinese>
+  wubi mldict export <file.mldict> [--out PATH]
+
+  mldict build/export never overwrite an existing output file.
 
   yaml table: `code: word1 word2 ...` or `code: [word1, word2]` or a block list of `- word`
               lines; candidate order = priority (first = default); code letters a-y, 1-4 long.
@@ -46,6 +54,9 @@ fn run(args: &[String]) -> Result<(), String> {
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         println!("{}", usage());
         return Ok(());
+    }
+    if args[0] == "mldict" {
+        return run_mldict(&args[1..]);
     }
     let cmd = args[0].as_str();
     let mut table_path: Option<PathBuf> = None;
@@ -250,6 +261,243 @@ fn run(args: &[String]) -> Result<(), String> {
         other => return Err(format!("unknown command: {other}\n{}", usage())),
     }
     Ok(())
+}
+
+fn mldict_usage() -> &'static str {
+    "usage:
+  wubi mldict build <input.tsv> --out <file.mldict> --source NAME --license NAME
+                    [--license-version VER] [--source-url URL] [--generated TEXT] [--language TAG]
+  wubi mldict verify <file.mldict>
+  wubi mldict query <file.mldict> <chinese>
+  wubi mldict export <file.mldict> [--out PATH]
+
+  TSV header: zh<TAB>en<TAB>pos<TAB>pinyin<TAB>wubi<TAB>frequency<TAB>ipa<TAB>example
+  One row is one sense; rows with the same zh keep their order. Optional fields may be empty.
+  build/export use create-new and refuse to overwrite an existing file."
+}
+
+fn run_mldict(args: &[String]) -> Result<(), String> {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        println!("{}", mldict_usage());
+        return Ok(());
+    }
+    match args[0].as_str() {
+        "build" => mldict_build(&args[1..]),
+        "verify" => mldict_verify(&args[1..]),
+        "query" => mldict_query(&args[1..]),
+        "export" => mldict_export(&args[1..]),
+        other => Err(format!("unknown mldict command: {other}\n{}", mldict_usage())),
+    }
+}
+
+fn mldict_build(args: &[String]) -> Result<(), String> {
+    let mut input: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut source: Option<String> = None;
+    let mut source_url: Option<String> = None;
+    let mut license: Option<String> = None;
+    let mut license_version: Option<String> = None;
+    let mut generated: Option<String> = None;
+    let mut language: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                i += 1;
+                out = Some(PathBuf::from(need(args, i, "--out")?));
+            }
+            "--source" => {
+                i += 1;
+                source = Some(need(args, i, "--source")?.to_string());
+            }
+            "--source-url" => {
+                i += 1;
+                source_url = Some(need(args, i, "--source-url")?.to_string());
+            }
+            "--license" => {
+                i += 1;
+                license = Some(need(args, i, "--license")?.to_string());
+            }
+            "--license-version" => {
+                i += 1;
+                license_version = Some(need(args, i, "--license-version")?.to_string());
+            }
+            "--generated" => {
+                i += 1;
+                generated = Some(need(args, i, "--generated")?.to_string());
+            }
+            "--language" => {
+                i += 1;
+                language = Some(need(args, i, "--language")?.to_string());
+            }
+            "-h" | "--help" => {
+                println!("{}", mldict_usage());
+                return Ok(());
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown mldict build option: {other}"));
+            }
+            other => {
+                if input.is_some() {
+                    return Err("mldict build accepts one TSV input".to_string());
+                }
+                input = Some(PathBuf::from(other));
+            }
+        }
+        i += 1;
+    }
+    let input = input.ok_or_else(|| "mldict build requires <input.tsv>".to_string())?;
+    let out = out.ok_or_else(|| "mldict build requires --out <file.mldict>".to_string())?;
+    let source = source.ok_or_else(|| "mldict build requires --source NAME".to_string())?;
+    let license = license.ok_or_else(|| "mldict build requires --license NAME".to_string())?;
+    let mut metadata = Metadata::new(
+        source,
+        license,
+        license_version.unwrap_or_else(|| "unspecified".to_string()),
+    );
+    metadata.source_url = source_url;
+    metadata.generated = generated;
+    if let Some(language) = language {
+        metadata.language = language;
+    }
+    let dictionary = Dictionary::from_tsv_file(&input, metadata)
+        .map_err(|error| format!("{}: {error}", input.display()))?;
+    dictionary
+        .write_new(&out)
+        .map_err(|error| format!("{}: {error}", out.display()))?;
+    println!(
+        "wrote {}: {} entries, {} senses",
+        out.display(),
+        dictionary.entry_count(),
+        dictionary.sense_count()
+    );
+    Ok(())
+}
+
+fn mldict_verify(args: &[String]) -> Result<(), String> {
+    let paths = mldict_paths(args, 1, "mldict verify")?;
+    let path = &paths[0];
+    let dictionary = Dictionary::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let metadata = dictionary.metadata();
+    let coverage = dictionary.coverage();
+    println!("ok: {}", path.display());
+    println!("format_version: {FORMAT_MAJOR}.{FORMAT_MINOR}");
+    println!("entries: {}", dictionary.entry_count());
+    println!("senses: {}", dictionary.sense_count());
+    println!("source: {}", metadata.source);
+    if let Some(url) = &metadata.source_url {
+        println!("source_url: {url}");
+    }
+    println!("license: {} ({})", metadata.license, metadata.license_version);
+    if let Some(generated) = &metadata.generated {
+        println!("generated: {generated}");
+    }
+    println!("language: {}", metadata.language);
+    println!("body_hash: 0x{:016x}", dictionary.body_hash());
+    println!("metadata_hash: 0x{:016x}", dictionary.metadata_hash());
+    println!(
+        "coverage: wubi={} pinyin={} frequency={} pos={} ipa={} examples={}",
+        coverage.with_wubi,
+        coverage.with_pinyin,
+        coverage.with_frequency,
+        coverage.with_pos,
+        coverage.with_ipa,
+        coverage.with_examples
+    );
+    Ok(())
+}
+
+fn mldict_query(args: &[String]) -> Result<(), String> {
+    if args.len() != 2 {
+        return Err("mldict query expects <file.mldict> <chinese>".to_string());
+    }
+    let path = Path::new(&args[0]);
+    let dictionary = Dictionary::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    if let Some(entry) = dictionary.query_exact(&args[1]) {
+        for (index, sense) in entry.senses.iter().enumerate() {
+            let frequency = sense
+                .frequency
+                .map(|value| value.to_string())
+                .unwrap_or_default();
+            println!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                index + 1,
+                entry.zh,
+                sense.en,
+                sense.pos,
+                sense.pinyin,
+                sense.wubi,
+                frequency,
+                sense.ipa,
+                sense.example
+            );
+        }
+    }
+    Ok(())
+}
+
+fn mldict_export(args: &[String]) -> Result<(), String> {
+    let mut input: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                i += 1;
+                out = Some(PathBuf::from(need(args, i, "--out")?));
+            }
+            "-h" | "--help" => {
+                println!("{}", mldict_usage());
+                return Ok(());
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown mldict export option: {other}"));
+            }
+            other => {
+                if input.is_some() {
+                    return Err("mldict export accepts one .mldict input".to_string());
+                }
+                input = Some(PathBuf::from(other));
+            }
+        }
+        i += 1;
+    }
+    let input = input.ok_or_else(|| "mldict export requires <file.mldict>".to_string())?;
+    let dictionary = Dictionary::open(&input)
+        .map_err(|error| format!("{}: {error}", input.display()))?;
+    match out {
+        Some(path) => {
+            dictionary
+                .write_tsv_new(&path)
+                .map_err(|error| format!("{}: {error}", path.display()))?;
+            eprintln!(
+                "wrote {}: {} entries, {} senses",
+                path.display(),
+                dictionary.entry_count(),
+                dictionary.sense_count()
+            );
+        }
+        None => print!("{}", dictionary.to_tsv()),
+    }
+    Ok(())
+}
+
+fn mldict_paths(
+    args: &[String],
+    expected: usize,
+    action: &str,
+) -> Result<Vec<PathBuf>, String> {
+    let mut paths = Vec::new();
+    for arg in args {
+        if arg.starts_with('-') {
+            return Err(format!("{action} does not accept option {arg}"));
+        }
+        paths.push(PathBuf::from(arg));
+    }
+    if paths.len() != expected {
+        return Err(format!("{action} expects {expected} path(s)"));
+    }
+    Ok(paths)
 }
 
 #[derive(Default)]

@@ -18,11 +18,11 @@ mod user_tables;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Component, PathBuf, Prefix};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use theme::ThemeMode;
-use windows::core::{w, HSTRING, PCWSTR};
+use windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     DrawTextW, GetDC, GetDeviceCaps, GetMonitorInfoW, GetSysColorBrush, InvalidateRect,
@@ -30,6 +30,8 @@ use windows::Win32::Graphics::Gdi::{
     DT_CALCRECT, DT_NOPREFIX, DT_WORDBREAK, HDC, HFONT, LOGPIXELSY, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, OPAQUE, TRANSPARENT,
 };
+use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD, REG_SZ,
@@ -49,7 +51,10 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_SHIFT, VK_TAB,
 };
-use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::UI::Shell::{
+    DefSubclassProc, SetWindowSubclass, BROWSEINFOW, BIF_NEWDIALOGSTYLE,
+    BIF_RETURNONLYFSDIRS, SHBrowseForFolderW, SHGetPathFromIDListW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRect, CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetAncestor,
     GetClassNameW, GetClientRect, GetDlgCtrlID, GetDlgItem, GetMessageW, GetScrollInfo,
@@ -115,6 +120,13 @@ const ID_SCREEN_OCR: i32 = 142;
 const ID_SCREEN_TRANSLATE: i32 = 143;
 const ID_SCREEN_TABLE: i32 = 144;
 const ID_SCREEN_HOTKEY: i32 = 145;
+const ID_SCREEN_AUTOSAVE: i32 = 215;
+const ID_SCREEN_AUTOSAVE_DIR: i32 = 216;
+const ID_SCREEN_AUTOSAVE_BROWSE: i32 = 217;
+const ID_SCREEN_AUTOSAVE_STATE: i32 = 218;
+const SCREENSHOT_AUTOSAVE: &str = "ScreenshotAutosave";
+const SCREENSHOT_AUTOSAVE_DIR: &str = "ScreenshotAutosaveDir";
+const DRIVE_REMOTE: u32 = 4;
 const ID_AI_VISION_PROJECTOR: i32 = 146;
 const ID_AI_VISION_PROJECTOR_BROWSE: i32 = 147;
 const ID_ENGLISH_ENABLE: i32 = 148;
@@ -2202,6 +2214,39 @@ fn build_at_scale(hwnd: HWND, scale: f32) -> i32 {
     ui.hotkey(ID_SCREEN_HOTKEY, "全局截图快捷键");
     ui.label("默认 Ctrl+Shift+F2；支持 F1–F24。修改后重启常驻服务生效。");
     ui.label("旧版默认 Alt+A 会自动迁移；自定义组合保留。注册失败不抢占，仍可用托盘“统一截图”。");
+    ui.check(ID_SCREEN_AUTOSAVE, "复制图片成功后自动保存 PNG（默认关闭）");
+    ui.control(
+        w!("STATIC"),
+        "保存目录",
+        WINDOW_STYLE(0),
+        0,
+        (INNER_X, ui.y + 4, 80, 22),
+        ui.fonts.body,
+    );
+    ui.control(
+        w!("EDIT"),
+        "",
+        WINDOW_STYLE(ES_AUTOHSCROLL as u32) | WS_BORDER | WS_TABSTOP,
+        ID_SCREEN_AUTOSAVE_DIR,
+        (INNER_X + 80, ui.y, INNER_WIDTH - 80 - 90, 28),
+        ui.fonts.body,
+    );
+    ui.button(
+        ID_SCREEN_AUTOSAVE_BROWSE,
+        "浏览…",
+        (INNER_X + INNER_WIDTH - 80, ui.y, 80, 28),
+    );
+    ui.y += 34;
+    ui.control(
+        w!("STATIC"),
+        "",
+        WINDOW_STYLE(0),
+        ID_SCREEN_AUTOSAVE_STATE,
+        (INNER_X, ui.y, INNER_WIDTH, 22),
+        ui.fonts.small,
+    );
+    ui.y += 26;
+    ui.label("仅在“复制图片”成功后保存最终图片（含标注/拼接）；框选、取消、拖入或剪贴板图片、仅识字都不会写盘。目录必须是本机已存在的文件夹。");
     for (label, edit_id, browse_id) in [
         ("识字模型", ID_AI_OCR_MODEL, ID_AI_OCR_MODEL_BROWSE),
         (
@@ -2294,6 +2339,18 @@ fn build_at_scale(hwnd: HWND, scale: f32) -> i32 {
         let _ = SetWindowTextW(
             item(hwnd, ID_AI_VISION_PROJECTOR),
             &HSTRING::from(read_string(AI_VISION_PROJECTOR_PATH).unwrap_or_default()),
+        );
+        let autosave_dir = read_string(SCREENSHOT_AUTOSAVE_DIR).unwrap_or_default();
+        let autosave_on = read_dword(SCREENSHOT_AUTOSAVE) == Some(1);
+        set_checked(hwnd, ID_SCREEN_AUTOSAVE, autosave_on);
+        let _ = SetWindowTextW(
+            item(hwnd, ID_SCREEN_AUTOSAVE_DIR),
+            &HSTRING::from(&autosave_dir),
+        );
+        set_text(
+            hwnd,
+            ID_SCREEN_AUTOSAVE_STATE,
+            &autosave_state_text(autosave_on, &autosave_dir),
         );
     }
     let content = ui
@@ -2744,6 +2801,128 @@ fn launch_screen(hwnd: HWND, mode: &str) {
     }
 }
 
+/// The autosave folder must already exist and be on a local drive. The
+/// screenshot process repeats this check before every write.
+fn local_folder(text: &str) -> Result<PathBuf, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("请选择本机已存在的文件夹".into());
+    }
+    if text.starts_with(r"\\") || text.starts_with("//") || text.contains("://") {
+        return Err("不支持网络路径".into());
+    }
+    let path = PathBuf::from(text);
+    if !path.is_dir() {
+        return Err("文件夹不存在或不是文件夹".into());
+    }
+    if let Some(Component::Prefix(prefix)) = path.components().next() {
+        if let Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) = prefix.kind() {
+            let root = format!("{}:\\", letter as char);
+            let wide: Vec<u16> = root.encode_utf16().chain(Some(0)).collect();
+            if unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) } == DRIVE_REMOTE {
+                return Err("不支持网络驱动器上的文件夹".into());
+            }
+        }
+    }
+    Ok(path)
+}
+
+fn autosave_state_text(enabled: bool, dir: &str) -> String {
+    if !enabled {
+        return "自动保存已关闭：截图只留在内存和剪贴板。".into();
+    }
+    match local_folder(dir) {
+        Ok(path) => format!("已开启：复制成功后保存到 {}", path.display()),
+        Err(error) => format!("已开启，但目录不可用：{error}；复制时会提示且不会写盘。"),
+    }
+}
+
+fn update_autosave_state(hwnd: HWND) {
+    let enabled = checked(hwnd, ID_SCREEN_AUTOSAVE);
+    let dir = ui::window_text(item(hwnd, ID_SCREEN_AUTOSAVE_DIR));
+    set_text(
+        hwnd,
+        ID_SCREEN_AUTOSAVE_STATE,
+        &autosave_state_text(enabled, &dir),
+    );
+}
+
+fn autosave_enabled_changed(hwnd: HWND) {
+    let enabled = checked(hwnd, ID_SCREEN_AUTOSAVE);
+    if !save_dword(SCREENSHOT_AUTOSAVE, u32::from(enabled)) {
+        unsafe {
+            MessageBoxW(
+                Some(hwnd),
+                &HSTRING::from("无法保存自动保存开关。"),
+                &HSTRING::from(TITLE),
+                MB_OK | MB_ICONWARNING,
+            );
+        }
+    }
+    update_autosave_state(hwnd);
+}
+
+fn autosave_dir_changed(hwnd: HWND) {
+    let dir = ui::window_text(item(hwnd, ID_SCREEN_AUTOSAVE_DIR));
+    // Store the typed value even when it is not usable yet, so the warning and
+    // the actual save attempt agree. The screenshot side refuses network paths.
+    if dir.trim().is_empty() {
+        let _ = delete_registry_value(SCREENSHOT_AUTOSAVE_DIR);
+    } else {
+        let _ = save_string(SCREENSHOT_AUTOSAVE_DIR, dir.trim());
+    }
+    update_autosave_state(hwnd);
+}
+
+fn choose_autosave_dir(hwnd: HWND) {
+    let mut display = [0u16; 260];
+    let title: Vec<u16> = "选择自动保存截图的文件夹\0".encode_utf16().collect();
+    let info = BROWSEINFOW {
+        hwndOwner: hwnd,
+        pszDisplayName: PWSTR(display.as_mut_ptr()),
+        lpszTitle: PCWSTR(title.as_ptr()),
+        ulFlags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
+        ..Default::default()
+    };
+    let pidl = unsafe { SHBrowseForFolderW(&info) };
+    if pidl.is_null() {
+        return;
+    }
+    let mut buffer = [0u16; 260];
+    let ok = unsafe { SHGetPathFromIDListW(pidl, &mut buffer) }.as_bool();
+    unsafe { CoTaskMemFree(Some(pidl as *const c_void)) };
+    if !ok {
+        return;
+    }
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    let text = String::from_utf16_lossy(&buffer[..len]);
+    let path = match local_folder(&text) {
+        Ok(path) => path,
+        Err(error) => {
+            unsafe {
+                MessageBoxW(
+                    Some(hwnd),
+                    &HSTRING::from(format!("不能使用该文件夹：{error}")),
+                    &HSTRING::from(TITLE),
+                    MB_OK | MB_ICONWARNING,
+                );
+            }
+            return;
+        }
+    };
+    let text = path.to_string_lossy().to_string();
+    unsafe {
+        let _ = SetWindowTextW(
+            item(hwnd, ID_SCREEN_AUTOSAVE_DIR),
+            &HSTRING::from(&text),
+        );
+    }
+    let _ = save_string(SCREENSHOT_AUTOSAVE_DIR, &text);
+    set_checked(hwnd, ID_SCREEN_AUTOSAVE, true);
+    let _ = save_dword(SCREENSHOT_AUTOSAVE, 1);
+    update_autosave_state(hwnd);
+}
+
 fn choose_general_model(hwnd: HWND) {
     let mut buffer = [0u16; 32768];
     if let Some(current) = read_string(AI_GENERAL_MODEL_PATH) {
@@ -2975,6 +3154,18 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
         launch_screen(hwnd, mode);
         return;
     }
+    if code == BN_CLICKED && id == ID_SCREEN_AUTOSAVE {
+        autosave_enabled_changed(hwnd);
+        return;
+    }
+    if code == BN_CLICKED && id == ID_SCREEN_AUTOSAVE_BROWSE {
+        choose_autosave_dir(hwnd);
+        return;
+    }
+    if code == EN_CHANGE && id == ID_SCREEN_AUTOSAVE_DIR {
+        autosave_dir_changed(hwnd);
+        return;
+    }
     if code == BN_CLICKED && id == ID_AI_COMMANDS {
         command_editor::open(hwnd);
         return;
@@ -3098,6 +3289,15 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
                     return None;
                 }
                 *config = Config::default();
+                let _ = delete_registry_value(SCREENSHOT_AUTOSAVE);
+                let _ = delete_registry_value(SCREENSHOT_AUTOSAVE_DIR);
+                set_checked(hwnd, ID_SCREEN_AUTOSAVE, false);
+                unsafe {
+                    let _ = SetWindowTextW(
+                        item(hwnd, ID_SCREEN_AUTOSAVE_DIR),
+                        &HSTRING::from(""),
+                    );
+                }
             }
             _ => return None,
         }
@@ -3106,6 +3306,7 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
     if let Some(config) = changed {
         if id == ID_RESTORE {
             show_config(hwnd, &config);
+            update_autosave_state(hwnd);
         }
         if id == ID_AI_ENABLE {
             ensure_ai_running(config.ai_enabled);
@@ -3562,6 +3763,25 @@ fn ai_management_center_has_status_rows_operations_and_idle_choice() {
     assert_eq!(idle_index(600), 5);
     assert_eq!(idle_index(15), 2, "an unknown value shows the 60 s default");
     close_test_window(hwnd, name, module);
+}
+
+#[test]
+fn autosave_folder_accepts_only_existing_local_directories() {
+    let exe = std::env::current_exe().unwrap();
+    let dir = exe.parent().unwrap();
+    assert!(local_folder(&dir.to_string_lossy()).is_ok());
+    for bad in [r"\\server\share", r"//server/share", r"\\?\UNC\server\share"] {
+        let error = local_folder(bad).unwrap_err();
+        assert!(error.contains("网络"), "{bad}: {error}");
+    }
+    assert!(local_folder("").is_err());
+    assert!(local_folder(&dir.join("missing-folder").to_string_lossy()).is_err());
+    assert!(
+        local_folder(&exe.to_string_lossy()).is_err(),
+        "a file is not a save directory"
+    );
+    assert!(autosave_state_text(false, "").contains("已关闭"));
+    assert!(autosave_state_text(true, &dir.to_string_lossy()).contains("已开启"));
 }
 
 #[test]
