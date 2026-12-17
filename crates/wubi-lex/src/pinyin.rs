@@ -23,7 +23,7 @@
 //! bytes is not established, so candidates are ranked by their file order.
 
 use crate::format::LexError;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
@@ -79,7 +79,9 @@ pub struct PinyinMatch<'a> {
 /// This avoids generating 2^N mixed spellings for an N-syllable word.
 #[derive(Default)]
 struct PinyinNode {
-    children: BTreeMap<String, usize>,
+    /// Sorted by syllable; most nodes have very few children, so a compact
+    /// sorted vector avoids a heap-allocated B-tree node per trie node.
+    children: Vec<(String, usize)>,
     entries: Vec<u32>,
 }
 
@@ -206,15 +208,18 @@ impl PinyinLexicon {
             // Unknown fixture boundaries retain full-pinyin prefix lookup only.
             if !initials.is_empty() {
                 let mut node = 0;
-                for syllable in syllables {
-                    node = match self.index[node].children.get(*syllable) {
-                        Some(&child) => child,
-                        None => {
+                for &syllable in syllables {
+                    let position = self.index[node]
+                        .children
+                        .binary_search_by(|(name, _)| name.as_str().cmp(syllable));
+                    node = match position {
+                        Ok(position) => self.index[node].children[position].1,
+                        Err(position) => {
                             let child = self.index.len();
                             self.index.push(PinyinNode::default());
                             self.index[node]
                                 .children
-                                .insert(syllable.to_string(), child);
+                                .insert(position, (syllable.to_string(), child));
                             child
                         }
                     };
@@ -255,15 +260,23 @@ impl PinyinLexicon {
             }
             previous = Some(idx);
         }
-        let by_rank: HashMap<_, _> = self
+        // Ranks are sparse only when malformed/oversized records were skipped;
+        // a direct rank-indexed table is much smaller and faster than hashing
+        // every rank while sorting the trie.
+        let max_rank = self
             .entries
             .iter()
-            .enumerate()
-            .map(|(i, entry)| (entry.rank, i as u32))
-            .collect();
+            .map(|entry| entry.rank as usize + 1)
+            .max()
+            .unwrap_or(0);
+        let mut by_rank = vec![u32::MAX; max_rank];
+        for (i, entry) in self.entries.iter().enumerate() {
+            by_rank[entry.rank as usize] = i as u32;
+        }
         for node in &mut self.index {
             for entry in &mut node.entries {
-                *entry = by_rank[entry];
+                let rank = *entry as usize;
+                *entry = by_rank[rank];
             }
         }
     }
@@ -443,12 +456,14 @@ impl PinyinLexicon {
             let remaining = &input[offset..];
             let first = &remaining[..1];
             // Only edges with this initial are examined, never the word list.
-            for (syllable, &child) in self.index[node]
-                .children
-                .iter()
-                .skip_while(|(syllable, _)| syllable.as_str() < first)
-                .take_while(|(syllable, _)| syllable.starts_with(first))
-            {
+            let children = &self.index[node].children;
+            let start = children.partition_point(|(syllable, _)| syllable.as_str() < first);
+            for entry in &children[start..] {
+                let syllable = entry.0.as_str();
+                let child = entry.1;
+                if !syllable.starts_with(first) {
+                    break;
+                }
                 pending.push((child, offset + 1));
                 if syllable.len() > 1 && remaining.starts_with(syllable) {
                     pending.push((child, offset + syllable.len()));
@@ -504,8 +519,8 @@ impl PinyinLexicon {
             pending.extend(
                 self.index[node]
                     .children
-                    .values()
-                    .map(|&child| (child, false)),
+                    .iter()
+                    .map(|entry| (entry.1, false)),
             );
         }
         for i in self.legacy_prefix(input) {

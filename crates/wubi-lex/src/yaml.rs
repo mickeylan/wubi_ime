@@ -24,7 +24,7 @@
 //! entries get larger internal weights, so earlier lines win).
 
 use crate::format::{Entry, LexError, Lexicon, BUCKET_COUNT};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 fn line_err(line: usize, reason: impl Into<String>) -> LexError {
@@ -45,7 +45,9 @@ impl Lexicon {
     pub fn from_yaml(text: &str) -> Result<Self, LexError> {
         let mut raw: Vec<u8> = Vec::new();
         let mut bucket_entries: Vec<Vec<Entry>> = vec![Vec::new(); BUCKET_COUNT];
-        let mut seen_codes: HashSet<String> = HashSet::new();
+        // Every valid code has 1-4 letters a-y: 25 + 625 + 15,625 + 390,625
+        // possibilities. A fixed bitset avoids per-code strings and hashing.
+        let mut seen_codes = vec![0u64; (SEEN_CODE_COUNT + 63) / 64];
         let mut weight_counter: u32 = 0;
         let mut pending: Option<Pending> = None;
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -87,7 +89,10 @@ impl Lexicon {
                 if state.count == 0 {
                     return Err(line_err(
                         line_no.saturating_sub(1),
-                        format!("code '{}' has no candidates", state.code_str),
+                        format!(
+                            "code '{}' has no candidates",
+                            code_text(&state.code, state.code_len)
+                        ),
                     ));
                 }
             }
@@ -95,18 +100,14 @@ impl Lexicon {
                 .ok_or_else(|| line_err(line_no, "expected 'code: word ...'"))?;
             let key = trimmed[..colon].trim();
             let value = trimmed[colon + 1..].trim();
-            let (code_bytes, code_str) = validate_code(key, line_no)?;
-            if !seen_codes.insert(code_str.clone()) {
-                return Err(line_err(line_no, format!("duplicate code '{code_str}'")));
+            let (code, code_len) = validate_code(key, line_no)?;
+            if !mark_code(&mut seen_codes, &code[..code_len as usize]) {
+                return Err(line_err(line_no, format!("duplicate code '{key}'")));
             }
-            let mut code = [0u8; 4];
-            code[..code_bytes.len()].copy_from_slice(&code_bytes);
-            let code_len = code_bytes.len() as u8;
             if value.is_empty() {
                 pending = Some(Pending {
                     code,
                     code_len,
-                    code_str,
                     count: 0,
                 });
                 continue;
@@ -131,7 +132,10 @@ impl Lexicon {
             if state.count == 0 {
                 return Err(line_err(
                     text.lines().count().max(1),
-                    format!("code '{}' has no candidates", state.code_str),
+                    format!(
+                        "code '{}' has no candidates",
+                        code_text(&state.code, state.code_len)
+                    ),
                 ));
             }
         }
@@ -191,7 +195,6 @@ impl Lexicon {
 struct Pending {
     code: [u8; 4],
     code_len: u8,
-    code_str: String,
     count: usize,
 }
 
@@ -203,9 +206,10 @@ fn push_word(
     word: &str,
     weight: u32,
 ) {
-    let units: Vec<u16> = word.encode_utf16().collect();
+    let word_len = word.encode_utf16().count();
     let word_off = raw.len() as u32;
-    for unit in &units {
+    raw.reserve(word_len * 2);
+    for unit in word.encode_utf16() {
         raw.extend_from_slice(&unit.to_le_bytes());
     }
     let bucket = (code[0] - b'a') as usize;
@@ -214,11 +218,40 @@ fn push_word(
         code: *code,
         code_len,
         weight,
-        word_len: units.len() as u16,
+        word_len: word_len as u16,
     });
 }
 
-fn validate_code(key: &str, line_no: usize) -> Result<(Vec<u8>, String), LexError> {
+const SEEN_CODE_COUNT: usize = 25 + 625 + 15_625 + 390_625;
+
+fn mark_code(seen: &mut [u64], code: &[u8]) -> bool {
+    let mut index = match code.len() {
+        1 => 0,
+        2 => 25,
+        3 => 25 + 625,
+        4 => 25 + 625 + 15_625,
+        _ => return false,
+    };
+    let mut factor = 1usize;
+    for &byte in code {
+        if !(b'a'..=b'y').contains(&byte) {
+            return false;
+        }
+        index += (byte - b'a') as usize * factor;
+        factor *= 25;
+    }
+    let word = &mut seen[index / 64];
+    let mask = 1u64 << (index % 64);
+    let fresh = *word & mask == 0;
+    *word |= mask;
+    fresh
+}
+
+fn code_text(code: &[u8; 4], len: u8) -> &str {
+    std::str::from_utf8(&code[..len as usize]).expect("validated code is ASCII")
+}
+
+fn validate_code(key: &str, line_no: usize) -> Result<([u8; 4], u8), LexError> {
     let key = key.trim();
     if key.starts_with('"') || key.starts_with('\'') {
         return Err(line_err(
@@ -239,7 +272,9 @@ fn validate_code(key: &str, line_no: usize) -> Result<(Vec<u8>, String), LexErro
             format!("code '{key}' must use lowercase letters a-y"),
         ));
     }
-    Ok((bytes.to_vec(), key.to_string()))
+    let mut code = [0u8; 4];
+    code[..bytes.len()].copy_from_slice(bytes);
+    Ok((code, bytes.len() as u8))
 }
 
 /// Remove a trailing `#` comment that is outside quotes. A `#` only starts a
