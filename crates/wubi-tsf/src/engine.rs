@@ -2579,13 +2579,13 @@ mod com_object_tests {
         refresh_window(&mut st);
         let annotations = st.candidate_window.shown_annotations();
         assert_eq!(annotations.len(), items.len());
-        assert_eq!(annotations[0], "n. 电脑");
+        assert_eq!(annotations[0], "/kəmˈpjutɚ/ · n. 电脑");
         assert_eq!(st.candidate_window.shown_items().0, items);
 
         st.bi_gloss_style = GlossStyle::Detailed;
         refresh_window(&mut st);
         let detailed = st.candidate_window.shown_annotations();
-        assert!(detailed[0].starts_with("n. 电脑 · "), "{detailed:?}");
+        assert_eq!(detailed[0], "/kəmˈpjutɚ/ · n. 电脑");
         assert!(detailed[0].contains('/'), "{detailed:?}");
 
         st.bi_gloss_enabled = false;
@@ -2617,7 +2617,11 @@ mod com_object_tests {
         refresh_window(&mut st);
         assert_eq!(
             st.candidate_window.shown_annotations(),
-            ["n. work", "n. computer", "int. hello"]
+            [
+                "n. work · /ˈwɝk/",
+                "n. computer · /kəmˈpjutɚ/",
+                "int. hello · /həˈloʊ/",
+            ]
         );
         assert_eq!(st.candidate_window.shown_items().0, items);
 
@@ -2641,7 +2645,11 @@ mod com_object_tests {
         refresh_window(&mut st);
         assert_eq!(
             st.candidate_window.shown_annotations(),
-            ["n. dictionary work", "n. computer", "int. hello"]
+            [
+                "n. dictionary work",
+                "n. computer · /kəmˈpjutɚ/",
+                "int. hello · /həˈloʊ/",
+            ]
         );
         assert_eq!(
             glossary_translation(&st, "工作", 0).as_deref(),
