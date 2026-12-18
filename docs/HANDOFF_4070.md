@@ -8,28 +8,39 @@
 
 - 分支：`main`
 - 远端：`git@github.com:mickeylan/wubi_ime.git`
-- 已提交基线：`4d1a4a44c3c37b14c144c1e882f943a4c16930ee`（`Show embedded IPA in every bilingual annotation style`，已推送至 `origin/main`）。
-- 当前工作区包含 **1a 每用户词库服务**未提交改动：新增 `crates/wubi-lexd`、TSF 批量服务查询与本地回退、安装/卸载脚本和 [`docs/LEXICON_SERVICE_PLAN.md`](LEXICON_SERVICE_PLAN.md)；尚未提交、推送或重新打包，提交后以 `git log -1` 与 `git status -sb` 为准。`.rscode/` 为未跟踪工具目录，保持忽略、不提交。
+- 当前提交基线：`b8ed15d73d2348ea3cfb0f6cc3bcb26ec9dac072`（`Add per-user lexicon service and migrate bilingual lookups`，已推送至 `origin/main`）。
+- 1a 每用户词库服务包含 `crates/wubi-lexd`、TSF 批量服务查询与本地回退、安装/卸载脚本和 [`docs/LEXICON_SERVICE_PLAN.md`](LEXICON_SERVICE_PLAN.md)。`.rscode/` 已加入 `.gitignore` 保持忽略、不提交。
 - 已验证测试：
 
 ```powershell
 cargo test --workspace --offline -- --test-threads=1
 ```
 
-当前工作区结果：`663 passed, 0 failed, 1 ignored`（新增 `wubi-lexd` 20 项协议/管道/客户端测试；`wubi-tsf` 100；`wubi-ime-core` 60 + 2；`wubi-lex` 130 + 3 + 1；`wubi-settings` 71 单元 + 3 品牌 + 8 安装脚本；`wubi-ai` 210 + 1 忽略；CLI、学习记录测试均通过）。新增 1a 测试覆盖：协议帧往返、坏 magic/版本/截断/非法 UTF-8、帧/字段/数量上限、命名管道 owner 校验、Hello/Ping 不加载词库而 Batch 懒加载、服务端批量数据与内置 `EnglishLexicon` 一致、坏请求不停止服务、版本不匹配错误、客户端缺失服务快速失败/超时/版本不匹配、`ensure_started` 缺失二进制安全返回、TSF 批量注解与本地回退一致及 `.mldict` 覆盖保留。其余既有覆盖：英语嵌入数据、前缀补全、候选标记与双语释义；内置中文→英文精确反查、词频排序、大小写/词性/IPA；英文/中文候选在所有样式显示内置 IPA 与释义、`.mldict` 覆盖、关闭开关隐藏；无 `.mldict` 时 Ctrl/点击译词只提交显示的首词；三层优先级/启停回退、配置与路径往返、冲突来源、管理目标操作隔离、权限/磁盘满/版本/许可证错误引导、个人词典删除备份与冲突保护、复习列表过滤/收藏/手动掌握、应用排除规范化、TSF 排除和非文本控件 IME 约束、选中详情条位置与选中项切换、候选格宽度不随英文变化、占位提示与真实英文槽命中、长 CC-CEDICT 释义省略、展开与窄屏边界及 96/144/192 DPI 测量、后台用户码表发布与坏更新保留旧快照、混输加载失败可重试、联想索引非同步构建、替换过期结果与关闭释放、反查索引空表与 512 条探测/碰撞回归。以上均为离线合成测试，不是真机验收。另执行 `cargo build --release -p wubi-tsf -p wubi-lexd --offline` 成功；`wubi_tsf.dll` 为 6,626,304 字节，`wubi-lexd.exe` 为 6,114,816 字节；`scripts/smoke.ps1 -DllPath target/release/wubi_tsf.dll` 输出 `SMOKE TEST PASSED`（激活检查仍因 `AdviseKeyEventSink` 返回 `0x80070057` 为 SKIP）；实机服务进程冒烟为 `ping=0 alive=True`（仅验证临时启动的 release 服务可握手，未安装/未写注册表）。release 临时基准（程序已删除）测得首次 `EnglishLexicon::builtin()` 约 208 ms，首次内置反查懒构建索引约 71 ms，之后 1,000 次反查约 129 µs。
+当前提交结果：`663 passed, 0 failed, 1 ignored`（新增 `wubi-lexd` 20 项协议/管道/客户端测试；`wubi-tsf` 100；`wubi-ime-core` 60 + 2；`wubi-lex` 130 + 3 + 1；`wubi-settings` 71 单元 + 3 品牌 + 8 安装脚本；`wubi-ai` 210 + 1 忽略；CLI、学习记录测试均通过）。新增 1a 测试覆盖：协议帧往返、坏 magic/版本/截断/非法 UTF-8、帧/字段/数量上限、命名管道 owner 校验、Hello/Ping 不加载词库而 Batch 懒加载、服务端批量数据与内置 `EnglishLexicon` 一致、坏请求不停止服务、版本不匹配错误、客户端缺失服务快速失败/超时/版本不匹配、`ensure_started` 缺失二进制安全返回、TSF 批量注解与本地回退一致及 `.mldict` 覆盖保留。其余既有覆盖：英语嵌入数据、前缀补全、候选标记与双语释义；内置中文→英文精确反查、词频排序、大小写/词性/IPA；英文/中文候选在所有样式显示内置 IPA 与释义、`.mldict` 覆盖、关闭开关隐藏；无 `.mldict` 时 Ctrl/点击译词只提交显示的首词；三层优先级/启停回退、配置与路径往返、冲突来源、管理目标操作隔离、权限/磁盘满/版本/许可证错误引导、个人词典删除备份与冲突保护、复习列表过滤/收藏/手动掌握、应用排除规范化、TSF 排除和非文本控件 IME 约束、选中详情条位置与选中项切换、候选格宽度不随英文变化、占位提示与真实英文槽命中、长 CC-CEDICT 释义省略、展开与窄屏边界及 96/144/192 DPI 测量、后台用户码表发布与坏更新保留旧快照、混输加载失败可重试、联想索引非同步构建、替换过期结果与关闭释放、反查索引空表与 512 条探测/碰撞回归。以上均为离线合成测试，不是真机验收。另执行 `cargo build --release -p wubi-tsf -p wubi-lexd --offline` 成功；`wubi_tsf.dll` 为 6,626,304 字节，`wubi-lexd.exe` 为 6,114,816 字节；`scripts/smoke.ps1 -DllPath target/release/wubi_tsf.dll` 输出 `SMOKE TEST PASSED`（激活检查仍因 `AdviseKeyEventSink` 返回 `0x80070057` 为 SKIP）；release 服务临时冒烟为 `ping=0 alive=True`（该次临时启动未安装/未写注册表）；随后执行 `cargo build --release -p wubi-tsf -p wubi-cli -p wubi-settings -p wubi-ai -p wubi-lexd --offline` 成功，并完成下面的安装包及本机验收。release 临时基准（程序已删除）测得首次 `EnglishLexicon::builtin()` 约 208 ms，首次内置反查懒构建索引约 71 ms，之后 1,000 次反查约 129 µs。
 
-下方安装包来自 1a 之前的基线，**不包含 `wubi-lexd.exe`**；本轮未重新打包安装器（未安装、未写注册表）：
+1a 基础包已重新构建并在本机完成覆盖安装、服务握手/批量查询、按需启动、卸载和重新安装验收：
 
 ```text
 target\nsis\out\mulong-wubi-0.1.0-setup.exe
-5,585,741 字节
-SHA-256: c0c3e45e9e9c2ae303233c2853737c344dd98153163e5af529b71020f3fdf28d
+5,644,667 字节
+SHA-256: 04936b6147b9d759b18a62b4732d572c427e1c8798f24748e443022dedeeec44
+```
+
+GPU 包本轮未重建，仍为 1a 之前基线（不包含 `wubi-lexd.exe` 相关校验；安装到新基础包后需单独重建确认）：
+
+```text
 target\nsis\out\mulong-wubi-gpu-0.1.0-setup.exe
 488,007,444 字节
 SHA-256: 7d099385cbdd604ed64994c5a80aee54bd26f1d61f5cca20e7399dc26af91038
 ```
 
-安装包未签名，且没有真实安装、卸载、覆盖升级或多账号提权验收。
+#### 1a 本机验收记录（2026-12-18，管理员本机）
+
+- 覆盖安装：在已有旧版 0.1.0 安装（`C:\Program Files\WubiIME`）上静默运行新基础包，退出码 0；`wubi-lexd.exe` 与 `wubi_tsf.dll` 安装后 SHA-256 分别匹配 release 产物（`464901dd...`、`4341650d...`）；安装前 `wubi.yaml` 哈希保持为 `3c4254d2...`；`HKCU\...\Run\WubiIME.Lex` 写入 `"C:\Program Files\WubiIME\wubi-lexd.exe"`；安装器启动的服务进程路径为安装目录。
+- 服务与协议：安装后的 `wubi-lexd.exe --ping` 退出码 0；对安装中的服务直接发送原始 Batch 帧（英文 `computer`、中文 `电脑`，limit 1），返回 `kind=0x83`，同时包含 `/k.../` 音标、`n. 电脑` 和反向命中 `computer`/`n.`/音标；`scripts/smoke.ps1 -DllPath "C:\Program Files\WubiIME\wubi_tsf.dll"` 输出 `SMOKE TEST PASSED`（激活检查仍因 `AdviseKeyEventSink` 为 SKIP）。
+- 停止与按需启动：停止安装目录的服务进程后 `--ping` 退出码 1；临时 Rust 客户端调用 `ensure_started("C:\Program Files\WubiIME")` 返回 true（29 ms），安装目录服务在 131 ms 内响应 ping，随后已删除临时客户端文件。
+- 卸载与重装：静默运行 `uninstall.exe` 退出码 0；`wubi-lexd.exe`/`wubi_tsf.dll` 已删除，服务进程为 0，`WubiIME.Lex` Run 值移除，`HKLM\...\Uninstall\WubiIME` 移除，`%APPDATA%\WubiIME` 保留；目录因旧版历史 `wubi_tsf.dll.old-*` 被运行中的宿主锁定而未能完全删除（访问被拒绝，属于既有旧备份残留）。随后静默重新安装新基础包退出码 0，服务、Run 值、卸载项、文件和 `wubi.yaml` 均恢复，重新验证 `--ping` 与原始 Batch 通过。
+- 未验收：真实桌面 TSF 宿主激活后逐键输入、双语候选显示/提交、关闭服务后的 TSF 按键线程回退行为（仅由单元测试覆盖），以及 GPU 包和多账号/提权边界；基础包未签名。
 
 ### 工作区代码结构（本轮新增/修改）
 
@@ -40,7 +51,7 @@ SHA-256: 7d099385cbdd604ed64994c5a80aee54bd26f1d61f5cca20e7399dc26af91038
 - `docs/LEXICON_SERVICE_PLAN.md`
   - 记录当前问题、每用户服务架构、管道/协议/安全边界、1a/1b/1c/2/3 阶段与验收标准。
 - `install/nsis/{identity,base-payload,mulong-wubi}.nsh`、`install/nsis/build-installer.ps1`、`install/{install,uninstall}.ps1`
-  - `wubi-lexd.exe` 加入 base payload、构建清单、复制/停止/启动/卸载和 `HKCU\...\Run\WubiIME.Lex`；安装包本轮未重建。
+  - `wubi-lexd.exe` 加入 base payload、构建清单、复制/停止/启动/卸载和 `HKCU\...\Run\WubiIME.Lex`；基础包已重建并完成本机验收，GPU 包未重建。
 - `crates/wubi-lex/src/mldict.rs`、`mldict_store.rs`、`mldict_layered.rs`、`mldict_import.rs`
   - `.mldict` v1、TSV/CSV/TXT/Rime/CC-CEDICT 解析、只读映射三层、原子更新/备份/恢复、后台导入和取消。
 - `crates/wubi-lex/src/learning.rs`
@@ -142,7 +153,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File install\nsis\build-installer
 Get-FileHash target\nsis\out\mulong-wubi-0.1.0-setup.exe -Algorithm SHA256
 ```
 
-GPU 包/真实安装/卸载/服务或注册表操作需要按原项目流程另行确认；本交接没有执行这些操作。模型文件不在仓库内。
+基础包的实际安装/卸载/服务/注册表验收记录见第 1 节；GPU 包重建与后续操作需按原项目流程另行确认。模型文件不在仓库内。
 
 ### 4.2 建议真机测试顺序
 
