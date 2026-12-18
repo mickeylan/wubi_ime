@@ -36,6 +36,10 @@ struct WorkerState {
     /// A warm-up request is queued or being served; repeated Activate calls
     /// must not queue another full load.
     mix_pending: bool,
+    /// Set when local mixed-input data is not needed (service handles queries
+    /// or the option is off); an in-flight load must not publish a Mix after
+    /// this is set.
+    suppress_mix: bool,
 }
 
 struct Runtime {
@@ -73,6 +77,7 @@ impl Runtime {
                 want_poll: false,
                 want_mix: false,
                 mix_pending: false,
+                suppress_mix: false,
             }),
             pinyin_path,
         }
@@ -126,9 +131,31 @@ impl Runtime {
         if worker.mix_pending {
             return;
         }
+        worker.suppress_mix = false;
         worker.mix_pending = true;
         worker.want_mix = true;
         kick_worker_locked(self, &mut worker);
+    }
+
+    /// Drop the local mixed-input snapshot when it is not required (the
+    /// service handles mixed queries, or both pinyin mix and association are
+    /// off). Existing pools keep their own Arc until they are replaced.
+    fn release_mix(&self) {
+        let mut live = self
+            .live
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        worker.want_mix = false;
+        worker.mix_pending = false;
+        worker.suppress_mix = true;
+        if live.mix.take().is_some() {
+            live.generation = live.generation.wrapping_add(1);
+            trace!("local mix released");
+        }
     }
 
     fn load_mix_for(&self, lex: &Lexicon) -> Option<Arc<Mix>> {
@@ -199,24 +226,27 @@ impl Runtime {
                 (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
                 _ => true,
             };
-            if changed || mix_changed {
-                let mut live = self
-                    .live
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
+            let mut live = self
+                .live
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let mut worker = self
+                .worker
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let publish_mix = !worker.suppress_mix;
+            let effective_mix_changed = publish_mix && mix_changed;
+            if changed || effective_mix_changed {
                 live.lex = lex;
-                live.mix = next_mix;
+                if publish_mix {
+                    live.mix = next_mix;
+                }
                 live.generation = live.generation.wrapping_add(1);
                 trace!(
                     "lexicon snapshot updated (user table changed={changed}, mix ready={})",
                     live.mix.is_some()
                 );
             }
-
-            let mut worker = self
-                .worker
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
             worker.cache = Some(cache);
             if want_mix {
                 worker.mix_pending = false;
@@ -271,6 +301,15 @@ pub fn snapshot() -> Result<(Arc<Lexicon>, Option<Arc<Mix>>, u64), String> {
 pub fn warm_mix() {
     if let Ok(runtime) = runtime() {
         runtime.warm_mix();
+    }
+}
+
+/// Release the local mixed-input snapshot when the lexicon service handles
+/// mixed queries or mixed input is disabled. The editable code table stays
+/// loaded for key routing and fallback.
+pub fn release_mix() {
+    if let Ok(runtime) = runtime() {
+        runtime.release_mix();
     }
 }
 
@@ -496,6 +535,30 @@ mod tests {
                 .is_some_and(|current| Arc::ptr_eq(current, &mix)),
             "a no-change user-table poll must keep the loaded mix"
         );
+    }
+
+    #[test]
+    fn release_mix_drops_local_data_and_advances_generation() {
+        let temp = Temp::new("release-mix");
+        let (runtime, _store) = runtime_with_overlay(&temp);
+        let lex = runtime.current().0.clone();
+        let mix = Arc::new(Mix {
+            pinyin: PinyinLexicon::from_words(&[("ni", "你")]),
+            codes: ReverseIndex::new(&lex),
+        });
+        {
+            let mut live = runtime.live.lock().unwrap();
+            live.mix = Some(Arc::clone(&mix));
+            live.generation = 3;
+        }
+        runtime.release_mix();
+        let (_, current, generation) = runtime.current_with_generation();
+        assert!(current.is_none());
+        assert!(generation > 3);
+        assert!(runtime.worker.lock().unwrap().suppress_mix);
+        // A later explicit warm clears suppression again.
+        runtime.warm_mix();
+        assert!(!runtime.worker.lock().unwrap().suppress_mix);
     }
 
     #[test]

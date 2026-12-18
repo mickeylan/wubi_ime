@@ -11,7 +11,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::protocol::{
-    read_response, write_request, BatchResult, ErrorCode, ProtoError, Request, Response, VERSION,
+    read_response, write_request, BatchResult, ErrorCode, ProtoError, QueryEnglish, QueryPage,
+    QueryProbeResult, QuerySettings, Request, Response, VERSION,
 };
 use crate::win::{connect_named, CurrentUser};
 
@@ -193,6 +194,107 @@ pub fn batch(
     }
 }
 
+pub fn query_configure(
+    session: u64,
+    settings: &QuerySettings,
+    english: Option<&QueryEnglish>,
+    learning: &str,
+    timeout: Duration,
+) -> Result<u64, LexError> {
+    let response = call(
+        Request::QueryConfigure {
+            session,
+            settings: settings.clone(),
+            english: english.cloned(),
+            learning: learning.to_owned(),
+        },
+        timeout,
+    )?;
+    match response {
+        Response::QueryConfigured { generation } => Ok(generation),
+        Response::Error(code) => Err(LexError::Server(code)),
+        _ => Err(LexError::UnexpectedResponse),
+    }
+}
+
+pub fn query_refresh(
+    session: u64,
+    buffer: &str,
+    staged_nonempty: bool,
+    start: u32,
+    limit: u32,
+    timeout: Duration,
+) -> Result<QueryPage, LexError> {
+    let response = call(
+        Request::QueryRefresh {
+            session,
+            buffer: buffer.to_owned(),
+            staged_nonempty,
+            start,
+            limit,
+        },
+        timeout,
+    )?;
+    match response {
+        Response::QueryPage(page) if page.candidates.len() <= limit as usize => Ok(page),
+        Response::QueryPage(_) => Err(LexError::UnexpectedResponse),
+        Response::Error(code) => Err(LexError::Server(code)),
+        _ => Err(LexError::UnexpectedResponse),
+    }
+}
+
+pub fn query_probe(
+    session: u64,
+    buffer: &str,
+    timeout: Duration,
+) -> Result<QueryProbeResult, LexError> {
+    let response = call(
+        Request::QueryProbe {
+            session,
+            buffer: buffer.to_owned(),
+        },
+        timeout,
+    )?;
+    match response {
+        Response::QueryProbed(result) => Ok(result),
+        Response::Error(code) => Err(LexError::Server(code)),
+        _ => Err(LexError::UnexpectedResponse),
+    }
+}
+
+pub fn associate(
+    session: u64,
+    prefix: &str,
+    allow_single: bool,
+    limit: u32,
+    timeout: Duration,
+) -> Result<Vec<String>, LexError> {
+    let response = call(
+        Request::Associate {
+            session,
+            prefix: prefix.to_owned(),
+            allow_single,
+            limit,
+        },
+        timeout,
+    )?;
+    match response {
+        Response::Associations(hits) if hits.len() <= limit as usize => Ok(hits),
+        Response::Associations(_) => Err(LexError::UnexpectedResponse),
+        Response::Error(code) => Err(LexError::Server(code)),
+        _ => Err(LexError::UnexpectedResponse),
+    }
+}
+
+pub fn query_close(session: u64, timeout: Duration) -> Result<(), LexError> {
+    let response = call(Request::QueryClose { session }, timeout)?;
+    match response {
+        Response::Closed => Ok(()),
+        Response::Error(code) => Err(LexError::Server(code)),
+        _ => Err(LexError::UnexpectedResponse),
+    }
+}
+
 fn service_exe(dir: &Path) -> Option<PathBuf> {
     let direct = dir.join("wubi-lexd.exe");
     if direct.is_file() {
@@ -335,7 +437,7 @@ mod tests {
     #[test]
     fn calling_without_a_server_fails_fast() {
         let started = Instant::now();
-        let err = call(Request::Ping, Duration::from_secs(2)).unwrap_err();
+        let err = call_named(&unique_name(), Request::Ping, Duration::from_secs(2)).unwrap_err();
         assert!(matches!(err, LexError::NotRunning), "{err:?}");
         assert!(started.elapsed() < Duration::from_secs(1));
     }

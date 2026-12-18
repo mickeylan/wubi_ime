@@ -5,10 +5,13 @@
 //! connection answers one bounded request and closes; malformed requests get a
 //! protocol error and never terminate the server.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{LocalFree, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL};
@@ -23,35 +26,462 @@ use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
     PIPE_TYPE_BYTE, PIPE_WAIT,
 };
+use wubi_ime_core::{config::Config, Learning, Mix, QueryCandidate as CoreQueryCandidate, Session, Settings};
 use wubi_lex::english::EnglishLexicon;
+use wubi_lex::user_table_store::{UserTableCache, UserTableStore};
+use wubi_lex::{AssociationIndex, Lexicon, PinyinLexicon, ReverseIndex};
 
 use crate::protocol::{
-    read_request, write_response, BatchResult, EnglishInfo, ErrorCode, ProtoError, Request,
-    Response, ReverseHit, CAPABILITIES, MAX_REVERSE_LIMIT, VERSION,
+    read_request, write_response, BatchResult, EnglishInfo, ErrorCode, ProtoError, QueryCandidate,
+    QueryEnglish, QueryPage, QueryProbeResult, QuerySettings, Request, Response, ReverseHit,
+    CAPABILITIES, MAX_ASSOCIATION_LIMIT, MAX_QUERY_WINDOW, MAX_REVERSE_LIMIT, VERSION,
 };
 use crate::win::CurrentUser;
 
 const MAX_INSTANCES: u32 = 8;
 const BUFFER: u32 = 64 * 1024;
+const USER_TABLE_POLL: Duration = Duration::from_secs(1);
+const QUERY_IDLE: Duration = Duration::from_secs(600);
+const MAX_QUERY_SESSIONS: usize = 64;
+const PINYIN_FILE: &str = r"InputMethod\CHS\ChsPinyin.lex";
 
 fn pipe_sddl(sid: &str) -> String {
     format!("O:{sid}D:P(A;;GA;;;{sid})(A;;GA;;;SY)")
 }
 
-/// Lazily owns the embedded English vocabulary shared by all connections.
+/// Paths used by a query-capable service instance. Tests inject temporary
+/// paths; the installed service discovers the installed code table and the
+/// current user's files lazily.
+#[derive(Clone, Debug)]
+pub struct ServicePaths {
+    pub base_yaml: PathBuf,
+    pub user_table: PathBuf,
+    pub pinyin: PathBuf,
+}
+
+impl ServicePaths {
+    fn discover() -> Result<Self, String> {
+        let mut base = None;
+        for var in ["WUBI_YAML", "WUBI_TABLE"] {
+            if let Some(value) = std::env::var_os(var) {
+                if !value.is_empty() {
+                    let path = PathBuf::from(value);
+                    if path.is_file() {
+                        base = Some(path);
+                        break;
+                    }
+                }
+            }
+        }
+        if base.is_none() {
+            let mut dirs = Vec::new();
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    dirs.push(dir.to_path_buf());
+                }
+            }
+            if let Ok(cwd) = std::env::current_dir() {
+                dirs.push(cwd.join("data"));
+                dirs.push(cwd);
+            }
+            for dir in dirs {
+                for name in ["wubi.yaml", "wubi.yml"] {
+                    let path = dir.join(name);
+                    if path.is_file() {
+                        base = Some(path);
+                        break;
+                    }
+                }
+                if base.is_some() {
+                    break;
+                }
+            }
+        }
+        let base_yaml = base.ok_or_else(|| "no YAML code table found for lexicon service".to_string())?;
+        let appdata = std::env::var_os("APPDATA")
+            .ok_or_else(|| "APPDATA is not set for lexicon service".to_string())?;
+        let user_table = PathBuf::from(appdata)
+            .join("WubiIME")
+            .join("user_dict.yaml");
+        let windir = std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into());
+        let pinyin = PathBuf::from(windir).join(PINYIN_FILE);
+        Ok(Self {
+            base_yaml,
+            user_table,
+            pinyin,
+        })
+    }
+}
+
+struct LexiconEngine {
+    cache: UserTableCache,
+    store: UserTableStore,
+    lex: Arc<Lexicon>,
+    mix: Option<Arc<Mix>>,
+    association: Option<Arc<AssociationIndex>>,
+    generation: u64,
+    last_poll: Instant,
+    pinyin_path: PathBuf,
+}
+
+impl LexiconEngine {
+    fn open(paths: &ServicePaths) -> Result<Self, String> {
+        let base = Arc::new(
+            Lexicon::open_yaml(&paths.base_yaml)
+                .map_err(|error| format!("load {}: {error}", paths.base_yaml.display()))?,
+        );
+        let store = UserTableStore::new(paths.user_table.clone());
+        let mut cache = UserTableCache::new(base);
+        let _ = cache.refresh(&store);
+        let lex = cache.lexicon();
+        Ok(Self {
+            cache,
+            store,
+            lex,
+            mix: None,
+            association: None,
+            generation: 1,
+            last_poll: Instant::now(),
+            pinyin_path: paths.pinyin.clone(),
+        })
+    }
+
+    fn poll_user_table(&mut self) {
+        if self.last_poll.elapsed() < USER_TABLE_POLL {
+            return;
+        }
+        self.last_poll = Instant::now();
+        match self.cache.refresh(&self.store) {
+            Ok(true) => {
+                self.lex = self.cache.lexicon();
+                self.mix = None;
+                self.association = None;
+                self.generation = self.generation.wrapping_add(1);
+            }
+            Ok(false) => {}
+            Err(_) => {}
+        }
+    }
+
+    fn ensure_mix(&mut self) {
+        if self.mix.is_some() {
+            return;
+        }
+        let pinyin = match PinyinLexicon::open(&self.pinyin_path) {
+            Ok(pinyin) => pinyin,
+            Err(_) => return,
+        };
+        let codes = ReverseIndex::new(&self.lex);
+        self.mix = Some(Arc::new(Mix { pinyin, codes }));
+    }
+
+    fn association(&mut self) -> Arc<AssociationIndex> {
+        self.poll_user_table();
+        if self.association.is_none() {
+            self.ensure_mix();
+            let index = AssociationIndex::new(
+                &self.lex,
+                self.mix.as_ref().map(|mix| &mix.pinyin),
+            );
+            self.association = Some(Arc::new(index));
+        }
+        Arc::clone(self.association.as_ref().expect("association built"))
+    }
+}
+
+struct EngineSession {
+    engine: Session,
+    settings: QuerySettings,
+    generation: u64,
+    cache: Option<(String, bool, u64, bool)>,
+    last_used: Instant,
+}
+
+/// Lazily owns the shared English vocabulary, code table/Mix snapshots and
+/// bounded query sessions. It never logs query buffers or results.
 pub struct Service {
     english: OnceLock<EnglishLexicon>,
+    paths: Option<ServicePaths>,
+    lexicon: Mutex<Option<LexiconEngine>>,
+    queries: Mutex<HashMap<u64, EngineSession>>,
 }
 
 impl Service {
     pub fn new() -> Self {
         Self {
             english: OnceLock::new(),
+            paths: None,
+            lexicon: Mutex::new(None),
+            queries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_paths(paths: ServicePaths) -> Self {
+        Self {
+            english: OnceLock::new(),
+            paths: Some(paths),
+            lexicon: Mutex::new(None),
+            queries: Mutex::new(HashMap::new()),
         }
     }
 
     fn english(&self) -> &EnglishLexicon {
         self.english.get_or_init(EnglishLexicon::builtin)
+    }
+
+    fn service_paths(&self) -> Result<ServicePaths, String> {
+        match &self.paths {
+            Some(paths) => Ok(paths.clone()),
+            None => ServicePaths::discover(),
+        }
+    }
+
+    fn lexicon_snapshot(
+        &self,
+        want_mix: bool,
+    ) -> Result<(Arc<Lexicon>, Option<Arc<Mix>>, u64), String> {
+        let paths = self.service_paths()?;
+        let mut guard = self.lexicon.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(LexiconEngine::open(&paths)?);
+        }
+        let engine = guard.as_mut().expect("lexicon engine opened");
+        engine.poll_user_table();
+        if want_mix {
+            engine.ensure_mix();
+        }
+        Ok((Arc::clone(&engine.lex), engine.mix.clone(), engine.generation))
+    }
+
+    fn association_index(&self) -> Result<Arc<AssociationIndex>, String> {
+        let paths = self.service_paths()?;
+        let mut guard = self.lexicon.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(LexiconEngine::open(&paths)?);
+        }
+        Ok(guard.as_mut().expect("lexicon engine opened").association())
+    }
+
+    fn prune_queries(queries: &mut HashMap<u64, EngineSession>, keep: Option<u64>) {
+        queries.retain(|id, session| {
+            keep == Some(*id) || session.last_used.elapsed() < QUERY_IDLE
+        });
+        if queries.len() >= MAX_QUERY_SESSIONS {
+            if let Some(oldest) = queries
+                .iter()
+                .filter(|(id, _)| keep != Some(**id))
+                .min_by_key(|(_, session)| session.last_used)
+                .map(|(id, _)| *id)
+            {
+                queries.remove(&oldest);
+            }
+        }
+    }
+
+    fn configure_query(
+        &self,
+        session_id: u64,
+        settings: QuerySettings,
+        english: Option<QueryEnglish>,
+        learning: String,
+    ) -> Response {
+        if settings.max_candidates == 0
+            || settings.max_candidates > 9
+            || settings.candidate_order > 2
+            || english.as_ref().is_some_and(|english| english.mode > 2)
+        {
+            return Response::Error(ErrorCode::BadRequest);
+        }
+        let (_lex, mix, generation) = match self.lexicon_snapshot(settings.pinyin_mix) {
+            Ok(snapshot) => snapshot,
+            Err(_) => return Response::Error(ErrorCode::Internal),
+        };
+        let mut core_settings = Settings::default();
+        core_settings.pinyin_mix = settings.pinyin_mix;
+        core_settings.max_candidates = settings.max_candidates as usize;
+        core_settings.candidate_encoding = settings.candidate_encoding;
+        core_settings.pinyin_hint = settings.pinyin_hint;
+        core_settings.dedup_candidates = settings.dedup_candidates;
+        core_settings.group_candidates = settings.group_candidates;
+        core_settings.candidate_order = match settings.candidate_order {
+            0 => wubi_ime_core::CandidateOrder::WubiFirst,
+            1 => wubi_ime_core::CandidateOrder::PinyinFirst,
+            _ => wubi_ime_core::CandidateOrder::Frequency,
+        };
+        let mut engine = Session::new(core_settings);
+        *engine.learning_mut() = Learning::parse(&learning);
+        let mut config = Config::default();
+        let personal = match &english {
+            Some(english) => {
+                config.english_enabled = english.enabled;
+                config.english_raw = english.raw;
+                config.english_candidates = english.candidates;
+                config.english_protect = english.protect;
+                config.english_learn = english.learn;
+                config.english_space = english.space;
+                config.english_case = english.customary_case;
+                config.english_mode = english.mode;
+                english.personal.as_slice()
+            }
+            None => {
+                config.english_enabled = false;
+                &[]
+            }
+        };
+        engine.configure_english(&config, personal);
+        if settings.pinyin_mix && mix.is_some() {
+            engine.set_mix(mix);
+        } else {
+            engine.set_mix(None);
+        }
+        let mut queries = self.queries.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_queries(&mut queries, Some(session_id));
+        queries.insert(
+            session_id,
+            EngineSession {
+                engine,
+                settings,
+                generation,
+                cache: None,
+                last_used: Instant::now(),
+            },
+        );
+        Response::QueryConfigured { generation }
+    }
+
+    fn refresh_query(
+        &self,
+        session_id: u64,
+        buffer: String,
+        staged_nonempty: bool,
+        start: u32,
+        limit: u32,
+    ) -> Response {
+        if limit == 0 || limit as usize > MAX_QUERY_WINDOW {
+            return Response::Error(ErrorCode::BadRequest);
+        }
+        let settings = {
+            let mut queries = self.queries.lock().unwrap_or_else(|e| e.into_inner());
+            Self::prune_queries(&mut queries, Some(session_id));
+            match queries.get_mut(&session_id) {
+                Some(session) => {
+                    session.last_used = Instant::now();
+                    session.settings.clone()
+                }
+                None => return Response::Error(ErrorCode::SessionUnknown),
+            }
+        };
+        let (lex, mix, generation) = match self.lexicon_snapshot(settings.pinyin_mix) {
+            Ok(snapshot) => snapshot,
+            Err(_) => return Response::Error(ErrorCode::Internal),
+        };
+        let mut queries = self.queries.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = queries.get_mut(&session_id) else {
+            return Response::Error(ErrorCode::SessionUnknown);
+        };
+        session.last_used = Instant::now();
+        if session.generation != generation {
+            session.generation = generation;
+            session.cache = None;
+        }
+        if session.settings.pinyin_mix {
+            session.engine.set_mix(mix.clone());
+        } else {
+            session.engine.set_mix(None);
+        }
+        let mix_available = mix.is_some();
+        let key = (buffer.clone(), staged_nonempty, generation, mix_available);
+        if session.cache.as_ref() != Some(&key) {
+            session.engine.query_build(&lex, &buffer, staged_nonempty);
+            session.cache = Some(key);
+        }
+        let total = session.engine.query_total();
+        let total_u32 = u32::try_from(total).unwrap_or(u32::MAX);
+        let actual_start = (start as usize).min(total);
+        let actual_start_u32 = u32::try_from(actual_start).unwrap_or(u32::MAX);
+        let candidates = session
+            .engine
+            .query_candidates(actual_start, limit as usize)
+            .into_iter()
+            .map(wire_candidate)
+            .collect();
+        let (exact_count, exact_top) = session.engine.query_exact(&lex, &buffer);
+        let probe = session.engine.query_probe_local(&buffer);
+        Response::QueryPage(QueryPage {
+            total: total_u32,
+            start: actual_start_u32,
+            candidates,
+            exact_count: u32::try_from(exact_count).unwrap_or(u32::MAX),
+            exact_top,
+            has_wubi: session.engine.query_has_wubi(),
+            top_pinyin: session.engine.query_top_pinyin(),
+            mix_available: session.settings.pinyin_mix && mix_available,
+            english_prefix: probe.english_prefix,
+            generation,
+        })
+    }
+
+    fn probe_query(&self, session_id: u64, buffer: String) -> Response {
+        let settings = {
+            let mut queries = self.queries.lock().unwrap_or_else(|e| e.into_inner());
+            Self::prune_queries(&mut queries, Some(session_id));
+            match queries.get_mut(&session_id) {
+                Some(session) => {
+                    session.last_used = Instant::now();
+                    session.settings.clone()
+                }
+                None => return Response::Error(ErrorCode::SessionUnknown),
+            }
+        };
+        let (_lex, mix, generation) = match self.lexicon_snapshot(settings.pinyin_mix) {
+            Ok(snapshot) => snapshot,
+            Err(_) => return Response::Error(ErrorCode::Internal),
+        };
+        let mut queries = self.queries.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = queries.get_mut(&session_id) else {
+            return Response::Error(ErrorCode::SessionUnknown);
+        };
+        session.last_used = Instant::now();
+        if session.generation != generation {
+            session.generation = generation;
+            session.cache = None;
+        }
+        if session.settings.pinyin_mix {
+            session.engine.set_mix(mix);
+        } else {
+            session.engine.set_mix(None);
+        }
+        let probe = session.engine.query_probe_local(&buffer);
+        Response::QueryProbed(QueryProbeResult {
+            pinyin_prefix: probe.pinyin_prefix,
+            english_prefix: probe.english_prefix,
+            generation,
+        })
+    }
+
+    fn associate(&self, session_id: u64, prefix: &str, allow_single: bool, limit: u32) -> Response {
+        if limit > MAX_ASSOCIATION_LIMIT {
+            return Response::Error(ErrorCode::BadRequest);
+        }
+        {
+            let mut queries = self.queries.lock().unwrap_or_else(|e| e.into_inner());
+            Self::prune_queries(&mut queries, Some(session_id));
+            let Some(session) = queries.get_mut(&session_id) else {
+                return Response::Error(ErrorCode::SessionUnknown);
+            };
+            session.last_used = Instant::now();
+        }
+        let index = match self.association_index() {
+            Ok(index) => index,
+            Err(_) => return Response::Error(ErrorCode::Internal),
+        };
+        let hits = index
+            .suggest(prefix, allow_single, limit as usize)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        Response::Associations(hits)
     }
 
     pub fn handle(&self, request: Request) -> Response {
@@ -102,7 +532,45 @@ impl Service {
                     .collect();
                 Response::Batch(BatchResult { english, reverse })
             }
+            Request::QueryConfigure {
+                session,
+                settings,
+                english,
+                learning,
+            } => self.configure_query(session, settings, english, learning),
+            Request::QueryRefresh {
+                session,
+                buffer,
+                staged_nonempty,
+                start,
+                limit,
+            } => self.refresh_query(session, buffer, staged_nonempty, start, limit),
+            Request::QueryProbe { session, buffer } => self.probe_query(session, buffer),
+            Request::Associate {
+                session,
+                prefix,
+                allow_single,
+                limit,
+            } => self.associate(session, &prefix, allow_single, limit),
+            Request::QueryClose { session } => {
+                let mut queries = self.queries.lock().unwrap_or_else(|e| e.into_inner());
+                queries.remove(&session);
+                Response::Closed
+            }
         }
+    }
+}
+
+fn wire_candidate(candidate: CoreQueryCandidate) -> QueryCandidate {
+    QueryCandidate {
+        word: candidate.word,
+        code: candidate.code,
+        weight: candidate.weight,
+        exact: candidate.exact,
+        pinyin: candidate.pinyin,
+        english: candidate.english,
+        initials: candidate.initials,
+        hint: candidate.hint,
     }
 }
 
@@ -454,6 +922,306 @@ mod tests {
             }
         );
         stop_server(&name, &stop);
+    }
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
+
+    struct TempPaths {
+        root: PathBuf,
+        paths: ServicePaths,
+    }
+
+    impl TempPaths {
+        fn new(tag: &str, yaml: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "wubi-lexd-query-{tag}-{}-{}",
+                std::process::id(),
+                NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("WubiIME")).unwrap();
+            let base_yaml = root.join("wubi.yaml");
+            std::fs::write(&base_yaml, yaml).unwrap();
+            let paths = ServicePaths {
+                base_yaml,
+                user_table: root.join("WubiIME").join("user_dict.yaml"),
+                pinyin: root.join("missing-pinyin.lex"),
+            };
+            Self { root, paths }
+        }
+    }
+
+    impl Drop for TempPaths {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn query_settings(pinyin_mix: bool) -> QuerySettings {
+        QuerySettings {
+            pinyin_mix,
+            max_candidates: 5,
+            candidate_order: 0,
+            candidate_encoding: true,
+            pinyin_hint: true,
+            dedup_candidates: true,
+            group_candidates: true,
+        }
+    }
+
+    #[test]
+    fn query_configure_is_lazy_and_pages_match_a_local_session() {
+        let temp = TempPaths::new(
+            "pages",
+            "a: [工, 式, 王, 土, 干, 五]\nab: [工]\n",
+        );
+        let service = Service::with_paths(temp.paths.clone());
+        assert!(service.lexicon.lock().unwrap().is_none());
+        assert_eq!(service.handle(Request::Ping), Response::Pong);
+        assert!(service.lexicon.lock().unwrap().is_none());
+
+        let response = service.handle(Request::QueryConfigure {
+            session: 7,
+            settings: query_settings(false),
+            english: None,
+            learning: String::new(),
+        });
+        assert_eq!(response, Response::QueryConfigured { generation: 1 });
+        assert!(service.lexicon.lock().unwrap().is_some());
+
+        let response = service.handle(Request::QueryRefresh {
+            session: 7,
+            buffer: "a".into(),
+            staged_nonempty: false,
+            start: 0,
+            limit: 2,
+        });
+        let Response::QueryPage(first) = response else {
+            panic!("expected query page");
+        };
+        assert_eq!(first.generation, 1);
+        assert_eq!(first.start, 0);
+        assert!(first.total >= 6);
+        assert_eq!(first.candidates.len(), 2);
+        assert!(first.has_wubi);
+        assert!(!first.mix_available);
+
+        let lex = Lexicon::open_yaml(&temp.paths.base_yaml).unwrap();
+        let mut core_settings = Settings::default();
+        core_settings.pinyin_mix = false;
+        core_settings.max_candidates = 5;
+        core_settings.candidate_encoding = true;
+        core_settings.pinyin_hint = true;
+        core_settings.dedup_candidates = true;
+        core_settings.group_candidates = true;
+        let mut local = Session::new(core_settings);
+        local.query_build(&lex, "a", false);
+        assert_eq!(first.total as usize, local.query_total());
+        let expected: Vec<_> = local.query_candidates(0, 5).into_iter().map(|c| c.word).collect();
+        let page_response = service.handle(Request::QueryRefresh {
+            session: 7,
+            buffer: "a".into(),
+            staged_nonempty: false,
+            start: 0,
+            limit: 5,
+        });
+        let Response::QueryPage(page) = page_response else {
+            panic!("expected query page");
+        };
+        let words: Vec<_> = page.candidates.iter().map(|c| c.word.clone()).collect();
+        assert_eq!(words, expected);
+
+        let second_response = service.handle(Request::QueryRefresh {
+            session: 7,
+            buffer: "a".into(),
+            staged_nonempty: false,
+            start: 2,
+            limit: 2,
+        });
+        let Response::QueryPage(second) = second_response else {
+            panic!("expected query page");
+        };
+        let expected_slice: Vec<_> = local
+            .query_candidates(2, 2)
+            .into_iter()
+            .map(|c| (c.word, c.code, c.weight, c.exact))
+            .collect();
+        let got_slice: Vec<_> = second
+            .candidates
+            .iter()
+            .map(|c| (c.word.clone(), c.code.clone(), c.weight, c.exact))
+            .collect();
+        assert_eq!(got_slice, expected_slice);
+
+        let past_end = service.handle(Request::QueryRefresh {
+            session: 7,
+            buffer: "a".into(),
+            staged_nonempty: false,
+            start: page.total,
+            limit: 5,
+        });
+        let Response::QueryPage(past_end) = past_end else {
+            panic!("expected query page");
+        };
+        assert_eq!(past_end.start, page.total);
+        assert!(past_end.candidates.is_empty());
+
+        let probe = service.handle(Request::QueryProbe {
+            session: 7,
+            buffer: "a".into(),
+        });
+        assert_eq!(
+            probe,
+            Response::QueryProbed(QueryProbeResult {
+                pinyin_prefix: false,
+                english_prefix: false,
+                generation: 1,
+            })
+        );
+        let associations = service.handle(Request::Associate {
+            session: 7,
+            prefix: "工".into(),
+            allow_single: false,
+            limit: 8,
+        });
+        assert!(matches!(associations, Response::Associations(_)));
+    }
+
+    #[test]
+    fn query_session_errors_bounds_and_user_table_generation_change() {
+        let temp = TempPaths::new("generation", "a: [工, 式]\n");
+        let service = Service::with_paths(temp.paths.clone());
+        assert!(matches!(
+            service.handle(Request::QueryRefresh {
+                session: 9,
+                buffer: "a".into(),
+                staged_nonempty: false,
+                start: 0,
+                limit: 5,
+            }),
+            Response::Error(ErrorCode::SessionUnknown)
+        ));
+        assert!(matches!(
+            service.handle(Request::QueryProbe {
+                session: 9,
+                buffer: "a".into(),
+            }),
+            Response::Error(ErrorCode::SessionUnknown)
+        ));
+        assert_eq!(
+            service.handle(Request::QueryClose { session: 9 }),
+            Response::Closed
+        );
+        assert_eq!(
+            service.handle(Request::QueryConfigure {
+                session: 9,
+                settings: QuerySettings {
+                    max_candidates: 10,
+                    ..query_settings(false)
+                },
+                english: None,
+                learning: String::new(),
+            }),
+            Response::Error(ErrorCode::BadRequest)
+        );
+        assert_eq!(
+            service.handle(Request::QueryConfigure {
+                session: 9,
+                settings: query_settings(true),
+                english: None,
+                learning: String::new(),
+            }),
+            Response::QueryConfigured { generation: 1 }
+        );
+        assert_eq!(
+            service.handle(Request::QueryRefresh {
+                session: 9,
+                buffer: "a".into(),
+                staged_nonempty: false,
+                start: 0,
+                limit: MAX_QUERY_WINDOW as u32 + 1,
+            }),
+            Response::Error(ErrorCode::BadRequest)
+        );
+        let Response::QueryPage(page) = service.handle(Request::QueryRefresh {
+            session: 9,
+            buffer: "a".into(),
+            staged_nonempty: false,
+            start: 0,
+            limit: 5,
+        }) else {
+            panic!("expected page");
+        };
+        assert_eq!(page.generation, 1);
+        assert!(!page.mix_available);
+
+        let store = UserTableStore::new(temp.paths.user_table.clone());
+        let mut snapshot = store.load().unwrap();
+        snapshot.table.add("a", "新").unwrap();
+        snapshot.table.set_order("a", vec!["新".into()]).unwrap();
+        store.save(&mut snapshot).unwrap();
+        {
+            let mut lexicon = service.lexicon.lock().unwrap();
+            let engine = lexicon.as_mut().unwrap();
+            engine.last_poll = Instant::now() - Duration::from_secs(2);
+        }
+        let response = service.handle(Request::QueryRefresh {
+            session: 9,
+            buffer: "a".into(),
+            staged_nonempty: false,
+            start: 0,
+            limit: 5,
+        });
+        let Response::QueryPage(page) = response else {
+            panic!("expected page after user table update");
+        };
+        assert_eq!(page.generation, 2);
+        assert!(page.candidates.iter().any(|candidate| candidate.word == "新"));
+
+        // Closing drops the query session; keep one session and expire another.
+        assert_eq!(
+            service.handle(Request::QueryClose { session: 9 }),
+            Response::Closed
+        );
+        assert!(matches!(
+            service.handle(Request::QueryRefresh {
+                session: 9,
+                buffer: "a".into(),
+                staged_nonempty: false,
+                start: 0,
+                limit: 5,
+            }),
+            Response::Error(ErrorCode::SessionUnknown)
+        ));
+        assert_eq!(
+            service.handle(Request::QueryConfigure {
+                session: 10,
+                settings: query_settings(false),
+                english: None,
+                learning: String::new(),
+            }),
+            Response::QueryConfigured { generation: 2 }
+        );
+        {
+            let mut queries = service.queries.lock().unwrap();
+            queries.get_mut(&10).unwrap().last_used = Instant::now() - QUERY_IDLE - Duration::from_secs(1);
+        }
+        assert_eq!(
+            service.handle(Request::QueryConfigure {
+                session: 11,
+                settings: query_settings(false),
+                english: None,
+                learning: String::new(),
+            }),
+            Response::QueryConfigured { generation: 2 }
+        );
+        assert!(matches!(
+            service.handle(Request::QueryProbe {
+                session: 10,
+                buffer: "a".into(),
+            }),
+            Response::Error(ErrorCode::SessionUnknown)
+        ));
     }
 
     #[test]

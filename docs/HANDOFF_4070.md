@@ -8,15 +8,17 @@
 
 - 分支：`main`
 - 远端：`git@github.com:mickeylan/wubi_ime.git`
-- 当前提交基线：`b8ed15d73d2348ea3cfb0f6cc3bcb26ec9dac072`（`Add per-user lexicon service and migrate bilingual lookups`，已推送至 `origin/main`）。
+- 当前提交基线：`66a1ab59dd8ddf215f3aeaf5ca1309ee8ca276e6`（`Record lexicon service acceptance and editable table constraints`，已推送至 `origin/main`）。
 - 1a 每用户词库服务包含 `crates/wubi-lexd`、TSF 批量服务查询与本地回退、安装/卸载脚本和 [`docs/LEXICON_SERVICE_PLAN.md`](LEXICON_SERVICE_PLAN.md)。`.rscode/` 已加入 `.gitignore` 保持忽略、不提交。
+- **1b 已实现于未提交工作区**（协议 v2、五笔/拼音/联想服务查询会话、按配置懒加载/释放、用户码表 generation、失败熔断与本地回退）。已完成本地 release 构建、基础包重建、覆盖安装/卸载/重装、安装服务 v2 真实命名管道端到端和 `ensure_started` 验证；尚未提交、推送；真实桌面 TSF 交互仍待验收。
+- **1c release 基准与实测已完成于未提交工作区**：新增未跟踪 `crates/wubi-lexd/examples/bench.rs` 与 `scripts/bench-lexd.ps1`；本地/管道延迟、加载耗时、服务进程内存及 4 宿主私有内存代理测量见下方 1c 记录。未引入紧凑二进制缓存/mmap/共享内存，未修改产品代码、安装包或本机安装状态；服务路径首键/翻页延迟接近 50 ms 预算，优化留待阶段 2。
 - 已验证测试：
 
 ```powershell
 cargo test --workspace --offline -- --test-threads=1
 ```
 
-当前提交结果：`663 passed, 0 failed, 1 ignored`（新增 `wubi-lexd` 20 项协议/管道/客户端测试；`wubi-tsf` 100；`wubi-ime-core` 60 + 2；`wubi-lex` 130 + 3 + 1；`wubi-settings` 71 单元 + 3 品牌 + 8 安装脚本；`wubi-ai` 210 + 1 忽略；CLI、学习记录测试均通过）。新增 1a 测试覆盖：协议帧往返、坏 magic/版本/截断/非法 UTF-8、帧/字段/数量上限、命名管道 owner 校验、Hello/Ping 不加载词库而 Batch 懒加载、服务端批量数据与内置 `EnglishLexicon` 一致、坏请求不停止服务、版本不匹配错误、客户端缺失服务快速失败/超时/版本不匹配、`ensure_started` 缺失二进制安全返回、TSF 批量注解与本地回退一致及 `.mldict` 覆盖保留。其余既有覆盖：英语嵌入数据、前缀补全、候选标记与双语释义；内置中文→英文精确反查、词频排序、大小写/词性/IPA；英文/中文候选在所有样式显示内置 IPA 与释义、`.mldict` 覆盖、关闭开关隐藏；无 `.mldict` 时 Ctrl/点击译词只提交显示的首词；三层优先级/启停回退、配置与路径往返、冲突来源、管理目标操作隔离、权限/磁盘满/版本/许可证错误引导、个人词典删除备份与冲突保护、复习列表过滤/收藏/手动掌握、应用排除规范化、TSF 排除和非文本控件 IME 约束、选中详情条位置与选中项切换、候选格宽度不随英文变化、占位提示与真实英文槽命中、长 CC-CEDICT 释义省略、展开与窄屏边界及 96/144/192 DPI 测量、后台用户码表发布与坏更新保留旧快照、混输加载失败可重试、联想索引非同步构建、替换过期结果与关闭释放、反查索引空表与 512 条探测/碰撞回归。以上均为离线合成测试，不是真机验收。另执行 `cargo build --release -p wubi-tsf -p wubi-lexd --offline` 成功；`wubi_tsf.dll` 为 6,626,304 字节，`wubi-lexd.exe` 为 6,114,816 字节；`scripts/smoke.ps1 -DllPath target/release/wubi_tsf.dll` 输出 `SMOKE TEST PASSED`（激活检查仍因 `AdviseKeyEventSink` 返回 `0x80070057` 为 SKIP）；release 服务临时冒烟为 `ping=0 alive=True`（该次临时启动未安装/未写注册表）；随后执行 `cargo build --release -p wubi-tsf -p wubi-cli -p wubi-settings -p wubi-ai -p wubi-lexd --offline` 成功，并完成下面的安装包及本机验收。release 临时基准（程序已删除）测得首次 `EnglishLexicon::builtin()` 约 208 ms，首次内置反查懒构建索引约 71 ms，之后 1,000 次反查约 129 µs。
+当前提交基线（`66a1ab5`）结果：`663 passed, 0 failed, 1 ignored`（新增 `wubi-lexd` 20 项协议/管道/客户端测试；`wubi-tsf` 100；`wubi-ime-core` 60 + 2；`wubi-lex` 130 + 3 + 1；`wubi-settings` 71 单元 + 3 品牌 + 8 安装脚本；`wubi-ai` 210 + 1 忽略；CLI、学习记录测试均通过）。新增 1a 测试覆盖：协议帧往返、坏 magic/版本/截断/非法 UTF-8、帧/字段/数量上限、命名管道 owner 校验、Hello/Ping 不加载词库而 Batch 懒加载、服务端批量数据与内置 `EnglishLexicon` 一致、坏请求不停止服务、版本不匹配错误、客户端缺失服务快速失败/超时/版本不匹配、`ensure_started` 缺失二进制安全返回、TSF 批量注解与本地回退一致及 `.mldict` 覆盖保留。其余既有覆盖：英语嵌入数据、前缀补全、候选标记与双语释义；内置中文→英文精确反查、词频排序、大小写/词性/IPA；英文/中文候选在所有样式显示内置 IPA 与释义、`.mldict` 覆盖、关闭开关隐藏；无 `.mldict` 时 Ctrl/点击译词只提交显示的首词；三层优先级/启停回退、配置与路径往返、冲突来源、管理目标操作隔离、权限/磁盘满/版本/许可证错误引导、个人词典删除备份与冲突保护、复习列表过滤/收藏/手动掌握、应用排除规范化、TSF 排除和非文本控件 IME 约束、选中详情条位置与选中项切换、候选格宽度不随英文变化、占位提示与真实英文槽命中、长 CC-CEDICT 释义省略、展开与窄屏边界及 96/144/192 DPI 测量、后台用户码表发布与坏更新保留旧快照、混输加载失败可重试、联想索引非同步构建、替换过期结果与关闭释放、反查索引空表与 512 条探测/碰撞回归。以上均为离线合成测试，不是真机验收。另执行 `cargo build --release -p wubi-tsf -p wubi-lexd --offline` 成功；`wubi_tsf.dll` 为 6,626,304 字节，`wubi-lexd.exe` 为 6,114,816 字节；`scripts/smoke.ps1 -DllPath target/release/wubi_tsf.dll` 输出 `SMOKE TEST PASSED`（激活检查仍因 `AdviseKeyEventSink` 返回 `0x80070057` 为 SKIP）；release 服务临时冒烟为 `ping=0 alive=True`（该次临时启动未安装/未写注册表）；随后执行 `cargo build --release -p wubi-tsf -p wubi-cli -p wubi-settings -p wubi-ai -p wubi-lexd --offline` 成功，并完成下面的安装包及本机验收。release 临时基准（程序已删除）测得首次 `EnglishLexicon::builtin()` 约 208 ms，首次内置反查懒构建索引约 71 ms，之后 1,000 次反查约 129 µs。
 
 1a 基础包已重新构建并在本机完成覆盖安装、服务握手/批量查询、按需启动、卸载和重新安装验收：
 
@@ -42,12 +44,36 @@ SHA-256: 7d099385cbdd604ed64994c5a80aee54bd26f1d61f5cca20e7399dc26af91038
 - 卸载与重装：静默运行 `uninstall.exe` 退出码 0；`wubi-lexd.exe`/`wubi_tsf.dll` 已删除，服务进程为 0，`WubiIME.Lex` Run 值移除，`HKLM\...\Uninstall\WubiIME` 移除，`%APPDATA%\WubiIME` 保留；目录因旧版历史 `wubi_tsf.dll.old-*` 被运行中的宿主锁定而未能完全删除（访问被拒绝，属于既有旧备份残留）。随后静默重新安装新基础包退出码 0，服务、Run 值、卸载项、文件和 `wubi.yaml` 均恢复，重新验证 `--ping` 与原始 Batch 通过。
 - 未验收：真实桌面 TSF 宿主激活后逐键输入、双语候选显示/提交、关闭服务后的 TSF 按键线程回退行为（仅由单元测试覆盖），以及 GPU 包和多账号/提权边界；基础包未签名。
 
-### 工作区代码结构（本轮新增/修改）
+#### 1b 当前工作区改动（未提交、未发布；本地构建/安装/服务管道已验证，真实桌面待验收）
+
+- `wubi-ime-core`：新增 `QueryBackend`/`QueryRequest`/`QueryCandidate`/`QueryPage`/`QueryProbe`/`QueryEnglishConfig`；`Session` 支持服务端有界查询/分页/probe 与失败本地回退；`EnglishRuntime` 支持按需懒加载/释放，远端成功后释放本地英文解析数据，失败时懒加载本地回退。
+- `wubi-lexd`：协议 `VERSION=2`，新增 `QueryConfigure/QueryRefresh/QueryProbe/Associate/QueryClose` 与响应、`CAP_QUERY`/`CAP_ASSOCIATION`/`SessionUnknown` 及边界校验；服务新增 `LexiconEngine`（按需加载基础 `Lexicon`/用户码表/`Mix`/`AssociationIndex`，每秒轮询用户码表递增 generation）；`Service` 管理最多 64 个查询会话、600 秒空闲淘汰；服务不记录输入。
+- `wubi-tsf`：新增 `service_query::ServiceBackend`，每宿主 session，配置/learning/personal 变化自动 `QueryConfigure`，`SessionUnknown` 自动重配并重试一次，失败打开 1 秒熔断并回退本地；`Activate` 不再无条件 `warm_mix`，服务健康且配置允许时释放本地 `Mix`，服务失败时按需后台 `warm_mix` 并恢复本地联想索引；`lexicon.rs` 新增 `release_mix()`/`suppress_mix`；关闭拼音混输/联想配置时释放 `Mix`。
+- 离线验证：`cargo test --workspace --offline -- --test-threads=1` 为 **673 passed, 0 failed, 1 ignored**（`wubi-lexd` 24、`wubi-tsf` 104、`wubi-ime-core` 62+2、`wubi-lex` 130+3+1、`wubi-settings` 71+3+8，其余既有测试通过）。这是合成测试结果，不是真机验收。
+- 本地构建与安装包：`cargo build --release -p wubi-tsf -p wubi-cli -p wubi-settings -p wubi-ai -p wubi-lexd --offline` 成功（`wubi_tsf.dll` 6,648,832 字节 SHA-256 `13bd5c67b8d6b6efdf302aa44cbc55af0b7b1010ce09953b7b9878660d41fd52`，`wubi-lexd.exe` 6,308,352 字节 SHA-256 `427bfa94dcf96ea1b60a589b5354c0bef7dc5828ac1654fddbceae2246e0fa66`）；`scripts/smoke.ps1 -DllPath target/release/wubi_tsf.dll` 输出 `SMOKE TEST PASSED`（激活检查仍因 `AdviseKeyEventSink` 为 SKIP）；基础包 `target/nsis/out/mulong-wubi-0.1.0-setup.exe` 为 5,729,449 字节 SHA-256 `f435fa867ee1e5590a1a834822a34fbd78782b3eef5f1b6926e6566e29454c33`（GPU 包未重建）。
+- 1b 本机基础包验收（2026-12-18，管理员本机；未提交/未推送）：覆盖安装退出码 0，安装目录 `wubi-lexd.exe`/`wubi_tsf.dll` 哈希匹配 release，`wubi.yaml` 哈希 `3c4254d206364fc78e613a0d4afdf23d251899bfaae47dbf9030c3c61c1ad57c` 保留，`HKCU\...\Run\WubiIME.Lex` 写入 `"C:\Program Files\WubiIME\wubi-lexd.exe"`，服务进程路径为安装目录且 `--ping` 退出 0。
+- 1b 真实管道验收：对安装服务发送原始 v2 帧，`Hello` 返回 version=2/capabilities=0xF，`Ping` 成功；`QueryConfigure` 返回 generation=1；`QueryRefresh` 的 `y`（total 71777）与 `sh`（total 30108，首候选“相”）分页、`QueryProbe`（`sh` pinyin_prefix=1）均通过；`Associate` 对 `中国` 返回 8 条联想；保存 personal `computer` 后 `QueryRefresh` `com` 返回英文候选（`com`/`computer`/`come`/`company` 等）；`QueryClose` 后刷新返回 `Error(SessionUnknown=5)`。停止服务后 `--ping` 退出 1，安装目录 `ensure_started` 返回 true（26 ms），服务恢复 ping 且 v2 管道复测通过。
+- 卸载与重装：静默运行 `uninstall.exe /S` 退出码 0，服务进程、`wubi-lexd.exe`/`wubi_tsf.dll`、`WubiIME.Lex` Run 值和 `HKLM\...\Uninstall\WubiIME` 清理，`%APPDATA%\WubiIME` 保留；目录因历史 `wubi_tsf.dll.old-*` 残留未完全删除。静默重装基础包退出码 0，服务、Run 值、卸载项、文件与 `wubi.yaml` 恢复，`--ping` 与 v2 管道复测通过。
+- 尚未验收：真实桌面 TSF 宿主逐键五笔/拼音/联想、双语候选显示与提交、服务停止/升级/崩溃时的实际按键回退与恢复（仅由单元测试覆盖），以及 GPU 包和多账号/提权边界；TSF 激活 smoke 仍为 SKIP。
+- 已知 1b 限制：`QueryConfigure` 单帧 64 KiB 同时承载 learning（上限 48 KiB）和 personal words（最多 10,000 词），组合超限会 `TooLarge` 并回退本地（未实现分块）；服务端每会话各自持有 personal `EnglishLexicon`，多宿主大词表会增加服务内存；活动组合期间服务失败时本地 `Mix` 异步 `warm_mix`，拼音混输可能要到下一次组合恢复；服务联想返回上限被钳制到 16；TSF 仍保留基础 YAML `Lexicon` 与进程级英文 `OnceLock` 本地回退数据，未彻底卸载。
+
+#### 1c release 基准与内存/延迟实测（工作区新增基准，未提交、未发布；仅离线代理测量）
+
+- 命令：`powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/bench-lexd.ps1 -NoBuild -Iterations 20 -Hosts 4`（exit 0；日志 `target/bench-lexd-1c.log`，忽略产物；`crates/wubi-lexd/examples/bench.rs` 为 release 基准示例，不进入安装包）。`cargo build --release -p wubi-lexd --example bench --offline` exit 0 且无警告。
+- 本地加载/数据：yaml 264.16 ms（534,113 条）、pinyin 824.44 ms（528,262 词）、reverse 128.21 ms（529,883 码）、english 154.52 ms（94,578 词）、association 540.58 ms（692,583 项）。服务冷启动首个 `QueryConfigure` 1,462.12 ms，首次 `Associate` 553.86 ms；预热后 configure 589 µs、associate 645 µs。
+- 延迟（P50 / P95；本地 vs 安装服务管道 probe+refresh）：`y` 首键 22.11/24.81 ms vs 38.16/40.69 ms（pipe refresh 37.64/40.06 ms、probe 0.58/0.71 ms）；本地 `y` 翻页 5/6 µs vs pipe 10.65/11.89 ms；`shanghai` 序列 33.02/35.42 ms vs 90.99/96.94 ms、逐键 0.77/20.63 ms vs 9.13/34.96 ms、退格 0.72/20.78 ms vs 9.45/34.54 ms。另一轮基线 pipe `y` 首键 p95 曾达 45–50.4 ms、max 76.28 ms，接近/偶超 50 ms 超时预算。
+- 私有内存（`PrivateMemorySize64`，4 进程平均）：本地完整宿主 250.3 MiB（总计 1,001.2 MiB）vs 服务模式宿主 18.7 MiB（总计 74.7 MiB）；服务进程空闲 0.9 MiB、配置后 182.5 MiB、加载联想后 250.3 MiB（日志 pid 300460 private 250.2 MiB / working 220.1 MiB）。4 宿主服务模式合计 325.0 MiB，约较本地 1,001.2 MiB 降低 67.5%；单宿主 269.0 MiB 多于本地 250.3 MiB。以上为库级 release 代理测量，不是真实 TSF DLL 宿主或真机验收。
+- 结论：1c 不引入紧凑二进制缓存/mmap/共享内存；阶段 2 优先做候选/注解缓存、首键 top-N 与延迟分页，解决服务路径 36 候选 hint 与每 buffer 重建导致的约 38 ms 首键和约 10.7 ms 翻页开销；如后续仍需降低每宿主基础 YAML 18.7 MiB 重复/1.37 s 冷加载，再在 2.6 约束下提供可重建派生缓存及 CLI/设置页导出/重建/校验入口。
+- 回归验证：`cargo test --workspace --offline -- --test-threads=1` exit 0，**673 passed, 0 failed, 1 ignored**（24 个 `test result: ok` 程序；新增 example 也随工作区编译）；`git diff --check` exit 0（未跟踪的 `examples/bench.rs`、`scripts/bench-lexd.ps1` 由实际 release 构建/脚本运行验证）。
+
+### 工作区代码结构（1a/1b/1c 相关）
 
 - `crates/wubi-lexd/src/{lib,protocol,client,server,win,main}.rs`
   - 每用户命名管道 `\\.\pipe\WubiIME.Lex.<SID>`；私有 SDDL、owner 校验、远程客户端拒绝、版本握手、`Ping`、批量英文/中文反查、帧与字段上限、短超时客户端、后台 `ensure_started`；服务懒加载内置英文词库且不记录输入。
-- `crates/wubi-tsf/src/glossary.rs`、`engine.rs`
+  - 1b 工作区新增协议 v2 查询（`QueryConfigure/QueryRefresh/QueryProbe/Associate/QueryClose`）、`LexiconEngine` 懒加载/用户码表 generation 轮询、有界分页与查询会话淘汰；`ServiceBackend` 由 TSF 接入（未提交）。
+- `crates/wubi-tsf/src/glossary.rs`、`engine.rs`、`lexicon.rs`、`state.rs`、`service_query.rs`
   - 英文/中文反查注解改为一次批量服务查询，失败回退本地嵌入词库；Ctrl/点击译词同样服务优先、本地回退；`Activate` 后台确保服务启动且不阻塞按键线程。
+  - 1b 工作区新增 `service_query.rs`，把五笔/拼音/联想查询/分页/probe 路由到服务并保留本地回退；`lexicon.rs` 增加按配置释放本地 `Mix` 与后台 worker 抑制机制（未提交）。
 - `docs/LEXICON_SERVICE_PLAN.md`
   - 记录当前问题、每用户服务架构、管道/协议/安全边界、1a/1b/1c/2/3 阶段与验收标准。
 - `install/nsis/{identity,base-payload,mulong-wubi}.nsh`、`install/nsis/build-installer.ps1`、`install/{install,uninstall}.ps1`

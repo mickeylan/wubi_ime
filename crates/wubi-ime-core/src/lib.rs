@@ -10,6 +10,7 @@
 //! engine's final candidate ordering is not established.
 
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::sync::Arc;
 use wubi_lex::english::EnglishLexicon;
 use wubi_lex::{Candidate, Lexicon, PinyinLexicon, ReverseIndex};
@@ -73,7 +74,7 @@ pub enum FourCodePolicy {
 
 /// Replica settings. Defaults are the replica's choices; they are not claimed
 /// to match Microsoft's shipped defaults.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     /// Candidates shown per page, clamped to 1..=9 for digit selection.
     /// This is not a cap on the retrievable candidate list.
@@ -123,6 +124,81 @@ impl Default for Settings {
             dedup_candidates: true,
         }
     }
+}
+
+/// English settings and personal words needed for a standalone candidate query.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueryEnglishConfig {
+    pub enabled: bool,
+    pub raw: bool,
+    pub candidates: bool,
+    pub protect: bool,
+    pub learn: bool,
+    pub space: bool,
+    pub customary_case: bool,
+    pub mode: u32,
+    pub personal_words: Vec<String>,
+}
+
+/// One candidate in a bounded service query page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueryCandidate {
+    pub word: String,
+    pub code: String,
+    pub weight: u32,
+    pub exact: bool,
+    pub pinyin: bool,
+    pub english: bool,
+    pub initials: String,
+    pub hint: Option<String>,
+}
+
+/// Bounded candidate page and metadata returned by a query backend.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueryPage {
+    pub total: usize,
+    pub start: usize,
+    pub candidates: Vec<QueryCandidate>,
+    pub exact_count: usize,
+    pub exact_top: Option<String>,
+    pub has_wubi: bool,
+    pub top_pinyin: bool,
+    pub mix_available: bool,
+    pub english_prefix: bool,
+    pub generation: u64,
+}
+
+/// Prefix probes needed by key handling without transferring a candidate pool.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueryProbe {
+    pub pinyin_prefix: bool,
+    pub english_prefix: bool,
+}
+
+/// Borrowed query intent passed to a [`QueryBackend`].
+pub struct QueryRequest<'a> {
+    pub buffer: &'a str,
+    pub settings: &'a Settings,
+    pub learning: &'a Learning,
+    pub staged_nonempty: bool,
+    pub english: Option<&'a QueryEnglishConfig>,
+    pub start: usize,
+    pub limit: usize,
+}
+
+/// Borrowed prefix-probe intent passed to a [`QueryBackend`].
+pub struct QueryProbeRequest<'a> {
+    pub buffer: &'a str,
+    pub settings: &'a Settings,
+    pub learning: &'a Learning,
+    pub english: Option<&'a QueryEnglishConfig>,
+}
+
+/// Optional external query backend. A `None` result lets the session fall back
+/// to its local lexicon path without changing the composition state machine.
+pub trait QueryBackend: Send + Sync {
+    fn query(&self, request: &QueryRequest<'_>) -> Option<QueryPage>;
+    fn probe(&self, request: &QueryProbeRequest<'_>) -> Option<QueryProbe>;
 }
 
 /// Result of feeding one key to the session.
@@ -299,15 +375,63 @@ fn pool_entry_word<'a>(
 }
 
 struct EnglishRuntime {
-    builtin: EnglishLexicon,
-    personal: EnglishLexicon,
-    raw: bool,
-    candidates: bool,
-    protect: bool,
-    learn: bool,
-    space: bool,
-    customary_case: bool,
-    mode: u32,
+    /// Loaded only when local ranking is used; a healthy query service keeps
+    /// this process free of the parsed English vocabulary.
+    builtin: Option<EnglishLexicon>,
+    personal: Option<EnglishLexicon>,
+    config: QueryEnglishConfig,
+}
+
+impl EnglishRuntime {
+    fn ensure_local(&mut self) {
+        if self.builtin.is_none() {
+            self.builtin = Some(EnglishLexicon::builtin());
+        }
+        if self.personal.is_none() {
+            self.personal = Some(
+                EnglishLexicon::from_words(&self.config.personal_words).unwrap_or_default(),
+            );
+        }
+    }
+
+    fn release_local(&mut self) {
+        self.builtin = None;
+        self.personal = None;
+    }
+
+    fn builtin(&self) -> &EnglishLexicon {
+        self.builtin
+            .as_ref()
+            .expect("local English lexicon must be loaded before use")
+    }
+
+    fn personal(&self) -> &EnglishLexicon {
+        self.personal
+            .as_ref()
+            .expect("personal English lexicon must be loaded before use")
+    }
+
+    fn local_has_prefix(&self, letters: &str) -> bool {
+        match (&self.builtin, &self.personal) {
+            (Some(builtin), Some(personal)) => {
+                builtin.has_prefix(letters) || personal.has_prefix(letters)
+            }
+            _ => false,
+        }
+    }
+}
+
+struct RemoteWindow {
+    total: usize,
+    start: usize,
+    items: Vec<QueryCandidate>,
+    has_wubi: bool,
+    top_pinyin: bool,
+    mix_available: bool,
+    english_prefix: bool,
+    exact_count: usize,
+    exact_top: Option<String>,
+    generation: u64,
 }
 
 /// Mutable input session for one text service / context.
@@ -341,6 +465,13 @@ pub struct Session {
     /// Absent for legacy callers: English integration is explicitly opt-in.
     english: Option<EnglishRuntime>,
     english_learning: Option<String>,
+    /// When a healthy service backend is attached, candidate pools travel as
+    /// bounded pages and the local Mix/English data may stay unloaded.
+    backend: Option<Arc<dyn QueryBackend>>,
+    remote: Option<RemoteWindow>,
+    remote_hints: HashMap<(String, bool, bool), Option<String>>,
+    /// Set while a service-side query engine builds a page for a staged flag.
+    query_staged: bool,
     /// Reused by `type_letter` to test `buffer + next letter` without
     /// allocating a new `String` on every keystroke.
     next_buffer: String,
@@ -366,6 +497,10 @@ impl Session {
             learning: Learning::new(),
             english: None,
             english_learning: None,
+            backend: None,
+            remote: None,
+            remote_hints: HashMap::new(),
+            query_staged: false,
             next_buffer: String::new(),
         }
     }
@@ -373,18 +508,50 @@ impl Session {
     /// Opt into English arbitration using a snapshot of the current settings and
     /// personal vocabulary. Invalid personal snapshots are safely ignored.
     pub fn configure_english(&mut self, config: &config::Config, personal: &[String]) {
-        self.english = config.english_enabled.then(|| EnglishRuntime {
-            builtin: EnglishLexicon::builtin(),
-            personal: EnglishLexicon::from_words(personal).unwrap_or_default(),
-            raw: config.english_raw,
-            candidates: config.english_candidates,
-            protect: config.english_protect,
-            learn: config.english_learn,
-            space: config.english_space,
-            customary_case: config.english_case,
-            mode: config.english_mode.min(2),
+        let mut runtime = config.english_enabled.then(|| EnglishRuntime {
+            builtin: None,
+            personal: None,
+            config: QueryEnglishConfig {
+                enabled: true,
+                raw: config.english_raw,
+                candidates: config.english_candidates,
+                protect: config.english_protect,
+                learn: config.english_learn,
+                space: config.english_space,
+                customary_case: config.english_case,
+                mode: config.english_mode.min(2),
+                personal_words: personal.to_vec(),
+            },
         });
+        if let Some(english) = runtime.as_mut() {
+            if self.backend.is_none() {
+                english.ensure_local();
+            }
+        }
+        self.english = runtime;
         self.english_learning = None;
+    }
+
+    /// Attach or detach an external candidate-query backend. Detaching leaves
+    /// the caller free to configure local Mix/English fallback data.
+    pub fn set_query_backend(&mut self, backend: Option<Arc<dyn QueryBackend>>) {
+        self.backend = backend;
+        self.remote = None;
+        self.remote_hints.clear();
+        if let Some(english) = self.english.as_mut() {
+            if self.backend.is_some() {
+                english.release_local();
+            }
+        }
+    }
+
+    pub fn has_query_backend(&self) -> bool {
+        self.backend.is_some()
+    }
+
+    /// Generation reported by the last service page, if any.
+    pub fn query_generation(&self) -> Option<u64> {
+        self.remote.as_ref().map(|remote| remote.generation)
     }
 
     /// Return a word selected explicitly from the English candidate list once.
@@ -410,11 +577,18 @@ impl Session {
     /// True when mixed-input data is attached.
     pub fn has_mix(&self) -> bool {
         self.mix.is_some()
+            || self.remote.as_ref().is_some_and(|remote| remote.mix_available)
     }
 
     /// Mixed-input data when mixed input is enabled.
     fn active_mix(&self) -> Option<&Mix> {
         self.mix.as_deref().filter(|_| self.settings.pinyin_mix)
+    }
+
+    fn remote_mix_active(&self) -> bool {
+        self.settings.pinyin_mix
+            && self.backend.is_some()
+            && self.remote.as_ref().is_some_and(|remote| remote.mix_available)
     }
 
     /// True when `letters` start some pinyin word and mixed input is on.
@@ -424,9 +598,39 @@ impl Session {
         })
     }
 
+    fn local_english_prefix(&self, letters: &str) -> bool {
+        self.english
+            .as_ref()
+            .is_some_and(|english| english.local_has_prefix(letters))
+    }
+
+    fn probe_prefixes(&self, letters: &str) -> QueryProbe {
+        if let Some(backend) = self.backend.as_ref() {
+            if let Some(probe) = backend.probe(&QueryProbeRequest {
+                buffer: letters,
+                settings: &self.settings,
+                learning: &self.learning,
+                english: self.english.as_ref().map(|english| &english.config),
+            }) {
+                return probe;
+            }
+        }
+        QueryProbe {
+            pinyin_prefix: self.pinyin_prefix(letters),
+            english_prefix: self.local_english_prefix(letters),
+        }
+    }
+
+    fn current_english_prefix(&self) -> bool {
+        if let Some(remote) = self.remote.as_ref() {
+            return remote.english_prefix;
+        }
+        self.local_english_prefix(&self.buffer)
+    }
+
     /// True when a `z` typed with no composition starts pinyin.
     pub fn z_starts_pinyin(&self) -> bool {
-        self.pinyin_prefix("z")
+        self.probe_prefixes("z").pinyin_prefix
     }
 
     /// Whether a complete four-letter Wubi code commits by itself. Each input
@@ -435,7 +639,9 @@ impl Session {
     fn auto_finalize_now(&self) -> bool {
         if !self.staged.is_empty() || self.settings.four_code_policy == FourCodePolicy::Never {
             false
-        } else if self.active_mix().is_some() {
+        } else if self.remote_mix_active()
+            || (self.remote.is_none() && self.active_mix().is_some())
+        {
             self.settings.auto_finalize_for_mix
         } else {
             self.settings.auto_finalize
@@ -486,7 +692,22 @@ impl Session {
         self.selected / self.page_size() * self.page_size()
     }
 
+    fn candidate_len(&self) -> usize {
+        self.remote
+            .as_ref()
+            .map_or(self.pool.len(), |remote| remote.total)
+    }
+
+    fn remote_item(&self, index: usize) -> Option<&QueryCandidate> {
+        let remote = self.remote.as_ref()?;
+        let offset = index.checked_sub(remote.start)?;
+        remote.items.get(offset)
+    }
+
     fn pool_word_at(&self, index: usize) -> Option<&str> {
+        if self.remote.is_some() {
+            return self.remote_item(index).map(|item| item.word.as_str());
+        }
         let entry = *self.pool.get(index)?;
         match entry.kind() {
             KIND_WUBI => self.wubi_words.get(entry.index as usize).map(String::as_str),
@@ -504,15 +725,49 @@ impl Session {
     }
 
     fn pool_is_pinyin_at(&self, index: usize) -> bool {
+        if self.remote.is_some() {
+            return self.remote_item(index).is_some_and(|item| item.pinyin);
+        }
         self.pool.get(index).is_some_and(|entry| entry.is_pinyin())
     }
 
     fn pool_is_exact_at(&self, index: usize) -> bool {
+        if self.remote.is_some() {
+            return self.remote_item(index).is_some_and(|item| item.exact);
+        }
         self.pool.get(index).is_some_and(|entry| entry.is_exact())
     }
 
     fn pool_is_english_at(&self, index: usize) -> bool {
+        if self.remote.is_some() {
+            return self.remote_item(index).is_some_and(|item| item.english);
+        }
         self.pool.get(index).is_some_and(|entry| entry.is_english())
+    }
+
+    fn candidate_flags_at(&self, index: usize) -> Option<(bool, bool)> {
+        if self.remote.is_some() {
+            let item = self.remote_item(index)?;
+            return Some((item.pinyin, item.english));
+        }
+        let entry = self.pool.get(index)?;
+        Some((entry.is_pinyin(), entry.is_english()))
+    }
+
+    fn first_is_pinyin(&self) -> bool {
+        if let Some(remote) = self.remote.as_ref() {
+            return remote.top_pinyin;
+        }
+        self.pool.first().is_some_and(|entry| entry.is_pinyin())
+    }
+
+    fn any_wubi_candidate(&self) -> bool {
+        if let Some(remote) = self.remote.as_ref() {
+            return remote.has_wubi;
+        }
+        self.pool
+            .iter()
+            .any(|entry| !entry.is_pinyin() && !entry.is_english())
     }
 
     fn clear_pool(&mut self) {
@@ -520,6 +775,8 @@ impl Session {
         self.wubi_words.clear();
         self.owned.clear();
         self.pool_mix = None;
+        self.remote = None;
+        self.remote_hints.clear();
         self.visible.clear();
         self.visible_start = 0;
     }
@@ -543,20 +800,82 @@ impl Session {
     pub fn candidate_group_start(&self, offset: usize) -> bool {
         if !self.settings.group_candidates || offset == 0 { return false; }
         let Some(i) = self.page_start().checked_add(offset) else { return false; };
-        match (self.pool.get(i), i.checked_sub(1).and_then(|p| self.pool.get(p))) {
-            (Some(current), Some(previous)) => current.is_pinyin() != previous.is_pinyin(),
-            _ => false,
-        }
+        let Some(current) = self.candidate_flags_at(i) else { return false; };
+        let Some(previous) = i.checked_sub(1).and_then(|p| self.candidate_flags_at(p)) else {
+            return false;
+        };
+        current.0 != previous.0
     }
 
     /// Whether the active candidate list spans more than one page.
     pub fn has_multiple_pages(&self) -> bool {
-        self.composing && self.pool.len() > self.page_size()
+        self.composing && self.candidate_len() > self.page_size()
     }
 
     /// Page-local index of the selected candidate.
     pub fn selected(&self) -> usize {
         self.selected % self.page_size()
+    }
+
+    fn apply_remote_page(&mut self, page: QueryPage) {
+        self.pool.clear();
+        self.wubi_words.clear();
+        self.owned.clear();
+        self.pool_mix = None;
+        self.remote_hints.clear();
+        for item in &page.candidates {
+            self.remote_hints.insert(
+                (item.word.clone(), item.pinyin, item.english),
+                item.hint.clone(),
+            );
+        }
+        self.remote = Some(RemoteWindow {
+            total: page.total,
+            start: page.start,
+            items: page.candidates,
+            has_wubi: page.has_wubi,
+            top_pinyin: page.top_pinyin,
+            mix_available: page.mix_available,
+            english_prefix: page.english_prefix,
+            exact_count: page.exact_count,
+            exact_top: page.exact_top,
+            generation: page.generation,
+        });
+        self.visible.clear();
+        self.visible_start = page.start;
+    }
+
+    fn fetch_remote(&mut self, start: usize, limit: usize) -> bool {
+        let Some(backend) = self.backend.clone() else {
+            return false;
+        };
+        let request = QueryRequest {
+            buffer: &self.buffer,
+            settings: &self.settings,
+            learning: &self.learning,
+            staged_nonempty: !self.staged.is_empty() || self.query_staged,
+            english: self.english.as_ref().map(|english| &english.config),
+            start,
+            limit,
+        };
+        match backend.query(&request) {
+            Some(page) => {
+                self.apply_remote_page(page);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn refresh_remote(&mut self) -> bool {
+        if !self.fetch_remote(0, VISIBLE_WINDOW) {
+            return false;
+        }
+        if let Some(remote) = self.remote.as_ref() {
+            self.visible_start = remote.start;
+        }
+        self.materialize_remote_visible();
+        true
     }
 
     /// Recompute candidates for the current buffer.
@@ -565,6 +884,24 @@ impl Session {
             self.clear_pool();
             self.selected = 0;
             return;
+        }
+        if self.backend.is_some() {
+            if self.refresh_remote() {
+                // Service pages do not need the host-local parsed English
+                // vocabulary; release it again after a fallback period.
+                if let Some(english) = self.english.as_mut() {
+                    english.release_local();
+                }
+                self.selected = 0;
+                self.sync_visible();
+                return;
+            }
+            // The service failed; keep the composition and fall back locally.
+            self.remote = None;
+            self.remote_hints.clear();
+            if let Some(english) = self.english.as_mut() {
+                english.ensure_local();
+            }
         }
         // With wildcard_z enabled `lookup` treats a non-leading 'z' as a
         // wildcard (see `wubi_lex::normalize_code`); without it `type_letter`
@@ -626,11 +963,46 @@ impl Session {
     }
 
     /// Rebuild the materialized window when the keyboard page changes.
-    fn sync_visible(&mut self) {
+    fn sync_visible(&mut self) -> bool {
+        if self.remote.is_some() {
+            let start = self.page_start();
+            let needs_fetch = self
+                .remote
+                .as_ref()
+                .is_none_or(|remote| remote.start != start);
+            if needs_fetch && !self.fetch_remote(start, VISIBLE_WINDOW) {
+                return false;
+            }
+            self.materialize_remote_visible();
+            return true;
+        }
         if self.visible_start != self.page_start() || self.visible_start > self.pool.len() {
             self.materialize_visible();
         } else {
             self.resolve_visible_codes();
+        }
+        true
+    }
+
+    fn materialize_remote_visible(&mut self) {
+        let start = self.page_start();
+        let Some(remote) = self.remote.as_ref() else { return; };
+        if remote.start != start {
+            return;
+        }
+        let end = start.saturating_add(VISIBLE_WINDOW).min(remote.total);
+        self.visible.clear();
+        self.visible_start = start;
+        for index in start..end {
+            let Some(item) = self.remote_item(index) else { break; };
+            self.visible.push(Candidate {
+                word: item.word.clone(),
+                code: item.code.clone(),
+                weight: item.weight,
+                exact: item.exact,
+                pinyin: item.pinyin,
+                english: item.english,
+            });
         }
     }
 
@@ -682,11 +1054,11 @@ impl Session {
 
     fn add_english_candidates(&mut self) {
         let (personal_present, mode, prioritized, entries) = {
-            let Some(e) = self.english.as_ref().filter(|e| e.candidates) else { return; };
-            if !self.staged.is_empty() { return; }
-            let customary_case = e.customary_case;
-            let personal_present = e.personal.exact(&self.buffer).is_some();
-            let exact = e.personal.exact(&self.buffer).or_else(|| e.builtin.exact(&self.buffer));
+            let Some(e) = self.english.as_ref().filter(|e| e.config.candidates) else { return; };
+            if !self.staged.is_empty() || self.query_staged { return; }
+            let customary_case = e.config.customary_case;
+            let personal_present = e.personal().exact(&self.buffer).is_some();
+            let exact = e.personal().exact(&self.buffer).or_else(|| e.builtin().exact(&self.buffer));
             let mut entries: Vec<(String, bool)> = Vec::new();
             let mut seen: Vec<String> = Vec::new();
             let mut dictionary_matches = 0usize;
@@ -698,13 +1070,13 @@ impl Session {
             // prefix is never auto-completed on Space; raw text leads and the
             // suggestions stay explicitly selectable. In smart/English modes
             // the frequency-ranked completions lead and raw text follows.
-            let raw_allowed = exact.is_none() && e.raw && (self.pool.is_empty() || e.learn);
-            let raw_first = raw_allowed && e.mode == 0;
+            let raw_allowed = exact.is_none() && e.config.raw && (self.pool.is_empty() || e.config.learn);
+            let raw_first = raw_allowed && e.config.mode == 0;
             if raw_first {
                 push_english_entry(&mut entries, &mut seen, customary_case, &self.buffer, &self.buffer, true);
             }
             if dictionary_matches < ENGLISH_SUGGESTION_LIMIT {
-                for lexicon in [&e.personal, &e.builtin] {
+                for lexicon in [e.personal(), e.builtin()] {
                     for hit in lexicon.lookup(&self.buffer, ENGLISH_SUGGESTION_LIMIT) {
                         if dictionary_matches >= ENGLISH_SUGGESTION_LIMIT {
                             break;
@@ -721,7 +1093,7 @@ impl Session {
                 entries.push((self.buffer.clone(), true));
             }
             let prioritized = dictionary_matches > 0 || personal_present;
-            (personal_present, e.mode, prioritized, entries)
+            (personal_present, e.config.mode, prioritized, entries)
         };
         if entries.is_empty() {
             return;
@@ -761,6 +1133,13 @@ impl Session {
     /// Wubi code of a pinyin word. `None` when the option is off, the pinyin
     /// data is not loaded, or the word has no such code.
     pub fn hint(&self, candidate: &Candidate) -> Option<String> {
+        if self.remote.is_some() {
+            return self
+                .remote_hints
+                .get(&(candidate.word.clone(), candidate.pinyin, candidate.english))
+                .cloned()
+                .flatten();
+        }
         if candidate.pinyin {
             if !self.settings.candidate_encoding {
                 return None;
@@ -992,12 +1371,12 @@ impl Session {
         self.next_buffer.clear();
         self.next_buffer.push_str(&self.buffer);
         self.next_buffer.push(lower);
-        let pinyin_next = self.pinyin_prefix(&self.next_buffer);
+        let probe = self.probe_prefixes(&self.next_buffer);
+        let pinyin_next = probe.pinyin_prefix;
         let english_continuation = self.staged.is_empty() && self.english.as_ref().is_some_and(|e| {
-            let known = e.candidates && (e.builtin.has_prefix(&self.next_buffer) || e.personal.has_prefix(&self.next_buffer));
-            let wubi = self.buffer.len() == MAX_CODE_LEN
-                && self.pool.iter().any(|entry| !entry.is_pinyin() && !entry.is_english());
-            if wubi { e.mode != 0 && e.protect && known } else { e.raw || known }
+            let known = e.config.candidates && probe.english_prefix;
+            let wubi = self.buffer.len() == MAX_CODE_LEN && self.any_wubi_candidate();
+            if wubi { e.config.mode != 0 && e.config.protect && known } else { e.config.raw || known }
         });
         if lower == 'z' && !self.settings.wildcard_z && !pinyin_next && !english_continuation {
             return if self.buffer.is_empty() {
@@ -1013,7 +1392,7 @@ impl Session {
         }
         // Only Wubi can finalize on overflow. Keep a mistyped pinyin tail
         // editable instead of selecting the previous match on the user's behalf.
-        let pinyin_top = self.pool.first().is_some_and(|entry| entry.is_pinyin());
+        let pinyin_top = self.first_is_pinyin();
         if self.buffer.len() >= MAX_CODE_LEN && (pinyin_next || pinyin_top || english_continuation) {
             let limit = if english_continuation { wubi_lex::english::MAX_ENGLISH_WORD_LEN } else { MAX_PINYIN_LEN };
             if self.buffer.len() >= limit {
@@ -1031,7 +1410,7 @@ impl Session {
         if self.buffer.len() >= MAX_CODE_LEN {
             // A full code with no match is dropped and the letter starts a new
             // code, so typing continues (librime `auto_clear: max_length`).
-            if self.pool.is_empty() {
+            if self.candidate_len() == 0 {
                 // A staged phrase must not silently lose the unfinished tail.
                 // Keep it editable; ordinary Wubi retains its auto-clear rule.
                 if !self.staged.is_empty() {
@@ -1073,7 +1452,7 @@ impl Session {
                         ..Outcome::default()
                     };
                 }
-                if self.selected < self.pool.len() {
+                if self.selected < self.candidate_len() {
                     let top_word = self.pool_word_at(self.selected).unwrap_or_default().to_owned();
                     self.learn(&top_word);
                     self.reset();
@@ -1093,19 +1472,35 @@ impl Session {
         self.buffer.push(lower);
         self.composing = true;
         self.refresh(lex);
-        let protected = self.english.as_ref().is_some_and(|e| e.mode != 0 && e.protect && e.candidates
-            && (e.builtin.has_prefix(&self.buffer) || e.personal.has_prefix(&self.buffer)));
+        let protected = self.english.as_ref().is_some_and(|e| {
+            e.config.mode != 0
+                && e.config.protect
+                && e.config.candidates
+                && self.current_english_prefix()
+        });
         if self.buffer.len() == MAX_CODE_LEN && self.auto_finalize_now() && !protected {
             // Query independently of ranking/display dedup: pinyin-first may
             // hide an identical Wubi word, and later pages still count.
-            let exact = lex.lookup_exact(&self.buffer);
-            if let Some(top) = exact.first().filter(|_| {
-                self.settings.four_code_policy == FourCodePolicy::Always || exact.len() == 1
-            }) {
+            let exact_top = if let Some(remote) = self.remote.as_ref() {
+                remote.exact_top.clone().filter(|_| {
+                    self.settings.four_code_policy == FourCodePolicy::Always
+                        || remote.exact_count == 1
+                })
+            } else {
+                let exact = lex.lookup_exact(&self.buffer);
+                exact
+                    .first()
+                    .filter(|_| {
+                        self.settings.four_code_policy == FourCodePolicy::Always
+                            || exact.len() == 1
+                    })
+                    .map(|candidate| candidate.word.clone())
+            };
+            if let Some(top) = exact_top {
                 self.reset();
                 return Outcome {
                     consumed: true,
-                    commit: Some(top.word.clone()),
+                    commit: Some(top),
                     cancelled: false,
                     changed: true,
                 };
@@ -1172,10 +1567,10 @@ impl Session {
         if self.buffer.is_empty() && !self.staged.is_empty() {
             return self.commit_word(String::new());
         }
-        if self.pool.is_empty() {
-            if self.staged.is_empty() && self.english.as_ref().is_some_and(|e| e.raw) {
+        if self.candidate_len() == 0 {
+            if self.staged.is_empty() && self.english.as_ref().is_some_and(|e| e.config.raw) {
                 let mut raw = self.buffer.clone();
-                if self.english.as_ref().is_some_and(|e| e.space) { raw.push(' '); }
+                if self.english.as_ref().is_some_and(|e| e.config.space) { raw.push(' '); }
                 return self.commit_word(raw);
             }
             return if self.staged.is_empty() { Outcome::ignored() } else { Outcome::consumed_only() };
@@ -1183,7 +1578,7 @@ impl Session {
         let word = self.pool_word_at(self.selected).unwrap_or_default().to_owned();
         let append_space = self.pool_is_english_at(self.selected)
             && self.pool_is_exact_at(self.selected)
-            && self.english.as_ref().is_some_and(|e| e.space);
+            && self.english.as_ref().is_some_and(|e| e.config.space);
         self.commit_word(if append_space { format!("{word} ") } else { word })
     }
 
@@ -1212,17 +1607,21 @@ impl Session {
         let Some(index) = self.page_start().checked_add(offset) else {
             return Outcome::ignored();
         };
-        match self.pool.get(index).copied() {
-            Some(entry) => {
-                if entry.is_english() {
+        match self.candidate_flags_at(index) {
+            Some((pinyin, english)) => {
+                if english {
                     let word = self.pool_word_at(index).unwrap_or_default().to_owned();
-                    let learn = self.english.as_ref().is_some_and(|e| e.learn);
-                    let text = if self.english.as_ref().is_some_and(|e| e.space) { format!("{word} ") } else { word.clone() };
+                    let learn = self.english.as_ref().is_some_and(|e| e.config.learn);
+                    let text = if self.english.as_ref().is_some_and(|e| e.config.space) {
+                        format!("{word} ")
+                    } else {
+                        word.clone()
+                    };
                     let out = self.commit_word(text);
                     if learn { self.english_learning = Some(word); }
                     return out;
                 }
-                if entry.is_pinyin() || !self.staged.is_empty() {
+                if pinyin || !self.staged.is_empty() {
                     self.stage(index)
                 } else {
                     let word = self.pool_word_at(index).unwrap_or_default().to_owned();
@@ -1245,9 +1644,9 @@ impl Session {
         let word = match self.settings.enter_action {
             EnterAction::Clear => return self.escape(),
             EnterAction::CommitRaw => self.buffer.clone(),
-            EnterAction::CommitTopCandidate => match self.pool.get(self.selected) {
-                Some(_) => self.pool_word_at(self.selected).unwrap_or_default().to_owned(),
-                None => self.buffer.clone(),
+            EnterAction::CommitTopCandidate => match self.candidate_len() > self.selected {
+                true => self.pool_word_at(self.selected).unwrap_or_default().to_owned(),
+                false => self.buffer.clone(),
             },
         };
         self.commit_word(word)
@@ -1269,15 +1668,17 @@ impl Session {
 
     /// Move candidate selection by `delta` (wraps within the candidate list).
     pub fn move_selection(&mut self, delta: i32) -> Outcome {
-        if !self.composing || self.pool.is_empty() {
+        if !self.composing || self.candidate_len() == 0 {
             return Outcome::ignored();
         }
-        let len = self.pool.len() as i64;
+        let len = self.candidate_len() as i64;
         let next = (self.selected as i64 + delta as i64).rem_euclid(len);
         let changed = next as usize != self.selected;
+        let previous = self.selected;
         self.selected = next as usize;
-        if changed {
-            self.sync_visible();
+        if changed && !self.sync_visible() {
+            self.selected = previous;
+            return Outcome::ignored();
         }
         Outcome {
             consumed: true,
@@ -1289,20 +1690,22 @@ impl Session {
 
     /// Page through candidates by `direction` (+1 next page, -1 previous page).
     pub fn page(&mut self, direction: i32) -> Outcome {
-        if !self.composing || self.pool.is_empty() {
+        if !self.composing || self.candidate_len() == 0 {
             return Outcome::ignored();
         }
         let size = self.page_size();
-        let pages = self.pool.len().div_ceil(size);
+        let pages = self.candidate_len().div_ceil(size);
         let page =
             ((self.selected / size) as i64 + direction as i64).rem_euclid(pages as i64) as usize;
         let start = page * size;
         let row = self.selected % size;
-        let next = start + row.min(self.pool.len() - start - 1);
+        let next = start + row.min(self.candidate_len() - start - 1);
         let changed = next != self.selected;
+        let previous = self.selected;
         self.selected = next;
-        if changed {
-            self.sync_visible();
+        if changed && !self.sync_visible() {
+            self.selected = previous;
+            return Outcome::ignored();
         }
         Outcome {
             consumed: true,
@@ -1317,9 +1720,9 @@ impl Session {
         if !self.composing {
             return None;
         }
-        let word = match self.pool.get(self.selected) {
-            Some(_) => self.pool_word_at(self.selected).unwrap_or_default().to_owned(),
-            None => self.buffer.clone(),
+        let word = match self.candidate_len() > self.selected {
+            true => self.pool_word_at(self.selected).unwrap_or_default().to_owned(),
+            false => self.buffer.clone(),
         };
         self.commit_word(word).commit
     }
@@ -1410,7 +1813,13 @@ impl Session {
 
     /// Count a commit of `word` when it is one of the pinyin candidates.
     fn learn(&mut self, word: &str) {
-        if (0..self.pool.len())
+        let len = if self.remote.is_some() {
+            let remote = self.remote.as_ref().expect("remote checked");
+            remote.start + remote.items.len()
+        } else {
+            self.pool.len()
+        };
+        if (0..len)
             .any(|i| self.pool_is_pinyin_at(i) && self.pool_word_at(i) == Some(word))
         {
             self.learning.record(word);
@@ -1420,6 +1829,9 @@ impl Session {
     /// Initials for a candidate: stored directly for user phrases, derived from
     /// the selected reading for lexicon candidates only when needed.
     fn candidate_initials_at(&self, index: usize) -> String {
+        if self.remote.is_some() {
+            return self.remote_item(index).map(|item| item.initials.clone()).unwrap_or_default();
+        }
         let Some(entry) = self.pool.get(index).copied() else { return String::new(); };
         if entry.kind() == KIND_OWNED {
             let stored = self
@@ -1444,11 +1856,10 @@ impl Session {
     /// Select without committing or learning. Wubi selections only enter this
     /// path when a pinyin phrase is already being assembled.
     fn stage(&mut self, index: usize) -> Outcome {
-        let Some(entry) = self.pool.get(index).copied() else {
+        let Some((pinyin, _)) = self.candidate_flags_at(index) else {
             return Outcome::ignored();
         };
         let word = self.pool_word_at(index).unwrap_or_default().to_owned();
-        let pinyin = entry.is_pinyin();
         let initials = self.candidate_initials_at(index);
         self.staged.push(Staged {
             word,
@@ -1466,7 +1877,13 @@ impl Session {
     }
 
     fn commit_word(&mut self, word: String) -> Outcome {
-        let final_initials = (0..self.pool.len())
+        let len = if self.remote.is_some() {
+            let remote = self.remote.as_ref().expect("remote checked");
+            remote.start + remote.items.len()
+        } else {
+            self.pool.len()
+        };
+        let final_initials = (0..len)
             .find(|&i| self.pool_is_pinyin_at(i) && self.pool_word_at(i) == Some(word.as_str()))
             .map(|i| self.candidate_initials_at(i));
         let mut initials: String = self
@@ -1498,6 +1915,94 @@ impl Session {
             commit: Some(word),
             cancelled: false,
             changed: true,
+        }
+    }
+
+    /// Build the full candidate pool for a standalone query session (service-side
+    /// engine or tests). Selection and staging are reset and not observed.
+    pub fn query_build(&mut self, lex: &Lexicon, buffer: &str, staged_nonempty: bool) {
+        self.buffer.clear();
+        self.buffer.push_str(buffer);
+        self.composing = !buffer.is_empty();
+        self.inline_ascii = false;
+        self.inline_from.clear();
+        self.staged.clear();
+        self.query_staged = staged_nonempty;
+        self.refresh(lex);
+        self.query_staged = false;
+    }
+
+    pub fn query_total(&self) -> usize {
+        self.candidate_len()
+    }
+
+    pub fn query_has_wubi(&self) -> bool {
+        self.any_wubi_candidate()
+    }
+
+    pub fn query_top_pinyin(&self) -> bool {
+        self.first_is_pinyin()
+    }
+
+    /// Exact-match metadata independent of display dedup and paging.
+    pub fn query_exact(&self, lex: &Lexicon, buffer: &str) -> (usize, Option<String>) {
+        let exact = lex.lookup_exact(buffer);
+        (
+            exact.len(),
+            exact.first().map(|candidate| candidate.word.clone()),
+        )
+    }
+
+    /// Bounded candidate slice from the current local pool.
+    pub fn query_candidates(&self, start: usize, limit: usize) -> Vec<QueryCandidate> {
+        let end = start.saturating_add(limit).min(self.pool.len());
+        (start..end)
+            .filter_map(|index| self.local_query_candidate(index))
+            .collect()
+    }
+
+    fn local_query_candidate(&self, index: usize) -> Option<QueryCandidate> {
+        let entry = *self.pool.get(index)?;
+        let word = self.pool_word_at(index)?.to_owned();
+        let pinyin = entry.is_pinyin();
+        let english = entry.is_english();
+        let code = if entry.kind() == KIND_WUBI {
+            entry.code_str()
+        } else if pinyin && self.settings.candidate_encoding {
+            self.mix
+                .as_deref()
+                .and_then(|mix| mix.codes.code(&word))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let candidate = Candidate {
+            word: word.clone(),
+            code: code.clone(),
+            weight: entry.rank,
+            exact: entry.is_exact(),
+            pinyin,
+            english,
+        };
+        let hint = self.hint(&candidate);
+        let initials = self.candidate_initials_at(index);
+        Some(QueryCandidate {
+            word,
+            code,
+            weight: entry.rank,
+            exact: entry.is_exact(),
+            pinyin,
+            english,
+            initials,
+            hint,
+        })
+    }
+
+    /// Prefix metadata for a service-side query engine.
+    pub fn query_probe_local(&self, letters: &str) -> QueryProbe {
+        QueryProbe {
+            pinyin_prefix: self.pinyin_prefix(letters),
+            english_prefix: self.local_english_prefix(letters),
         }
     }
 
@@ -2656,5 +3161,194 @@ mod tests {
             }
             assert_eq!(words(&s)[0], expected);
         }
+    }
+
+    struct LocalBackend {
+        lex: Arc<Lexicon>,
+        mix: Option<Arc<Mix>>,
+        fail: bool,
+    }
+
+    impl LocalBackend {
+        fn engine(&self, request_settings: &Settings, learning: &Learning, english: Option<&QueryEnglishConfig>) -> Session {
+            let mut session = Session::new(request_settings.clone());
+            session.set_mix(self.mix.clone());
+            let mut config = config::Config::default();
+            match english {
+                Some(e) => {
+                    config.english_enabled = e.enabled;
+                    config.english_raw = e.raw;
+                    config.english_candidates = e.candidates;
+                    config.english_protect = e.protect;
+                    config.english_learn = e.learn;
+                    config.english_space = e.space;
+                    config.english_case = e.customary_case;
+                    config.english_mode = e.mode;
+                }
+                None => config.english_enabled = false,
+            }
+            let personal = english.map(|e| e.personal_words.as_slice()).unwrap_or(&[]);
+            session.configure_english(&config, personal);
+            session.learning_mut().merge(learning);
+            session
+        }
+    }
+
+    impl QueryBackend for LocalBackend {
+        fn query(&self, request: &QueryRequest<'_>) -> Option<QueryPage> {
+            if self.fail {
+                return None;
+            }
+            let mut session = self.engine(request.settings, request.learning, request.english);
+            session.query_build(&self.lex, request.buffer, request.staged_nonempty);
+            let total = session.query_total();
+            let start = request.start.min(total);
+            let candidates = session.query_candidates(start, request.limit);
+            let (exact_count, exact_top) = session.query_exact(&self.lex, request.buffer);
+            let probe = session.query_probe_local(request.buffer);
+            Some(QueryPage {
+                total,
+                start,
+                candidates,
+                exact_count,
+                exact_top,
+                has_wubi: session.query_has_wubi(),
+                top_pinyin: session.query_top_pinyin(),
+                mix_available: self.mix.is_some(),
+                english_prefix: probe.english_prefix,
+                generation: 1,
+            })
+        }
+
+        fn probe(&self, request: &QueryProbeRequest<'_>) -> Option<QueryProbe> {
+            if self.fail {
+                return None;
+            }
+            let session = self.engine(request.settings, request.learning, request.english);
+            Some(session.query_probe_local(request.buffer))
+        }
+    }
+
+    fn remote_session(
+        settings: Settings,
+        lex: &Arc<Lexicon>,
+        mix: Option<Arc<Mix>>,
+        fail: bool,
+    ) -> Session {
+        let backend = Arc::new(LocalBackend {
+            lex: Arc::clone(lex),
+            mix: mix.clone(),
+            fail,
+        });
+        let mut s = Session::new(settings);
+        s.set_query_backend(Some(backend));
+        if !fail {
+            s.set_mix(mix);
+            s.set_mix(None);
+        } else {
+            s.set_mix(mix);
+        }
+        s
+    }
+
+    fn assert_same_view(local: &Session, remote: &Session) {
+        assert_eq!(local.buffer(), remote.buffer());
+        assert_eq!(local.is_composing(), remote.is_composing());
+        assert_eq!(local.selected(), remote.selected());
+        assert_eq!(local.has_multiple_pages(), remote.has_multiple_pages());
+        assert_eq!(local.candidate_text(), remote.candidate_text());
+        assert_eq!(local.candidates(), remote.candidates());
+        for offset in 0..local.candidates().len() {
+            assert_eq!(local.candidate_group_start(offset), remote.candidate_group_start(offset));
+            assert_eq!(
+                local.hint(&local.candidates()[offset]),
+                remote.hint(&remote.candidates()[offset])
+            );
+        }
+    }
+
+    #[test]
+    fn remote_pages_match_local_mixed_input_paging_and_commit() {
+        let lex = Arc::new(test_lexicon());
+        let mix = Arc::new(Mix {
+            pinyin: PinyinLexicon::from_words(&[
+                ("ni", "你"),
+                ("ni", "尼"),
+                ("gongzuo", "工作"),
+                ("gong", "工"),
+                ("zai", "在"),
+                ("aawtxx", "某词"),
+            ]),
+            codes: ReverseIndex::new(&lex),
+        });
+        let settings = Settings { max_candidates: 3, ..Settings::default() };
+        let mut local = mixed_session(settings.clone(), &lex);
+        let mut remote = remote_session(settings.clone(), &lex, Some(mix), false);
+        for key in "gongzuo".chars() {
+            let a = local.type_letter(key, &lex);
+            let b = remote.type_letter(key, &lex);
+            assert_eq!(a, b);
+            assert_same_view(&local, &remote);
+            assert!(remote.query_generation().is_some());
+        }
+        for _ in 0..10 {
+            assert_eq!(local.page(1), remote.page(1));
+            assert_same_view(&local, &remote);
+        }
+        for _ in 0..5 {
+            assert_eq!(local.move_selection(1), remote.move_selection(1));
+            assert_same_view(&local, &remote);
+        }
+        let first_digit = local.digit(2);
+        let second_digit = remote.digit(2);
+        assert_eq!(first_digit, second_digit);
+        assert_same_view(&local, &remote);
+        for key in "ni".chars() {
+            local.type_letter(key, &lex);
+            remote.type_letter(key, &lex);
+        }
+        assert_same_view(&local, &remote);
+        let a = local.space();
+        let b = remote.space();
+        assert_eq!(a, b);
+        assert_eq!(local.learning().to_text(), remote.learning().to_text());
+    }
+
+    #[test]
+    fn remote_probe_and_failure_fall_back_to_local_data() {
+        let lex = Arc::new(test_lexicon());
+        let mix = Arc::new(Mix {
+            pinyin: PinyinLexicon::from_words(&[("ni", "你"), ("zai", "在")]),
+            codes: ReverseIndex::new(&lex),
+        });
+        let mut remote = remote_session(Settings::default(), &lex, Some(mix.clone()), false);
+        assert!(remote.z_starts_pinyin());
+        let mut config = config::Config::default();
+        config.english_enabled = true;
+        config.english_candidates = true;
+        config.english_raw = true;
+        remote.configure_english(&config, &[]);
+        // A healthy backend leaves local English unparsed.
+        assert!(remote.english.as_ref().unwrap().builtin.is_none());
+        let failing = Arc::new(LocalBackend {
+            lex: Arc::clone(&lex),
+            mix: Some(Arc::new(Mix {
+                pinyin: PinyinLexicon::from_words(&[("ni", "你"), ("zai", "在")]),
+                codes: ReverseIndex::new(&lex),
+            })),
+            fail: true,
+        });
+        remote.set_query_backend(Some(failing));
+        remote.set_mix(Some(mix.clone()));
+        remote.configure_english(&config, &[]);
+        let mut local = Session::new(Settings::default());
+        local.set_mix(Some(mix));
+        local.configure_english(&config, &[]);
+        remote.type_letter('n', &lex);
+        local.type_letter('n', &lex);
+        assert_eq!(local.candidates(), remote.candidates());
+        assert_eq!(words(&remote)[0], "你");
+        assert!(remote.query_generation().is_none());
+        assert!(remote.english.as_ref().unwrap().builtin.is_some());
     }
 }

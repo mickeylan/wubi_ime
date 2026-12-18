@@ -34,7 +34,7 @@ cargo test -p wubi-settings --example generate_icon --offline
 | `crates/wubi-ime-core` | lib | 与平台无关的输入会话状态机：组字、候选、翻页、数字选词、空格/回车/ESC/退格、四码自动上屏 |
 | `crates/wubi-cli` | bin `wubi` | 码表统计、查询、转 YAML、交互模拟 |
 | `crates/wubi-tsf` | cdylib `wubi_tsf.dll` | 最小 TSF TIP：按键捕获、组字编辑会话、候选窗（键盘/鼠标选择） |
-| `crates/wubi-lexd` | bin `wubi-lexd.exe` | 每用户词库服务：命名管道提供英文 IPA/中文释义和中文→英文反查 |
+| `crates/wubi-lexd` | bin `wubi-lexd.exe` | 每用户词库服务：命名管道提供英文 IPA/中文释义、中文→英文反查，以及 1b 五笔/拼音/联想查询会话 |
 | `crates/wubi-settings` | bin `wubi-settings.exe` | 牧龙五笔设置、用户码表管理 |
 
 ## 码表（YAML）
@@ -78,7 +78,7 @@ cargo build --release -p wubi-cli --offline
 ```
 
 `ChsWubiNew.lex`（534,113 条记录 / 199,405 个码）转换后 `data/wubi.yaml` 约 7.0 MB（6,999,104 字节）；
-生成耗时约 1.8 秒，首次读取解析约 0.65 秒。
+生成耗时约 1.8 秒；1c release 基准中首次读取解析约 264 ms（`scripts/bench-lexd.ps1`）。
 
 ## CLI
 
@@ -116,13 +116,14 @@ wubi sim [--max-candidates N] [--no-auto-finalize] [--enter raw|top] <steps...>
 - 五笔单独组字时保留四码自动上屏、第五码顶屏与数字选词直接上屏的设置行为。
 - 首字母 `z` 在能够匹配拼音或用户词首字母时参与混输，否则交给应用；组字后仍可按设置作为五笔通配符。
 - 发布配置：`opt-level="z"`、LTO、`codegen-units=1`、`panic="abort"`、`strip="symbols"`；
-  当前 `wubi_tsf.dll` 实测 **6,626,304 字节（约 6.3 MiB）**，其中嵌入了约 5.7 MB 的英语词表/释义/IPA 数据作为服务不可用时的本地回退。
+  当前 `wubi_tsf.dll` 1b 工作区 release 构建实测 **6,648,832 字节（约 6.3 MiB）**，其中嵌入了约 5.7 MB 的英语词表/释义/IPA 数据作为服务不可用时的本地回退。
 
 ### 每用户词库服务（`wubi-lexd.exe`）
 
 - 独立常驻进程只服务当前用户的命名管道 `\\.\pipe\WubiIME.Lex.<当前用户 SID>`；管道使用当前用户/SYSTEM 私有 SDDL、拒绝远程客户端，客户端连接后校验 owner SID，不注册 SYSTEM 服务。
-- 服务只提供内置英文词库的 IPA、中文释义和中文→英文精确反查；个人/行业/基础 `.mldict` 层、候选窗、按键路由和设置仍留在 TSF/本地。协议带版本握手、能力位、`Ping`、批量查询、长度/数量上限和错误码；每次候选窗刷新用一次批量请求取回全部可见英文/反查注解，服务不记录用户输入内容。
-- TSF 在 `Activate` 时后台按需启动 DLL 同目录的 `wubi-lexd.exe`；查询使用 50 ms 短超时，服务未运行、二进制缺失、超时、版本不匹配或异常时立即回退到本地嵌入词库，保持既有显示格式不变。协议与后续 1b/1c/2/3 计划见 [`docs/LEXICON_SERVICE_PLAN.md`](docs/LEXICON_SERVICE_PLAN.md)。
+- 服务提供内置英文词库的 IPA、中文释义和中文→英文精确反查；1b 进一步把五笔/拼音/联想查询、分页/probe 实现为服务端有界查询会话，服务按配置懒加载并在关闭混输/联想时释放数据，每秒轮询用户码表并递增 generation。个人/行业/基础 `.mldict` 层、候选窗、按键路由和设置仍留在 TSF/本地。协议带版本握手、能力位、`Ping`、批量/查询请求、长度/数量上限和错误码；每次候选窗刷新用一次批量请求取回全部可见英文/反查注解，服务不记录用户输入内容。
+- TSF 在 `Activate` 时后台按需启动 DLL 同目录的 `wubi-lexd.exe`；查询使用 50 ms 短超时，服务未运行、二进制缺失、超时、版本不匹配、会话失效或异常时自动重配（一次）并回退本地数据，保持既有显示格式不变；失败后打开 1 秒熔断避免按键持续等待。协议 v2 与当前 1b 本地构建/安装验证完成、尚未提交/发布且真实桌面待验收状态见 [`docs/LEXICON_SERVICE_PLAN.md`](docs/LEXICON_SERVICE_PLAN.md)。
+- 1c release 基准（工作区新增 `crates/wubi-lexd/examples/bench.rs`、`scripts/bench-lexd.ps1`，不进入安装包；未提交、未发布）：4 宿主私有内存代理约 1,001.2 MiB（本地）降至 325.0 MiB（服务模式含服务进程，约 -67.5%，单宿主多约 18.7 MiB）；本地 `y` 首键 22.1/24.8 ms（P50/P95），服务管道 `y` 首键 38.2/40.7 ms、翻页约 10.7 ms，接近 50 ms 预算。阶段 2 将优先缓存候选/注解并延迟分页；1c 未引入紧凑二进制缓存或 mmap，完整测量和结论见 [`docs/LEXICON_SERVICE_PLAN.md`](docs/LEXICON_SERVICE_PLAN.md)。
 
 ### 拼音组词与用户词
 

@@ -5,7 +5,8 @@ use crate::fullscreen;
 use crate::glossary::GlossStyle;
 use crate::learn_sink;
 use crate::learning_store;
-use crate::lexicon::{dll_dir, lexicon, snapshot, warm_mix};
+use crate::lexicon::{dll_dir, lexicon, release_mix, snapshot, warm_mix};
+use crate::service_query::ServiceBackend;
 use crate::settings_store;
 use crate::state::{lock, AssociationKey, SharedState, State};
 use crate::status_window::StatusItem;
@@ -151,7 +152,9 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
             "Activate lexicon -> {:?}",
             lexicon().err().map(|e| e.to_string())
         );
-        warm_mix();
+        // Local Mix/English data stay unloaded while the lexicon service
+        // handles queries; on service failure they are loaded lazily as the
+        // local fallback.
         // Start the optional lexicon service off the activation/key path; the
         // bilingual path falls back to the embedded local copy until it is ready.
         if let Some(dir) = crate::lexicon::dll_dir() {
@@ -235,6 +238,9 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
         // releasing it so UI/AI threads never wait on file writes.
         let mut learning = {
             let mut st = lock(&self.state);
+            if let Some(backend) = st.service_backend.take() {
+                backend.close_async();
+            }
             let mut old_session = std::mem::replace(
                 &mut st.session,
                 Session::new(wubi_ime_core::Settings::default()),
@@ -253,6 +259,7 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
             st.lexicon = None;
             st.mix = None;
             st.lexicon_generation = 0;
+            st.service_backend = None;
             st.association_index = None;
             st.association_index_key = None;
             st.association_build = None;
@@ -387,6 +394,7 @@ impl ITfKeyEventSink_Impl for EventSink_Impl {
         }
         refresh_association_index(&mut st);
         let eaten = would_consume(&st, vk);
+        note_service_state(&mut st);
         if !eaten && !is_shift(vk) {
             reset_association(&mut st);
         }
@@ -484,6 +492,7 @@ impl ITfKeyEventSink_Impl for EventSink_Impl {
             };
             let was_inline = st.session.is_inline_ascii();
             let (consumed, op) = process_key(&mut st, &lex, vk);
+            note_service_state(&mut st);
             if consumed {
                 // Invalidate mouse targets from the old query while a document
                 // edit is pending. Expansion itself survives normal typing.
@@ -1699,6 +1708,11 @@ fn apply_config(st: &mut State, activating: bool) {
     if !st.association_enabled {
         clear_association(st);
     }
+    if !st.session.settings().pinyin_mix && !st.association_enabled {
+        st.mix = None;
+        st.session.set_mix(None);
+        release_mix();
+    }
     refresh_association_index(st);
     if activating {
         st.chinese = !config.default_english;
@@ -1758,11 +1772,41 @@ fn refresh_english_before_composition(state: &SharedState, vk: u16) {
     });
 }
 
+fn ensure_service_backend(st: &mut State) {
+    if st.service_backend.is_none() {
+        let backend = Arc::new(ServiceBackend::new());
+        st.service_backend = Some(Arc::clone(&backend));
+        st.session.set_query_backend(Some(backend));
+    }
+}
+
+/// Apply the local Mix loading/release policy after service health changes.
+/// While the service is healthy, the local Mix is not needed; when the service
+/// fails, warm it in the background and build the local association index as
+/// fallback.
+fn note_service_state(st: &mut State) {
+    let Some(backend) = st.service_backend.as_ref() else {
+        return;
+    };
+    if backend.failed() {
+        let need_mix = st.session.settings().pinyin_mix || st.association_enabled;
+        if need_mix && st.mix.is_none() {
+            warm_mix();
+        }
+        refresh_association_index(st);
+    } else if backend.healthy() && !st.session.is_composing() && st.mix.is_some() {
+        st.mix = None;
+        st.session.set_mix(None);
+        release_mix();
+    }
+}
+
 fn attach_tables(st: &mut State) {
     // Never swap lookup data while candidates from the old table are active.
     if st.session.is_composing() {
         return;
     }
+    ensure_service_backend(st);
     match snapshot() {
         Ok((lex, mix, generation)) => {
             let changed = st
@@ -1771,15 +1815,6 @@ fn attach_tables(st: &mut State) {
                 .is_none_or(|old| !Arc::ptr_eq(old, &lex));
             st.lexicon = Some(lex);
             st.lexicon_generation = generation;
-            let mix_changed = match (&st.mix, &mix) {
-                (None, None) => false,
-                (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
-                _ => true,
-            };
-            if mix_changed {
-                st.session.set_mix(mix.clone());
-                st.mix = mix;
-            }
             if changed && st.association_store.is_none() {
                 if let Some(appdata) = std::env::var_os("APPDATA") {
                     st.association_store = Some(
@@ -1791,6 +1826,55 @@ fn attach_tables(st: &mut State) {
                         .association_store(),
                     );
                 }
+            }
+            let (healthy, failed) = st
+                .service_backend
+                .as_ref()
+                .map(|backend| (backend.healthy(), backend.failed()))
+                .unwrap_or((false, false));
+            let pinyin_mix = st.session.settings().pinyin_mix;
+            if healthy && !failed {
+                if st.mix.is_some() {
+                    st.mix = None;
+                    st.session.set_mix(None);
+                    release_mix();
+                }
+                return;
+            }
+            if failed {
+                let need_mix = pinyin_mix || st.association_enabled;
+                if need_mix {
+                    let mix_changed = match (&st.mix, &mix) {
+                        (None, None) => false,
+                        (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
+                        _ => true,
+                    };
+                    if mix_changed {
+                        st.session.set_mix(mix.clone());
+                        st.mix = mix;
+                    }
+                    if st.mix.is_none() {
+                        warm_mix();
+                    }
+                } else {
+                    if st.mix.is_some() {
+                        st.mix = None;
+                        st.session.set_mix(None);
+                        release_mix();
+                    }
+                }
+                return;
+            }
+            // Backend not attempted/healthy yet: accept an already-loaded
+            // local Mix snapshot only as fallback data, never warm it here.
+            let mix_changed = match (&st.mix, &mix) {
+                (None, None) => false,
+                (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
+                _ => true,
+            };
+            if mix_changed {
+                st.session.set_mix(mix.clone());
+                st.mix = mix;
             }
         }
         Err(error) => {
@@ -1816,6 +1900,15 @@ fn association_snapshot_key(st: &State) -> Option<AssociationKey> {
 /// on the key path; the previous index stays available until its replacement
 /// is complete.
 fn refresh_association_index(st: &mut State) {
+    if st.service_backend.as_ref().is_some_and(|backend| !backend.failed()) {
+        // The service-side association index is authoritative while the
+        // service is available; avoid building another local Mix-derived index.
+        st.association_index = None;
+        st.association_index_key = None;
+        st.association_build = None;
+        st.association_build_key = None;
+        return;
+    }
     if let Some(receiver) = st.association_build.as_ref() {
         match receiver.try_recv() {
             Ok((key, index)) => {
@@ -2233,19 +2326,66 @@ fn association_commit_success(st: &mut State, word: &str) {
         .filter(|_| st.association_learn)
         .and_then(|store| store.suggest(word, limit).ok())
         .unwrap_or_default();
-    if let Some(index) = &st.association_index {
-        for prefix in [st.association_context.as_str(), word] {
-            for suffix in index.suggest(prefix, st.association_single, limit) {
+    let backend = st
+        .service_backend
+        .as_ref()
+        .filter(|backend| !backend.failed())
+        .cloned();
+    let service_used = if let Some(backend) = backend.as_ref() {
+        let mut service_items = Vec::new();
+        let mut prefixes = vec![st.association_context.as_str(), word];
+        if prefixes[0] == prefixes[1] {
+            prefixes.pop();
+        }
+        let mut service_ok = true;
+        for prefix in prefixes {
+            let Some(hits) = backend.associate(prefix, st.association_single, limit) else {
+                service_ok = false;
+                break;
+            };
+            for suffix in hits {
+                if service_items.len() >= limit {
+                    break;
+                }
+                if !service_items.iter().any(|item| item == &suffix) {
+                    service_items.push(suffix);
+                }
+            }
+        }
+        if service_ok {
+            for suffix in service_items {
                 if items.len() >= limit {
                     break;
                 }
-                if !items.iter().any(|item| item == suffix) {
-                    items.push(suffix.to_string());
+                if !items.iter().any(|item| item == &suffix) {
+                    items.push(suffix);
                 }
             }
-            if prefix == word {
-                break;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if !service_used {
+        if let Some(index) = &st.association_index {
+            for prefix in [st.association_context.as_str(), word] {
+                for suffix in index.suggest(prefix, st.association_single, limit) {
+                    if items.len() >= limit {
+                        break;
+                    }
+                    if !items.iter().any(|item| item == suffix) {
+                        items.push(suffix.to_string());
+                    }
+                }
+                if prefix == word {
+                    break;
+                }
             }
+        } else if backend.is_some() {
+            warm_mix();
+            refresh_association_index(st);
         }
     }
     st.association_items = items;

@@ -9,7 +9,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 
 pub const MAGIC: [u8; 2] = *b"WL";
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 /// Largest accepted frame payload, including the four-byte header.
 pub const MAX_FRAME: usize = 64 * 1024;
 /// Largest number of words in either half of one batch query.
@@ -25,14 +25,37 @@ pub const MAX_REVERSE_LIMIT: u32 = 8;
 pub const CAP_ENGLISH: u32 = 1;
 /// Chinese-to-English exact reverse lookup.
 pub const CAP_REVERSE: u32 = 2;
-pub const CAPABILITIES: u32 = CAP_ENGLISH | CAP_REVERSE;
+/// Bounded Wubi/Pinyin/English/association query sessions.
+pub const CAP_QUERY: u32 = 4;
+pub const CAP_ASSOCIATION: u32 = 8;
+pub const CAPABILITIES: u32 = CAP_ENGLISH | CAP_REVERSE | CAP_QUERY | CAP_ASSOCIATION;
+/// Largest candidate window returned by one query page.
+pub const MAX_QUERY_WINDOW: usize = 36;
+/// Longest composition buffer accepted by a query.
+pub const MAX_BUFFER_BYTES: usize = 256;
+/// Largest personal English word list accepted in one query configuration.
+pub const MAX_PERSONAL_WORDS: usize = 10_000;
+/// Largest association suggestion limit.
+pub const MAX_ASSOCIATION_LIMIT: u32 = 16;
+/// Learning text is bounded by the frame plus this explicit field limit.
+pub const MAX_LEARNING_BYTES: usize = 48 * 1024;
 
 const KIND_HELLO: u8 = 1;
 const KIND_PING: u8 = 2;
 const KIND_BATCH: u8 = 3;
+const KIND_QUERY_CONFIGURE: u8 = 4;
+const KIND_QUERY_REFRESH: u8 = 5;
+const KIND_QUERY_PROBE: u8 = 6;
+const KIND_ASSOCIATE: u8 = 7;
+const KIND_QUERY_CLOSE: u8 = 8;
 const KIND_HELLO_OK: u8 = 0x81;
 const KIND_PONG: u8 = 0x82;
 const KIND_BATCH_OK: u8 = 0x83;
+const KIND_QUERY_CONFIGURED: u8 = 0x84;
+const KIND_QUERY_PAGE: u8 = 0x85;
+const KIND_QUERY_PROBED: u8 = 0x86;
+const KIND_ASSOCIATIONS: u8 = 0x87;
+const KIND_CLOSED: u8 = 0x88;
 const KIND_ERROR: u8 = 0x8f;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,6 +83,7 @@ pub enum ErrorCode {
     BadRequest,
     TooLarge,
     Internal,
+    SessionUnknown,
 }
 
 impl ErrorCode {
@@ -69,6 +93,7 @@ impl ErrorCode {
             Self::BadRequest => 2,
             Self::TooLarge => 3,
             Self::Internal => 4,
+            Self::SessionUnknown => 5,
         }
     }
 
@@ -78,6 +103,7 @@ impl ErrorCode {
             2 => Self::BadRequest,
             3 => Self::TooLarge,
             4 => Self::Internal,
+            5 => Self::SessionUnknown,
             _ => return None,
         })
     }
@@ -90,8 +116,80 @@ impl fmt::Display for ErrorCode {
             Self::BadRequest => "bad request",
             Self::TooLarge => "request or response too large",
             Self::Internal => "internal error",
+            Self::SessionUnknown => "query session is unknown",
         })
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuerySettings {
+    pub pinyin_mix: bool,
+    pub max_candidates: u32,
+    pub candidate_order: u8,
+    pub candidate_encoding: bool,
+    pub pinyin_hint: bool,
+    pub dedup_candidates: bool,
+    pub group_candidates: bool,
+}
+
+impl Default for QuerySettings {
+    fn default() -> Self {
+        Self {
+            pinyin_mix: true,
+            max_candidates: 5,
+            candidate_order: 0,
+            candidate_encoding: true,
+            pinyin_hint: true,
+            dedup_candidates: true,
+            group_candidates: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueryEnglish {
+    pub enabled: bool,
+    pub raw: bool,
+    pub candidates: bool,
+    pub protect: bool,
+    pub learn: bool,
+    pub space: bool,
+    pub customary_case: bool,
+    pub mode: u32,
+    pub personal: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueryCandidate {
+    pub word: String,
+    pub code: String,
+    pub weight: u32,
+    pub exact: bool,
+    pub pinyin: bool,
+    pub english: bool,
+    pub initials: String,
+    pub hint: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QueryPage {
+    pub total: u32,
+    pub start: u32,
+    pub candidates: Vec<QueryCandidate>,
+    pub exact_count: u32,
+    pub exact_top: Option<String>,
+    pub has_wubi: bool,
+    pub top_pinyin: bool,
+    pub mix_available: bool,
+    pub english_prefix: bool,
+    pub generation: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QueryProbeResult {
+    pub pinyin_prefix: bool,
+    pub english_prefix: bool,
+    pub generation: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,6 +203,32 @@ pub enum Request {
         reverse: Vec<String>,
         reverse_limit: u32,
     },
+    QueryConfigure {
+        session: u64,
+        settings: QuerySettings,
+        english: Option<QueryEnglish>,
+        learning: String,
+    },
+    QueryRefresh {
+        session: u64,
+        buffer: String,
+        staged_nonempty: bool,
+        start: u32,
+        limit: u32,
+    },
+    QueryProbe {
+        session: u64,
+        buffer: String,
+    },
+    Associate {
+        session: u64,
+        prefix: String,
+        allow_single: bool,
+        limit: u32,
+    },
+    QueryClose {
+        session: u64,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,6 +239,13 @@ pub enum Response {
     },
     Pong,
     Batch(BatchResult),
+    QueryConfigured {
+        generation: u64,
+    },
+    QueryPage(QueryPage),
+    QueryProbed(QueryProbeResult),
+    Associations(Vec<String>),
+    Closed,
     Error(ErrorCode),
 }
 
@@ -208,6 +339,14 @@ impl Encoder {
         self.buf.extend_from_slice(&value.to_le_bytes());
     }
 
+    fn put_u64(&mut self, value: u64) {
+        self.buf.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_bool(&mut self, value: bool) {
+        self.buf.push(u8::from(value));
+    }
+
     fn put_str(&mut self, value: &str, max: usize) -> Result<(), ProtoError> {
         if value.len() > max {
             return Err(ProtoError::TooLarge(value.len()));
@@ -262,6 +401,19 @@ impl<'a> Decoder<'a> {
         Ok(u32::from_le_bytes(bytes))
     }
 
+    fn u64(&mut self) -> Result<u64, ProtoError> {
+        let bytes: [u8; 8] = self.take(8)?.try_into().map_err(|_| ProtoError::Malformed)?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn bool(&mut self) -> Result<bool, ProtoError> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(ProtoError::Malformed),
+        }
+    }
+
     fn string(&mut self, max: usize) -> Result<String, ProtoError> {
         let len = self.u32()? as usize;
         if len > max {
@@ -286,6 +438,102 @@ impl<'a> Decoder<'a> {
             Err(ProtoError::Malformed)
         }
     }
+}
+
+fn put_query_settings(out: &mut Encoder, settings: &QuerySettings) {
+    out.put_bool(settings.pinyin_mix);
+    out.put_u32(settings.max_candidates);
+    out.put_u8(settings.candidate_order);
+    out.put_bool(settings.candidate_encoding);
+    out.put_bool(settings.pinyin_hint);
+    out.put_bool(settings.dedup_candidates);
+    out.put_bool(settings.group_candidates);
+}
+
+fn get_query_settings(input: &mut Decoder<'_>) -> Result<QuerySettings, ProtoError> {
+    Ok(QuerySettings {
+        pinyin_mix: input.bool()?,
+        max_candidates: input.u32()?,
+        candidate_order: input.u8()?,
+        candidate_encoding: input.bool()?,
+        pinyin_hint: input.bool()?,
+        dedup_candidates: input.bool()?,
+        group_candidates: input.bool()?,
+    })
+}
+
+fn put_query_english(out: &mut Encoder, english: &QueryEnglish) -> Result<(), ProtoError> {
+    if english.personal.len() > MAX_PERSONAL_WORDS {
+        return Err(ProtoError::TooLarge(english.personal.len()));
+    }
+    out.put_bool(english.enabled);
+    out.put_bool(english.raw);
+    out.put_bool(english.candidates);
+    out.put_bool(english.protect);
+    out.put_bool(english.learn);
+    out.put_bool(english.space);
+    out.put_bool(english.customary_case);
+    out.put_u32(english.mode);
+    out.put_u32(english.personal.len() as u32);
+    for word in &english.personal {
+        out.put_str(word, MAX_WORD_BYTES)?;
+    }
+    Ok(())
+}
+
+fn get_query_english(input: &mut Decoder<'_>) -> Result<QueryEnglish, ProtoError> {
+    let enabled = input.bool()?;
+    let raw = input.bool()?;
+    let candidates = input.bool()?;
+    let protect = input.bool()?;
+    let learn = input.bool()?;
+    let space = input.bool()?;
+    let customary_case = input.bool()?;
+    let mode = input.u32()?;
+    let count = input.u32()? as usize;
+    if count > MAX_PERSONAL_WORDS {
+        return Err(ProtoError::TooLarge(count));
+    }
+    let mut personal = Vec::with_capacity(count);
+    for _ in 0..count {
+        personal.push(input.string(MAX_WORD_BYTES)?);
+    }
+    Ok(QueryEnglish {
+        enabled,
+        raw,
+        candidates,
+        protect,
+        learn,
+        space,
+        customary_case,
+        mode,
+        personal,
+    })
+}
+
+fn put_query_candidate(out: &mut Encoder, candidate: &QueryCandidate) -> Result<(), ProtoError> {
+    out.put_str(&candidate.word, MAX_STRING_BYTES)?;
+    out.put_str(&candidate.code, MAX_WORD_BYTES)?;
+    out.put_u32(candidate.weight);
+    out.put_bool(candidate.exact);
+    out.put_bool(candidate.pinyin);
+    out.put_bool(candidate.english);
+    out.put_str(&candidate.initials, MAX_WORD_BYTES)?;
+    out.put_opt_str(candidate.hint.as_deref())?;
+    Ok(())
+}
+
+fn get_query_candidate(input: &mut Decoder<'_>) -> Result<QueryCandidate, ProtoError> {
+    Ok(QueryCandidate {
+        word: input.string(MAX_STRING_BYTES)?,
+        code: input.string(MAX_WORD_BYTES)?,
+        weight: input.u32()?,
+        exact: input.bool()?,
+        pinyin: input.bool()?,
+        english: input.bool()?,
+        initials: input.string(MAX_WORD_BYTES)?,
+        hint: input.opt_string()?,
+    })
 }
 
 fn encode_request(request: &Request) -> Result<Vec<u8>, ProtoError> {
@@ -317,6 +565,70 @@ fn encode_request(request: &Request) -> Result<Vec<u8>, ProtoError> {
                 out.put_str(word, MAX_WORD_BYTES)?;
             }
             out.put_u32(*reverse_limit);
+            out.finish()
+        }
+        Request::QueryConfigure {
+            session,
+            settings,
+            english,
+            learning,
+        } => {
+            let mut out = Encoder::new(KIND_QUERY_CONFIGURE);
+            out.put_u64(*session);
+            put_query_settings(&mut out, settings);
+            match english {
+                Some(english) => {
+                    out.put_u8(1);
+                    put_query_english(&mut out, english)?;
+                }
+                None => out.put_u8(0),
+            }
+            out.put_str(learning, MAX_LEARNING_BYTES)?;
+            out.finish()
+        }
+        Request::QueryRefresh {
+            session,
+            buffer,
+            staged_nonempty,
+            start,
+            limit,
+        } => {
+            if *limit as usize > MAX_QUERY_WINDOW {
+                return Err(ProtoError::TooLarge(*limit as usize));
+            }
+            let mut out = Encoder::new(KIND_QUERY_REFRESH);
+            out.put_u64(*session);
+            out.put_str(buffer, MAX_BUFFER_BYTES)?;
+            out.put_bool(*staged_nonempty);
+            out.put_u32(*start);
+            out.put_u32(*limit);
+            out.finish()
+        }
+        Request::QueryProbe { session, buffer } => {
+            let mut out = Encoder::new(KIND_QUERY_PROBE);
+            out.put_u64(*session);
+            out.put_str(buffer, MAX_BUFFER_BYTES)?;
+            out.finish()
+        }
+        Request::Associate {
+            session,
+            prefix,
+            allow_single,
+            limit,
+        } => {
+            if *limit > MAX_ASSOCIATION_LIMIT {
+                return Err(ProtoError::TooLarge(*limit as usize));
+            }
+            let mut out = Encoder::new(KIND_ASSOCIATE);
+            out.put_u64(*session);
+            out.put_str(prefix, MAX_BUFFER_BYTES)?;
+            out.put_bool(*allow_single);
+            out.put_u32(*limit);
+            out.finish()
+        }
+        Request::QueryClose { session } => {
+            let mut out = Encoder::new(KIND_QUERY_CLOSE);
+            out.put_u64(*session);
             out.finish()
         }
     }
@@ -357,6 +669,61 @@ fn decode_request(payload: &[u8]) -> Result<Request, ProtoError> {
                 reverse_limit,
             }
         }
+        KIND_QUERY_CONFIGURE => {
+            let session = input.u64()?;
+            let settings = get_query_settings(&mut input)?;
+            let english = match input.u8()? {
+                0 => None,
+                1 => Some(get_query_english(&mut input)?),
+                _ => return Err(ProtoError::Malformed),
+            };
+            let learning = input.string(MAX_LEARNING_BYTES)?;
+            Request::QueryConfigure {
+                session,
+                settings,
+                english,
+                learning,
+            }
+        }
+        KIND_QUERY_REFRESH => {
+            let session = input.u64()?;
+            let buffer = input.string(MAX_BUFFER_BYTES)?;
+            let staged_nonempty = input.bool()?;
+            let start = input.u32()?;
+            let limit = input.u32()?;
+            if limit as usize > MAX_QUERY_WINDOW {
+                return Err(ProtoError::TooLarge(limit as usize));
+            }
+            Request::QueryRefresh {
+                session,
+                buffer,
+                staged_nonempty,
+                start,
+                limit,
+            }
+        }
+        KIND_QUERY_PROBE => Request::QueryProbe {
+            session: input.u64()?,
+            buffer: input.string(MAX_BUFFER_BYTES)?,
+        },
+        KIND_ASSOCIATE => {
+            let session = input.u64()?;
+            let prefix = input.string(MAX_BUFFER_BYTES)?;
+            let allow_single = input.bool()?;
+            let limit = input.u32()?;
+            if limit > MAX_ASSOCIATION_LIMIT {
+                return Err(ProtoError::TooLarge(limit as usize));
+            }
+            Request::Associate {
+                session,
+                prefix,
+                allow_single,
+                limit,
+            }
+        }
+        KIND_QUERY_CLOSE => Request::QueryClose {
+            session: input.u64()?,
+        },
         _ => return Err(ProtoError::Malformed),
     };
     input.finish()?;
@@ -399,6 +766,50 @@ fn encode_response(response: &Response) -> Result<Vec<u8>, ProtoError> {
             }
             out.finish()
         }
+        Response::QueryConfigured { generation } => {
+            let mut out = Encoder::new(KIND_QUERY_CONFIGURED);
+            out.put_u64(*generation);
+            out.finish()
+        }
+        Response::QueryPage(page) => {
+            if page.candidates.len() > MAX_QUERY_WINDOW {
+                return Err(ProtoError::TooLarge(page.candidates.len()));
+            }
+            let mut out = Encoder::new(KIND_QUERY_PAGE);
+            out.put_u32(page.total);
+            out.put_u32(page.start);
+            out.put_u32(page.candidates.len() as u32);
+            for candidate in &page.candidates {
+                put_query_candidate(&mut out, candidate)?;
+            }
+            out.put_u32(page.exact_count);
+            out.put_opt_str(page.exact_top.as_deref())?;
+            out.put_bool(page.has_wubi);
+            out.put_bool(page.top_pinyin);
+            out.put_bool(page.mix_available);
+            out.put_bool(page.english_prefix);
+            out.put_u64(page.generation);
+            out.finish()
+        }
+        Response::QueryProbed(result) => {
+            let mut out = Encoder::new(KIND_QUERY_PROBED);
+            out.put_bool(result.pinyin_prefix);
+            out.put_bool(result.english_prefix);
+            out.put_u64(result.generation);
+            out.finish()
+        }
+        Response::Associations(hits) => {
+            if hits.len() > MAX_ASSOCIATION_LIMIT as usize {
+                return Err(ProtoError::TooLarge(hits.len()));
+            }
+            let mut out = Encoder::new(KIND_ASSOCIATIONS);
+            out.put_u32(hits.len() as u32);
+            for hit in hits {
+                out.put_str(hit, MAX_STRING_BYTES)?;
+            }
+            out.finish()
+        }
+        Response::Closed => Encoder::new(KIND_CLOSED).finish(),
         Response::Error(code) => {
             let mut out = Encoder::new(KIND_ERROR);
             out.put_u8(code.as_u8());
@@ -448,6 +859,57 @@ fn decode_response(payload: &[u8]) -> Result<Response, ProtoError> {
             }
             Response::Batch(BatchResult { english, reverse })
         }
+        KIND_QUERY_CONFIGURED => Response::QueryConfigured {
+            generation: input.u64()?,
+        },
+        KIND_QUERY_PAGE => {
+            let total = input.u32()?;
+            let start = input.u32()?;
+            let count = input.u32()? as usize;
+            if count > MAX_QUERY_WINDOW {
+                return Err(ProtoError::TooLarge(count));
+            }
+            let mut candidates = Vec::with_capacity(count);
+            for _ in 0..count {
+                candidates.push(get_query_candidate(&mut input)?);
+            }
+            let exact_count = input.u32()?;
+            let exact_top = input.opt_string()?;
+            let has_wubi = input.bool()?;
+            let top_pinyin = input.bool()?;
+            let mix_available = input.bool()?;
+            let english_prefix = input.bool()?;
+            let generation = input.u64()?;
+            Response::QueryPage(QueryPage {
+                total,
+                start,
+                candidates,
+                exact_count,
+                exact_top,
+                has_wubi,
+                top_pinyin,
+                mix_available,
+                english_prefix,
+                generation,
+            })
+        }
+        KIND_QUERY_PROBED => Response::QueryProbed(QueryProbeResult {
+            pinyin_prefix: input.bool()?,
+            english_prefix: input.bool()?,
+            generation: input.u64()?,
+        }),
+        KIND_ASSOCIATIONS => {
+            let count = input.u32()? as usize;
+            if count > MAX_ASSOCIATION_LIMIT as usize {
+                return Err(ProtoError::TooLarge(count));
+            }
+            let mut hits = Vec::with_capacity(count);
+            for _ in 0..count {
+                hits.push(input.string(MAX_STRING_BYTES)?);
+            }
+            Response::Associations(hits)
+        }
+        KIND_CLOSED => Response::Closed,
         KIND_ERROR => Response::Error(
             ErrorCode::from_u8(input.u8()?).ok_or(ProtoError::Malformed)?,
         ),
@@ -662,6 +1124,216 @@ mod tests {
         assert!(matches!(
             read_response(&mut payload(0x7f, &[]).as_slice()),
             Err(ProtoError::Malformed)
+        ));
+    }
+
+    #[test]
+    fn query_requests_and_responses_round_trip() {
+        let settings = QuerySettings {
+            pinyin_mix: true,
+            max_candidates: 5,
+            candidate_order: 1,
+            candidate_encoding: true,
+            pinyin_hint: false,
+            dedup_candidates: true,
+            group_candidates: true,
+        };
+        let english = QueryEnglish {
+            enabled: true,
+            raw: false,
+            candidates: true,
+            protect: true,
+            learn: false,
+            space: true,
+            customary_case: false,
+            mode: 2,
+            personal: vec!["mesh".into(), "wubi".into()],
+        };
+        roundtrip_request(Request::QueryConfigure {
+            session: 42,
+            settings: settings.clone(),
+            english: Some(english.clone()),
+            learning: "ni hao".into(),
+        });
+        roundtrip_request(Request::QueryConfigure {
+            session: 42,
+            settings: settings.clone(),
+            english: None,
+            learning: String::new(),
+        });
+        roundtrip_request(Request::QueryRefresh {
+            session: 42,
+            buffer: "shanghai".into(),
+            staged_nonempty: true,
+            start: 5,
+            limit: MAX_QUERY_WINDOW as u32,
+        });
+        roundtrip_request(Request::QueryProbe {
+            session: 42,
+            buffer: "shi".into(),
+        });
+        roundtrip_request(Request::Associate {
+            session: 42,
+            prefix: "中国".into(),
+            allow_single: true,
+            limit: MAX_ASSOCIATION_LIMIT,
+        });
+        roundtrip_request(Request::QueryClose { session: 42 });
+
+        roundtrip_response(Response::QueryConfigured { generation: 7 });
+        roundtrip_response(Response::QueryPage(QueryPage {
+            total: 1234,
+            start: 5,
+            candidates: vec![
+                QueryCandidate {
+                    word: "上海".into(),
+                    code: "hhit".into(),
+                    weight: 100,
+                    exact: true,
+                    pinyin: false,
+                    english: false,
+                    initials: String::new(),
+                    hint: Some("上海".into()),
+                },
+                QueryCandidate {
+                    word: "shanghai".into(),
+                    code: "s".into(),
+                    weight: 1,
+                    exact: false,
+                    pinyin: true,
+                    english: true,
+                    initials: vec!['s', 'h'].into_iter().collect(),
+                    hint: None,
+                },
+            ],
+            exact_count: 1,
+            exact_top: Some("上海".into()),
+            has_wubi: true,
+            top_pinyin: false,
+            mix_available: true,
+            english_prefix: true,
+            generation: 8,
+        }));
+        roundtrip_response(Response::QueryProbed(QueryProbeResult {
+            pinyin_prefix: true,
+            english_prefix: false,
+            generation: 8,
+        }));
+        roundtrip_response(Response::Associations(vec!["人民".into(), "中国".into()]));
+        roundtrip_response(Response::Closed);
+        roundtrip_response(Response::Error(ErrorCode::SessionUnknown));
+    }
+
+    #[test]
+    fn query_bounds_are_enforced() {
+        let settings = QuerySettings {
+            pinyin_mix: false,
+            max_candidates: 5,
+            candidate_order: 0,
+            candidate_encoding: false,
+            pinyin_hint: false,
+            dedup_candidates: false,
+            group_candidates: false,
+        };
+        let too_wide_page = Request::QueryRefresh {
+            session: 1,
+            buffer: "a".into(),
+            staged_nonempty: false,
+            start: 0,
+            limit: MAX_QUERY_WINDOW as u32 + 1,
+        };
+        assert!(matches!(write_request(&mut Vec::new(), &too_wide_page), Err(ProtoError::TooLarge(_))));
+        let too_long_buffer = Request::QueryRefresh {
+            session: 1,
+            buffer: "a".repeat(MAX_BUFFER_BYTES + 1),
+            staged_nonempty: false,
+            start: 0,
+            limit: 5,
+        };
+        assert!(matches!(
+            write_request(&mut Vec::new(), &too_long_buffer),
+            Err(ProtoError::TooLarge(_))
+        ));
+        let too_many_associations = Request::Associate {
+            session: 1,
+            prefix: "中".into(),
+            allow_single: false,
+            limit: MAX_ASSOCIATION_LIMIT + 1,
+        };
+        assert!(matches!(
+            write_request(&mut Vec::new(), &too_many_associations),
+            Err(ProtoError::TooLarge(_))
+        ));
+        let too_long_learning = Request::QueryConfigure {
+            session: 1,
+            settings: settings.clone(),
+            english: None,
+            learning: "x".repeat(MAX_LEARNING_BYTES + 1),
+        };
+        assert!(matches!(
+            write_request(&mut Vec::new(), &too_long_learning),
+            Err(ProtoError::TooLarge(_))
+        ));
+        let too_many_personal = Request::QueryConfigure {
+            session: 1,
+            settings,
+            english: Some(QueryEnglish {
+                enabled: true,
+                raw: false,
+                candidates: false,
+                protect: false,
+                learn: false,
+                space: false,
+                customary_case: false,
+                mode: 0,
+                personal: vec!["a".into(); MAX_PERSONAL_WORDS + 1],
+            }),
+            learning: String::new(),
+        };
+        assert!(matches!(
+            write_request(&mut Vec::new(), &too_many_personal),
+            Err(ProtoError::TooLarge(_))
+        ));
+        let too_many_candidates = Response::QueryPage(QueryPage {
+            total: 0,
+            start: 0,
+            candidates: Vec::new(),
+            exact_count: 0,
+            exact_top: None,
+            has_wubi: false,
+            top_pinyin: false,
+            mix_available: false,
+            english_prefix: false,
+            generation: 0,
+        });
+        roundtrip_response(too_many_candidates);
+        let oversized_page = Response::QueryPage(QueryPage {
+            total: 0,
+            start: 0,
+            candidates: vec![
+                QueryCandidate {
+                    word: "中".into(),
+                    code: "k".into(),
+                    weight: 0,
+                    exact: false,
+                    pinyin: false,
+                    english: false,
+                    initials: String::new(),
+                    hint: None,
+                };
+                MAX_QUERY_WINDOW + 1
+            ],
+            exact_count: 0,
+            exact_top: None,
+            has_wubi: false,
+            top_pinyin: false,
+            mix_available: false,
+            english_prefix: false,
+            generation: 0,
+        });
+        assert!(matches!(
+            write_response(&mut Vec::new(), &oversized_page),
+            Err(ProtoError::TooLarge(_))
         ));
     }
 

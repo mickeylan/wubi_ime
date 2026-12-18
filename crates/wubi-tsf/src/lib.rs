@@ -25,6 +25,7 @@ mod guids;
 mod learn_sink;
 mod learning_store;
 mod lexicon;
+mod service_query;
 mod settings_store;
 mod state;
 mod status_window;

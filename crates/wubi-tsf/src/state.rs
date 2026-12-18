@@ -2,6 +2,7 @@
 
 use crate::candidate_window::CandidateWindow;
 use crate::glossary::{GlossStyle, Glossary};
+use crate::service_query::ServiceBackend;
 use crate::status_window::StatusWindow;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
@@ -42,6 +43,9 @@ pub struct State {
     pub mix: Option<Arc<Mix>>,
     /// Generation of the paired lexicon/mix snapshot held by this state.
     pub lexicon_generation: u64,
+    /// Bounded query session against `wubi-lexd.exe`; local data remains as
+    /// fallback when the service is unavailable.
+    pub service_backend: Option<Arc<ServiceBackend>>,
     /// Cached with the current lexicon; never rebuilt for each suggestion.
     pub association_index: Option<Arc<AssociationIndex>>,
     /// Snapshot pairing `(lexicon ptr, mix ptr)` the cached index was built for.
@@ -141,6 +145,7 @@ impl State {
             lexicon: None,
             mix: None,
             lexicon_generation: 0,
+            service_backend: None,
             association_index: None,
             association_index_key: None,
             association_build: None,
