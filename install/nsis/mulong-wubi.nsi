@@ -99,10 +99,30 @@ FunctionEnd
   ${EndIf}
 !macroend
 
+!macro StopLex
+  ${If} ${FileExists} "$INSTDIR\${WUBI_LEXD}"
+    System::Call 'kernel32::SetEnvironmentVariableW(w "MULONG_LEXD_EXE", w "$INSTDIR\${WUBI_LEXD}") i .r0'
+    nsExec::ExecToStack `"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "Get-Process -Name wubi-lexd -ErrorAction SilentlyContinue | Where-Object { $$_.Path -eq $$env:MULONG_LEXD_EXE } | Stop-Process -Force -ErrorAction Stop; exit 0"`
+    Pop $0
+    Pop $1
+    ${If} $0 != 0
+      MessageBox MB_ICONSTOP|MB_OK "无法停止本地词库服务。请关闭 wubi-lexd.exe 后重试。"
+      Abort
+    ${EndIf}
+  ${EndIf}
+!macroend
+
 Function StartAI
   ReadRegStr $0 HKCU "${WUBI_RUN_KEY}" "${WUBI_RUN_VALUE}"
   ${If} $0 == '"$INSTDIR\${WUBI_AI}"'
     Exec '"$WINDIR\explorer.exe" "$INSTDIR\${WUBI_AI}"'
+  ${EndIf}
+FunctionEnd
+
+Function StartLex
+  ReadRegStr $0 HKCU "${WUBI_RUN_KEY}" "${WUBI_LEX_RUN_VALUE}"
+  ${If} $0 == '"$INSTDIR\${WUBI_LEXD}"'
+    Exec '"$WINDIR\explorer.exe" "$INSTDIR\${WUBI_LEXD}"'
   ${EndIf}
 FunctionEnd
 
@@ -115,6 +135,7 @@ Function RequireBaseInstall
   ${OrIfNot} ${FileExists} "$INSTDIR\${WUBI_DLL}"
   ${OrIfNot} ${FileExists} "$INSTDIR\llama.dll"
   ${OrIfNot} ${FileExists} "$INSTDIR\${WUBI_AI}"
+  ${OrIfNot} ${FileExists} "$INSTDIR\${WUBI_LEXD}"
     MessageBox MB_ICONSTOP|MB_OK "请先安装配套的牧龙五笔 ${PRODUCT_VERSION} 基础包。"
     Abort
   ${EndIf}
@@ -197,10 +218,12 @@ Section "牧龙五笔"
   SetShellVarContext all
   SetOutPath "$INSTDIR"
   !insertmacro StopAI
+  !insertmacro StopLex
   ${If} $DisableOldGpu == 1
     !insertmacro Retire "${WUBI_GPU_BACKEND}"
   ${EndIf}
   !insertmacro Retire "${WUBI_SETTINGS}"
+  !insertmacro Retire "${WUBI_LEXD}"
   !insertmacro Retire "${WUBI_DLL}"
   !insertmacro WUBI_CORE_PAYLOAD
   Call InstallCodeTable
@@ -223,6 +246,7 @@ Section "牧龙五笔"
   CreateShortcut "$SMPROGRAMS\牧龙五笔设置.lnk" "$INSTDIR\${WUBI_SETTINGS}" "" "$INSTDIR\${WUBI_ICON}"
   Call RegisterTextService
   WriteRegStr HKCU "${WUBI_RUN_KEY}" "${WUBI_RUN_VALUE}" '"$INSTDIR\${WUBI_AI}"'
+  WriteRegStr HKCU "${WUBI_RUN_KEY}" "${WUBI_LEX_RUN_VALUE}" '"$INSTDIR\${WUBI_LEXD}"'
   ${IfNot} ${FileExists} "$WINDIR\Sysnative\msvcp140.dll"
   ${OrIfNot} ${FileExists} "$WINDIR\Sysnative\vcruntime140.dll"
   ${OrIfNot} ${FileExists} "$WINDIR\Sysnative\vcruntime140_1.dll"
@@ -231,6 +255,7 @@ Section "牧龙五笔"
   ${Else}
     Call StartAI
   ${EndIf}
+  Call StartLex
 SectionEnd
 
 Section "Uninstall"
@@ -238,8 +263,10 @@ Section "Uninstall"
   SetShellVarContext all
   StrCpy $INSTDIR "$PROGRAMFILES64\${WUBI_INSTALL_DIR}"
   !insertmacro StopAI
+  !insertmacro StopLex
   System::Call 'input.dll::InstallLayoutOrTip(w "${WUBI_PROFILE_STRING}", i 1) i .r0'
   DeleteRegValue HKCU "${WUBI_RUN_KEY}" "${WUBI_RUN_VALUE}"
+  DeleteRegValue HKCU "${WUBI_RUN_KEY}" "${WUBI_LEX_RUN_VALUE}"
   DeleteRegKey HKLM "${WUBI_TIP_KEY}"
   DeleteRegKey HKLM "${WUBI_CLSID_KEY}"
   DeleteRegKey HKLM "${WUBI_UNINST_KEY}"
@@ -252,6 +279,8 @@ Section "Uninstall"
   Delete "$INSTDIR\wubi-settings.exe.old-*"
   Delete "$INSTDIR\wubi.exe"
   Delete "$INSTDIR\wubi-ai.exe"
+  Delete "$INSTDIR\wubi-lexd.exe"
+  Delete "$INSTDIR\wubi-lexd.exe.old-*"
   Delete "$INSTDIR\mulong.ico"
   Delete "$INSTDIR\wubi-roots.jpg"
   Delete "$INSTDIR\wubi.yaml"

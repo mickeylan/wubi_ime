@@ -19,9 +19,11 @@
   File "${PAYLOAD}\wubi_tsf.dll"
   File "${PAYLOAD}\wubi-settings.exe"
   File "${PAYLOAD}\wubi.exe"
+  File "${PAYLOAD}\wubi-lexd.exe"
   File "${PAYLOAD}\mulong.ico"
   File "${PAYLOAD}\wubi-roots.jpg"
-  ; English wordlist, glossary and IPA data embedded in wubi_tsf.dll.
+  ; English wordlist, glossary and IPA data embedded in wubi_tsf.dll and
+  ; wubi-lexd.exe (the local fallback and the per-user lexicon service).
   SetOutPath "$INSTDIR\licenses"
   File "${PAYLOAD}\licenses\qingjian-dicts-NOTICE.txt"
   File "${PAYLOAD}\licenses\CC-BY-SA-4.0.txt"

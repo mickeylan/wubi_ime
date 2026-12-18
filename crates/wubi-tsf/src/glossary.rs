@@ -305,13 +305,178 @@ pub fn styled_annotation_text(entry: &Entry, style: GlossStyle) -> String {
 /// Annotation for an English candidate from the embedded wordlist: stored IPA
 /// first (next to the English word), then the stored Chinese gloss. Missing
 /// fields are skipped, controls are flattened and the style limit applies.
+/// The per-user lexicon service is asked first; a missing or failing service
+/// falls back to this process's embedded copy.
 pub fn english_annotation(word: &str, style: GlossStyle) -> String {
+    english_annotations(&[word.to_owned()], style)
+        .pop()
+        .unwrap_or_default()
+}
+
+/// Batch form for the candidate window: one service round trip for all
+/// visible English words, with the local embedded copy as fallback.
+pub fn english_annotations(words: &[String], style: GlossStyle) -> Vec<String> {
+    if words.is_empty() {
+        return Vec::new();
+    }
+    if let Some(result) = service_batch(words, &[]) {
+        if result.english.len() == words.len() {
+            return result
+                .english
+                .iter()
+                .map(|info| format_english(info.ipa.as_deref(), info.gloss.as_deref(), style))
+                .collect();
+        }
+    }
+    words
+        .iter()
+        .map(|word| english_annotation_local(word, style))
+        .collect()
+}
+
+/// English annotation for a Chinese candidate from the embedded reverse index:
+/// the highest-frequency matching word with its stored part of speech and
+/// stored IPA. Missing fields are skipped, controls are flattened and the
+/// style limit applies. Nothing is invented on a miss.
+pub fn chinese_english_annotation(word: &str, style: GlossStyle) -> String {
+    chinese_english_annotations(&[word.to_owned()], style)
+        .pop()
+        .unwrap_or_default()
+}
+
+/// Batch form of the Chinese-to-English candidate annotation.
+pub fn chinese_english_annotations(words: &[String], style: GlossStyle) -> Vec<String> {
+    if words.is_empty() {
+        return Vec::new();
+    }
+    if let Some(result) = service_batch(&[], words) {
+        if result.reverse.len() == words.len() {
+            return result
+                .reverse
+                .iter()
+                .map(|hits| {
+                    hits.first()
+                        .map(|hit| {
+                            format_reverse(hit.pos.as_deref(), &hit.spelling, hit.ipa.as_deref(), style)
+                        })
+                        .unwrap_or_default()
+                })
+                .collect();
+        }
+    }
+    words
+        .iter()
+        .map(|word| chinese_english_annotation_local(word, style))
+        .collect()
+}
+
+/// One combined batch for the candidate window. `english[i]` selects the
+/// English candidate annotation; otherwise an already present `.mldict`
+/// annotation is kept and a missing one gets the Chinese-to-English reverse
+/// annotation. One pipe round trip covers all visible words; failure falls
+/// back to the local embedded copy without changing output.
+pub fn bilingual_annotations(
+    words: &[String],
+    english: &[bool],
+    existing: &[String],
+    style: GlossStyle,
+) -> Vec<String> {
+    let count = words.len();
+    let mut out = vec![String::new(); count];
+    let mut english_indices = Vec::new();
+    let mut reverse_indices = Vec::new();
+    for index in 0..count {
+        if english.get(index).copied().unwrap_or(false) {
+            english_indices.push(index);
+        } else if let Some(note) = existing.get(index).filter(|note| !note.is_empty()) {
+            out[index] = note.clone();
+        } else {
+            reverse_indices.push(index);
+        }
+    }
+    let english_words: Vec<String> = english_indices
+        .iter()
+        .map(|&index| words[index].clone())
+        .collect();
+    let reverse_words: Vec<String> = reverse_indices
+        .iter()
+        .map(|&index| words[index].clone())
+        .collect();
+    if let Some(result) = service_batch(&english_words, &reverse_words) {
+        if result.english.len() == english_words.len()
+            && result.reverse.len() == reverse_words.len()
+        {
+            for (&index, info) in english_indices.iter().zip(result.english.iter()) {
+                out[index] = format_english(info.ipa.as_deref(), info.gloss.as_deref(), style);
+            }
+            for (&index, hits) in reverse_indices.iter().zip(result.reverse.iter()) {
+                out[index] = hits
+                    .first()
+                    .map(|hit| {
+                        format_reverse(hit.pos.as_deref(), &hit.spelling, hit.ipa.as_deref(), style)
+                    })
+                    .unwrap_or_default();
+            }
+            return out;
+        }
+    }
+    for &index in &english_indices {
+        out[index] = english_annotation_local(&words[index], style);
+    }
+    for &index in &reverse_indices {
+        out[index] = chinese_english_annotation_local(&words[index], style);
+    }
+    out
+}
+
+/// The first English spelling for a Chinese word, used when committing a
+/// bilingual candidate. Service first, local embedded reverse index fallback.
+pub fn chinese_english_translation(word: &str) -> Option<String> {
+    let words = [word.to_owned()];
+    if let Some(result) = service_batch(&[], &words) {
+        if let Some(hits) = result.reverse.first() {
+            return hits.first().map(|hit| hit.spelling.clone());
+        }
+    }
     let lexicon = wubi_lex::english::EnglishLexicon::builtin();
-    let ipa = lexicon.ipa(word).map(clean).filter(|text| !text.is_empty());
-    let gloss = lexicon
-        .gloss(word)
-        .map(clean)
-        .filter(|text| !text.is_empty());
+    lexicon
+        .reverse_lookup(word, 1)
+        .into_iter()
+        .next()
+        .map(|hit| hit.spelling.to_owned())
+}
+
+fn service_batch(
+    english: &[String],
+    reverse: &[String],
+) -> Option<wubi_lexd::protocol::BatchResult> {
+    use wubi_lexd::protocol::{MAX_WORDS, MAX_WORD_BYTES};
+    if english.len() > MAX_WORDS
+        || reverse.len() > MAX_WORDS
+        || english.iter().any(|word| word.len() > MAX_WORD_BYTES)
+        || reverse.iter().any(|word| word.len() > MAX_WORD_BYTES)
+    {
+        return None;
+    }
+    wubi_lexd::client::batch(english, reverse, 1, wubi_lexd::client::QUERY_TIMEOUT).ok()
+}
+
+fn english_annotation_local(word: &str, style: GlossStyle) -> String {
+    let lexicon = wubi_lex::english::EnglishLexicon::builtin();
+    format_english(lexicon.ipa(word), lexicon.gloss(word), style)
+}
+
+fn chinese_english_annotation_local(word: &str, style: GlossStyle) -> String {
+    let lexicon = wubi_lex::english::EnglishLexicon::builtin();
+    let Some(hit) = lexicon.reverse_lookup(word, 1).into_iter().next() else {
+        return String::new();
+    };
+    format_reverse(hit.pos, hit.spelling, hit.ipa, style)
+}
+
+fn format_english(ipa: Option<&str>, gloss: Option<&str>, style: GlossStyle) -> String {
+    let ipa = ipa.map(clean).filter(|text| !text.is_empty());
+    let gloss = gloss.map(clean).filter(|text| !text.is_empty());
     let text = [ipa, gloss]
         .into_iter()
         .flatten()
@@ -320,16 +485,13 @@ pub fn english_annotation(word: &str, style: GlossStyle) -> String {
     shorten(text, style.max_chars())
 }
 
-/// English annotation for a Chinese candidate from the embedded reverse index:
-/// the highest-frequency matching word with its stored part of speech and
-/// stored IPA. Missing fields are skipped, controls are flattened and the
-/// style limit applies. Nothing is invented on a miss.
-pub fn chinese_english_annotation(word: &str, style: GlossStyle) -> String {
-    let lexicon = wubi_lex::english::EnglishLexicon::builtin();
-    let Some(hit) = lexicon.reverse_lookup(word, 1).into_iter().next() else {
-        return String::new();
-    };
-    let head = [hit.pos, Some(hit.spelling)]
+fn format_reverse(
+    pos: Option<&str>,
+    spelling: &str,
+    ipa: Option<&str>,
+    style: GlossStyle,
+) -> String {
+    let head = [pos, Some(spelling)]
         .into_iter()
         .flatten()
         .map(clean)
@@ -339,7 +501,7 @@ pub fn chinese_english_annotation(word: &str, style: GlossStyle) -> String {
     if head.is_empty() {
         return String::new();
     }
-    let ipa = hit.ipa.map(clean).filter(|text| !text.is_empty());
+    let ipa = ipa.map(clean).filter(|text| !text.is_empty());
     let text = [Some(head), ipa]
         .into_iter()
         .flatten()
@@ -1009,6 +1171,72 @@ mod tests {
         assert_eq!(english_annotation("chatgpt", GlossStyle::Concise), "");
         assert_eq!(english_annotation("zzzznotaword", GlossStyle::Detailed), "");
         assert!(english_annotation("hello", GlossStyle::Detailed).chars().count() <= 160);
+    }
+
+    #[test]
+    fn batch_annotations_match_local_fallback_and_keep_mldict_notes() {
+        let words = words(&["computer", "电脑", "工作", "不存在的中文词"]);
+        let english = [true, false, false, false];
+        let existing = [
+            String::new(),
+            String::new(),
+            "n. local override".into(),
+            String::new(),
+        ];
+        for style in [
+            GlossStyle::Concise,
+            GlossStyle::Standard,
+            GlossStyle::Detailed,
+            GlossStyle::Coding,
+        ] {
+            let notes = bilingual_annotations(&words, &english, &existing, style);
+            assert_eq!(notes[0], english_annotation_local("computer", style));
+            assert_eq!(notes[1], chinese_english_annotation_local("电脑", style));
+            assert_eq!(notes[2], "n. local override");
+            assert_eq!(notes[3], "");
+        }
+        assert_eq!(
+            english_annotations(&words, GlossStyle::Concise),
+            words
+                .iter()
+                .map(|word| english_annotation_local(word, GlossStyle::Concise))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            chinese_english_annotations(&words, GlossStyle::Concise),
+            words
+                .iter()
+                .map(|word| chinese_english_annotation_local(word, GlossStyle::Concise))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            chinese_english_translation("电脑").as_deref(),
+            Some("computer")
+        );
+        assert_eq!(chinese_english_translation("不存在的中文词"), None);
+    }
+
+    #[test]
+    fn service_formatted_fields_are_cleaned_and_style_bounded() {
+        assert_eq!(
+            format_english(Some("/x/
+"), Some("n.  work
+	in progress"), GlossStyle::Concise),
+            "/x/ · n. work in progress"
+        );
+        assert_eq!(
+            format_reverse(Some("n."), "work", Some("/w/
+"), GlossStyle::Detailed),
+            "n. work · /w/"
+        );
+        assert_eq!(format_reverse(None, "", None, GlossStyle::Detailed), "");
+        assert_eq!(format_english(None, None, GlossStyle::Detailed), "");
+        assert_eq!(
+            format_english(Some(&"i".repeat(400)), Some(&"g".repeat(400)), GlossStyle::Detailed)
+                .chars()
+                .count(),
+            GlossStyle::Detailed.max_chars()
+        );
     }
 
     #[test]

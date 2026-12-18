@@ -8,6 +8,7 @@ members = [
     "crates/wubi-settings",
     "crates/wubi-ai-proto",
     "crates/wubi-ai",
+    "crates/wubi-lexd",
 ]
 
 [workspace.package]

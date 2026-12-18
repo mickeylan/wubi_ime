@@ -152,6 +152,13 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
             lexicon().err().map(|e| e.to_string())
         );
         warm_mix();
+        // Start the optional lexicon service off the activation/key path; the
+        // bilingual path falls back to the embedded local copy until it is ready.
+        if let Some(dir) = crate::lexicon::dll_dir() {
+            std::thread::spawn(move || {
+                let _ = wubi_lexd::client::ensure_started(&dir);
+            });
+        }
         let focus_cookie = tm
             .cast::<ITfSource>()
             .and_then(|source| unsafe { source.AdviseSink(&ITfThreadFocusSink::IID, &key_sink) });
@@ -1452,12 +1459,7 @@ fn glossary_translation(st: &State, word: &str, sense: usize) -> Option<String> 
     if st.glossary.translation(word, 0).is_some() {
         return None;
     }
-    let lexicon = wubi_lex::english::EnglishLexicon::builtin();
-    lexicon
-        .reverse_lookup(word, 1)
-        .into_iter()
-        .next()
-        .map(|hit| hit.spelling.to_owned())
+    crate::glossary::chinese_english_translation(word)
 }
 
 fn candidate_selection(session: &mut Session, offset: usize) -> DocOp {
@@ -2349,17 +2351,12 @@ fn refresh_window(st: &mut State) {
                 vec![String::new(); words.len()]
             };
             if st.bi_gloss_enabled {
-                for (index, &is_english) in english.iter().enumerate() {
-                    if is_english {
-                        annotations[index] =
-                            crate::glossary::english_annotation(&words[index], st.bi_gloss_style);
-                    } else if annotations[index].is_empty() {
-                        annotations[index] = crate::glossary::chinese_english_annotation(
-                            &words[index],
-                            st.bi_gloss_style,
-                        );
-                    }
-                }
+                annotations = crate::glossary::bilingual_annotations(
+                    &words,
+                    &english,
+                    &annotations,
+                    st.bi_gloss_style,
+                );
             }
             if st.glossary.is_active() || annotations.iter().any(|note| !note.is_empty()) {
                 st.candidate_window.show_grouped_with_annotations(

@@ -41,12 +41,16 @@ if (-not $InstallDir) {
 }
 $InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
 
-# AI process: stop it and remove its autostart entry before deleting its files.
-Get-Process -Name 'wubi-ai' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+# AI and lexicon processes: stop them and remove autostart entries before deleting files.
+Get-Process -Name 'wubi-ai', 'wubi-lexd' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 if ((Get-Item -LiteralPath $runKey -ErrorAction SilentlyContinue).GetValue('WubiIME.AI')) {
     Remove-ItemProperty -LiteralPath $runKey -Name 'WubiIME.AI'
     Write-Host 'Removed AI autostart'
+}
+if ((Get-Item -LiteralPath $runKey -ErrorAction SilentlyContinue).GetValue('WubiIME.Lex')) {
+    Remove-ItemProperty -LiteralPath $runKey -Name 'WubiIME.Lex'
+    Write-Host 'Removed lexicon service autostart'
 }
 Start-Sleep -Milliseconds 500
 
@@ -62,13 +66,13 @@ if (Test-Path -LiteralPath $InstallDir -PathType Container) {
     $aiFiles = @('wubi-ai.exe', 'llama.dll', 'mtmd.dll', 'cudart64_12.dll', 'cublas64_12.dll', 'cublasLt64_12.dll',
         'cudart64_13.dll', 'cublas64_13.dll', 'cublasLt64_13.dll') +
         @(Get-ChildItem -LiteralPath $InstallDir -Filter 'ggml*.dll' -File | ForEach-Object { $_.Name })
-    foreach ($name in @('wubi_tsf.dll', 'wubi-settings.exe', 'wubi.yaml', 'wubi-roots.jpg', 'mulong.ico') + $aiFiles) {
+    foreach ($name in @('wubi_tsf.dll', 'wubi-settings.exe', 'wubi-lexd.exe', 'wubi.yaml', 'wubi-roots.jpg', 'mulong.ico') + $aiFiles) {
         $path = Join-Path $InstallDir $name
         if (Test-Path -LiteralPath $path -PathType Leaf) {
             Remove-Item -LiteralPath $path -Force
         }
     }
-    foreach ($binary in @('wubi_tsf.dll', 'wubi-settings.exe') + $aiFiles) {
+    foreach ($binary in @('wubi_tsf.dll', 'wubi-settings.exe', 'wubi-lexd.exe') + $aiFiles) {
         Get-ChildItem -LiteralPath $InstallDir -Filter "$binary.old-*" -File |
             Remove-Item -Force
     }

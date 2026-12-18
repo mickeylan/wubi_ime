@@ -8,17 +8,17 @@
 
 - 分支：`main`
 - 远端：`git@github.com:mickeylan/wubi_ime.git`
-- 上一提交基线：`6ae30584b34d59233e36101e9691975a6fd723d8`（`Add embedded Chinese-to-English glossary lookup`，已推送至 `origin/main`）；本轮音标显示调整提交在其上。
-- 本轮音标显示调整涉及 `crates/wubi-tsf/src/{glossary,engine}.rs` 及 README/路线图/发布说明/本文件，已包含在下方安装包中；提交后以 `git log -1` 与 `git status -sb` 为准。`.rscode/` 为未跟踪工具目录，保持忽略、不提交。
+- 已提交基线：`4d1a4a44c3c37b14c144c1e882f943a4c16930ee`（`Show embedded IPA in every bilingual annotation style`，已推送至 `origin/main`）。
+- 当前工作区包含 **1a 每用户词库服务**未提交改动：新增 `crates/wubi-lexd`、TSF 批量服务查询与本地回退、安装/卸载脚本和 [`docs/LEXICON_SERVICE_PLAN.md`](LEXICON_SERVICE_PLAN.md)；尚未提交、推送或重新打包，提交后以 `git log -1` 与 `git status -sb` 为准。`.rscode/` 为未跟踪工具目录，保持忽略、不提交。
 - 已验证测试：
 
 ```powershell
 cargo test --workspace --offline -- --test-threads=1
 ```
 
-当前工作区结果：`641 passed, 0 failed, 1 ignored`（`wubi-tsf` 98；`wubi-ime-core` 60 + 2；`wubi-lex` 130 + 3 + 1；`wubi-settings` 71 单元 + 3 品牌 + 8 安装脚本；`wubi-ai` 210 + 1 忽略；CLI、学习记录测试均通过）。新增回归测试覆盖：英语嵌入数据、前缀补全、候选标记与双语释义；内置中文→英文精确反查（`电脑→computer`、`工作→work/job`、词频排序、大小写/词性/IPA、无匹配、个人快照空反查）；英文/中文候选在所有样式显示内置 IPA 与释义（英文候选 `IPA · 中文释义`，中文反查 `词性. English · IPA`）、`.mldict` 覆盖、关闭开关隐藏；无 `.mldict` 时 Ctrl/点击译词只提交显示的首词。其余近期合成测试覆盖三层优先级/启停回退、配置与路径往返、冲突来源、管理目标操作隔离、权限/磁盘满/版本/许可证错误引导、个人词典删除备份与冲突保护、复习列表过滤/收藏/手动掌握、应用排除规范化、TSF 排除和非文本控件 IME 约束、选中详情条位置与选中项切换、候选格宽度不随英文变化、占位提示与真实英文槽命中、长 CC-CEDICT 释义省略、展开与窄屏边界及 96/144/192 DPI 测量、后台用户码表发布与坏更新保留旧快照、混输加载失败可重试、联想索引非同步构建、替换过期结果与关闭释放、反查索引空表与 512 条探测/碰撞回归。以上均为离线合成测试，不是真机验收。另执行 `cargo build --release -p wubi-tsf -p wubi-cli -p wubi-settings -p wubi-ai --offline` 成功（既有未使用代码警告）；`wubi_tsf.dll` 为 6,603,776 字节；release 临时基准（程序已删除）测得首次 `EnglishLexicon::builtin()` 约 208 ms，首次内置反查懒构建索引约 71 ms，之后 1,000 次反查约 129 µs。本轮音标显示调整已重新构建 release DLL（大小不变）并打包，未安装。
+当前工作区结果：`663 passed, 0 failed, 1 ignored`（新增 `wubi-lexd` 20 项协议/管道/客户端测试；`wubi-tsf` 100；`wubi-ime-core` 60 + 2；`wubi-lex` 130 + 3 + 1；`wubi-settings` 71 单元 + 3 品牌 + 8 安装脚本；`wubi-ai` 210 + 1 忽略；CLI、学习记录测试均通过）。新增 1a 测试覆盖：协议帧往返、坏 magic/版本/截断/非法 UTF-8、帧/字段/数量上限、命名管道 owner 校验、Hello/Ping 不加载词库而 Batch 懒加载、服务端批量数据与内置 `EnglishLexicon` 一致、坏请求不停止服务、版本不匹配错误、客户端缺失服务快速失败/超时/版本不匹配、`ensure_started` 缺失二进制安全返回、TSF 批量注解与本地回退一致及 `.mldict` 覆盖保留。其余既有覆盖：英语嵌入数据、前缀补全、候选标记与双语释义；内置中文→英文精确反查、词频排序、大小写/词性/IPA；英文/中文候选在所有样式显示内置 IPA 与释义、`.mldict` 覆盖、关闭开关隐藏；无 `.mldict` 时 Ctrl/点击译词只提交显示的首词；三层优先级/启停回退、配置与路径往返、冲突来源、管理目标操作隔离、权限/磁盘满/版本/许可证错误引导、个人词典删除备份与冲突保护、复习列表过滤/收藏/手动掌握、应用排除规范化、TSF 排除和非文本控件 IME 约束、选中详情条位置与选中项切换、候选格宽度不随英文变化、占位提示与真实英文槽命中、长 CC-CEDICT 释义省略、展开与窄屏边界及 96/144/192 DPI 测量、后台用户码表发布与坏更新保留旧快照、混输加载失败可重试、联想索引非同步构建、替换过期结果与关闭释放、反查索引空表与 512 条探测/碰撞回归。以上均为离线合成测试，不是真机验收。另执行 `cargo build --release -p wubi-tsf -p wubi-lexd --offline` 成功；`wubi_tsf.dll` 为 6,626,304 字节，`wubi-lexd.exe` 为 6,114,816 字节；`scripts/smoke.ps1 -DllPath target/release/wubi_tsf.dll` 输出 `SMOKE TEST PASSED`（激活检查仍因 `AdviseKeyEventSink` 返回 `0x80070057` 为 SKIP）；实机服务进程冒烟为 `ping=0 alive=True`（仅验证临时启动的 release 服务可握手，未安装/未写注册表）。release 临时基准（程序已删除）测得首次 `EnglishLexicon::builtin()` 约 208 ms，首次内置反查懒构建索引约 71 ms，之后 1,000 次反查约 129 µs。
 
-本轮构建的安装包（未安装、未写注册表）：
+下方安装包来自 1a 之前的基线，**不包含 `wubi-lexd.exe`**；本轮未重新打包安装器（未安装、未写注册表）：
 
 ```text
 target\nsis\out\mulong-wubi-0.1.0-setup.exe
@@ -33,6 +33,14 @@ SHA-256: 7d099385cbdd604ed64994c5a80aee54bd26f1d61f5cca20e7399dc26af91038
 
 ### 工作区代码结构（本轮新增/修改）
 
+- `crates/wubi-lexd/src/{lib,protocol,client,server,win,main}.rs`
+  - 每用户命名管道 `\\.\pipe\WubiIME.Lex.<SID>`；私有 SDDL、owner 校验、远程客户端拒绝、版本握手、`Ping`、批量英文/中文反查、帧与字段上限、短超时客户端、后台 `ensure_started`；服务懒加载内置英文词库且不记录输入。
+- `crates/wubi-tsf/src/glossary.rs`、`engine.rs`
+  - 英文/中文反查注解改为一次批量服务查询，失败回退本地嵌入词库；Ctrl/点击译词同样服务优先、本地回退；`Activate` 后台确保服务启动且不阻塞按键线程。
+- `docs/LEXICON_SERVICE_PLAN.md`
+  - 记录当前问题、每用户服务架构、管道/协议/安全边界、1a/1b/1c/2/3 阶段与验收标准。
+- `install/nsis/{identity,base-payload,mulong-wubi}.nsh`、`install/nsis/build-installer.ps1`、`install/{install,uninstall}.ps1`
+  - `wubi-lexd.exe` 加入 base payload、构建清单、复制/停止/启动/卸载和 `HKCU\...\Run\WubiIME.Lex`；安装包本轮未重建。
 - `crates/wubi-lex/src/mldict.rs`、`mldict_store.rs`、`mldict_layered.rs`、`mldict_import.rs`
   - `.mldict` v1、TSV/CSV/TXT/Rime/CC-CEDICT 解析、只读映射三层、原子更新/备份/恢复、后台导入和取消。
 - `crates/wubi-lex/src/learning.rs`
@@ -123,7 +131,7 @@ cargo test --workspace --offline -- --test-threads=1
 git diff --check
 
 # 需先有与当前代码兼容的 llama.cpp 产物（基础包读取 target\llama-dist\bin\Release）
-cargo build --release -p wubi-tsf -p wubi-cli -p wubi-settings -p wubi-ai --offline
+cargo build --release -p wubi-tsf -p wubi-cli -p wubi-settings -p wubi-ai -p wubi-lexd --offline
 powershell -NoProfile -ExecutionPolicy Bypass -File install\nsis\build-installer.ps1 -Product base
 ```
 
@@ -138,7 +146,7 @@ GPU 包/真实安装/卸载/服务或注册表操作需要按原项目流程另�
 
 ### 4.2 建议真机测试顺序
 
-1. **安装与升级**：在 4070 机器管理员安装最新基础包（或先按既有流程覆盖安装），确认覆盖安装保留用户数据、卸载项和类型库注册；重启使用中的程序后再测输入法。
+1. **安装与升级**：在 4070 机器管理员安装最新基础包（或先按既有流程覆盖安装），确认覆盖安装保留用户数据、卸载项和类型库注册；重启使用中的程序后再测输入法。确认安装目录存在 `wubi-lexd.exe`、`HKCU\...\Run\WubiIME.Lex` 已写入且服务以当前用户运行（`wubi-lexd.exe --ping` 退出码 0）；结束该进程后再输入，确认 TSF 能按需后台启动或回退本地，不卡键。
 2. **内置双语冒烟**：不配置任何 `.mldict` 开启双语释义，确认英文候选显示 `IPA · 中文释义`、中文候选（如“电脑/工作/放弃”）显示 `词性. English · IPA`，四种显示模式均带 IPA；再配置合成 `.mldict` 确认覆盖内置结果。用 `wubi mldict build` 或工作区已有合成 TSV 生成临时 `.mldict`（不要打包进安装器），在设置“外观 → 候选窗口”选择；检查四种显示模式、候选顺序/翻页/数字上屏不变。
 3. **双语交互**：用含两义项的词条测试 `Ctrl+1`、`Ctrl+Shift+1`、点击译词，然后关闭各子开关确认透传；在记事本、浏览器、代码编辑器、微信/游戏聊天逐键记录。
 4. **词典管理**：设置“词典管理”切换三个管理目标，测试六种优先级、逐层启停后的释义/译词回退，查看冲突词头的生效/被覆盖来源；再选择、更新、恢复、导出；用损坏/缺失/权限不足/磁盘满/版本不符/缺许可证文件确认提示且不覆盖目标；观察 20 万级词典打开、更新、导出时是否卡顿。

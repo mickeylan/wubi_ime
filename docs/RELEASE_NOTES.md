@@ -2,6 +2,15 @@
 
 状态：未发布，真实桌面交互待验收。下方历史记录仅对应各自阶段。
 
+## 每用户词库服务 1a（未发布，待真机验证）
+
+- 新增独立 crate `wubi-lexd` 与 `wubi-lexd.exe`：每用户常驻服务只提供内置英文词库的 IPA、中文释义和中文→英文精确反查；个人/行业/基础 `.mldict`、按键路由、候选窗、文档编辑和设置仍由 TSF/本地持有。
+- 主通道为当前用户命名管道 `\\.\pipe\WubiIME.Lex.<SID>`，使用当前用户/SYSTEM 私有 SDDL、拒绝远程客户端、连接后 owner SID 校验和 first-instance 保护；协议版本 1 提供 `Hello` 版本握手/能力、`Ping` 健康检查和一次批量英文/反查查询，所有帧、字符串、词数和反查数量均有上限，服务不记录输入内容且懒加载 `EnglishLexicon`。
+- TSF 候选窗英文/中文反查注解使用一次批量服务查询，Ctrl/点击译词同样服务优先；服务未运行、二进制缺失、超时（50 ms 预算）、版本不匹配或异常时回退本地嵌入词库，既有显示格式和 `.mldict` 覆盖保持不变。`Activate` 仅后台确保服务启动，不在按键线程等待词库加载。
+- 安装集成：`wubi-lexd.exe` 加入 base payload、NSIS 清单与 `build-installer.ps1`、`install.ps1`（新增 `-LexdPath`）、`uninstall.ps1` 停止/清理，并注册每用户启动项 `HKCU\...\Run\WubiIME.Lex`。本轮未重新打包安装器，现有安装包不包含本服务。
+- 验证：`cargo test --workspace --offline -- --test-threads=1` 为 `663 passed, 0 failed, 1 ignored`（新增 `wubi-lexd` 20 项协议/管道/客户端测试和 TSF 批量回退测试）；`cargo build --release -p wubi-tsf -p wubi-lexd --offline` 成功（`wubi_tsf.dll` 6,626,304 字节，`wubi-lexd.exe` 6,114,816 字节）；`scripts/smoke.ps1` 输出 `SMOKE TEST PASSED`（激活检查仍 SKIP）；临时启动 release 服务冒烟为 `ping=0 alive=True`。未做真实安装、桌面 TSF 激活或真机验收。
+- 后续 1b（五笔/拼音/联想查询与会话迁移、按配置懒加载）、1c（内存/延迟实测）、2（热路径缓存/延迟分页/基准）、3（候选窗配置化/DPI 真机验收）均未实施，计划见 [`docs/LEXICON_SERVICE_PLAN.md`](LEXICON_SERVICE_PLAN.md)。
+
 ## 英语词库数据接入（未发布，待真机验证）
 
 - 经项目所有者明确授权（仅限英语），`wubi-lex` 改为嵌入 `qingjian-dicts`（commit `cabc206567880290f949da7164de9f09f872a352`）的英语数据：94,568 条词表（v1.0.2，词频与惯用大小写）、44,924 条中文释义（v1.0.1，LLM 生成、约 170 条人工改写）、117,470 条 IPA（v1.0.0，CMUdict 规则转换）；另保留 10 个原手选技术词（无词频/释义/音标），内置索引共 94,578 词。数据原样保存在 `crates/wubi-lex/data/english/`，来源、哈希、独立许可和修改见 `licenses/qingjian-dicts-NOTICE.txt`。

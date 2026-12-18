@@ -8,7 +8,7 @@
 ## 品牌与图标
 
 对外唯一名称为 **牧龙五笔**，用于 Windows 输入法选择器、设置窗口和安装卸载提示。
-内部 crate、`wubi_tsf.dll`、`wubi-settings.exe`、CLI `wubi`、CLSID/Profile GUID、注册表设置键及
+内部 crate、`wubi_tsf.dll`、`wubi-settings.exe`、`wubi-lexd.exe`、CLI `wubi`、CLSID/Profile GUID、注册表设置键及
 `%ProgramFiles%\WubiIME` / `%APPDATA%\WubiIME` 路径保持不变；换名不迁移或重置已有用户数据。
 
 图标为原创朱红印章、白色“龙”字几何笔画，不依赖字体或第三方图片。可编辑原稿为
@@ -34,6 +34,7 @@ cargo test -p wubi-settings --example generate_icon --offline
 | `crates/wubi-ime-core` | lib | 与平台无关的输入会话状态机：组字、候选、翻页、数字选词、空格/回车/ESC/退格、四码自动上屏 |
 | `crates/wubi-cli` | bin `wubi` | 码表统计、查询、转 YAML、交互模拟 |
 | `crates/wubi-tsf` | cdylib `wubi_tsf.dll` | 最小 TSF TIP：按键捕获、组字编辑会话、候选窗（键盘/鼠标选择） |
+| `crates/wubi-lexd` | bin `wubi-lexd.exe` | 每用户词库服务：命名管道提供英文 IPA/中文释义和中文→英文反查 |
 | `crates/wubi-settings` | bin `wubi-settings.exe` | 牧龙五笔设置、用户码表管理 |
 
 ## 码表（YAML）
@@ -115,7 +116,13 @@ wubi sim [--max-candidates N] [--no-auto-finalize] [--enter raw|top] <steps...>
 - 五笔单独组字时保留四码自动上屏、第五码顶屏与数字选词直接上屏的设置行为。
 - 首字母 `z` 在能够匹配拼音或用户词首字母时参与混输，否则交给应用；组字后仍可按设置作为五笔通配符。
 - 发布配置：`opt-level="z"`、LTO、`codegen-units=1`、`panic="abort"`、`strip="symbols"`；
-  当前 `wubi_tsf.dll` 实测 **6,603,776 字节（约 6.3 MiB）**，其中嵌入了约 5.7 MB 的英语词表/释义/IPA 数据。
+  当前 `wubi_tsf.dll` 实测 **6,626,304 字节（约 6.3 MiB）**，其中嵌入了约 5.7 MB 的英语词表/释义/IPA 数据作为服务不可用时的本地回退。
+
+### 每用户词库服务（`wubi-lexd.exe`）
+
+- 独立常驻进程只服务当前用户的命名管道 `\\.\pipe\WubiIME.Lex.<当前用户 SID>`；管道使用当前用户/SYSTEM 私有 SDDL、拒绝远程客户端，客户端连接后校验 owner SID，不注册 SYSTEM 服务。
+- 服务只提供内置英文词库的 IPA、中文释义和中文→英文精确反查；个人/行业/基础 `.mldict` 层、候选窗、按键路由和设置仍留在 TSF/本地。协议带版本握手、能力位、`Ping`、批量查询、长度/数量上限和错误码；每次候选窗刷新用一次批量请求取回全部可见英文/反查注解，服务不记录用户输入内容。
+- TSF 在 `Activate` 时后台按需启动 DLL 同目录的 `wubi-lexd.exe`；查询使用 50 ms 短超时，服务未运行、二进制缺失、超时、版本不匹配或异常时立即回退到本地嵌入词库，保持既有显示格式不变。协议与后续 1b/1c/2/3 计划见 [`docs/LEXICON_SERVICE_PLAN.md`](docs/LEXICON_SERVICE_PLAN.md)。
 
 ### 拼音组词与用户词
 
@@ -212,14 +219,15 @@ cargo test -p wubi-ai --offline screenshot::tests
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File install\install.ps1
-# 可选参数: -DllPath <dll> -TablePath <yaml> -SettingsPath <exe> -InstallDir <安装目录>
+# 可选参数: -DllPath <dll> -TablePath <yaml> -SettingsPath <exe> -LexdPath <exe> -InstallDir <安装目录>
 powershell -ExecutionPolicy Bypass -File install\uninstall.ps1
 ```
 
 `install.ps1` 的改动（仅此机器，幂等）：
 
-- 复制 `wubi_tsf.dll`、`wubi-settings.exe`、`wubi.yaml`、`assets/wubi-roots.jpg` 与 `assets/mulong.ico` 到 `%ProgramFiles%\WubiIME\`（可用 `-InstallDir` 自定义）。
+- 复制 `wubi_tsf.dll`、`wubi-settings.exe`、`wubi-lexd.exe`、`wubi.yaml`、`assets/wubi-roots.jpg` 与 `assets/mulong.ico` 到 `%ProgramFiles%\WubiIME\`（可用 `-InstallDir` 自定义）。
   信息栏的字根表按钮按实际加载的 DLL 目录打开 `wubi-roots.jpg`，不依赖原始图片路径或当前工作目录。
+- 注册每用户启动项 `HKCU\...\Run\WubiIME.Lex`（以普通用户权限启动 `wubi-lexd.exe`）；TSF 仍可在启动项缺失时按需后台拉起并回退本地。
 - 写入注册表：
   - `HKLM\SOFTWARE\Classes\CLSID\{CLSID}\InprocServer32`（`ThreadingModel=Apartment`）
   - `HKLM\SOFTWARE\Microsoft\CTF\TIP\{CLSID}` 及 `LanguageProfile\0x00000804\{Profile}`（`Description=牧龙五笔`, `Enable=1`，`IconFile` 为安装目录的 `mulong.ico` 绝对路径，`IconIndex=0`）
@@ -227,7 +235,7 @@ powershell -ExecutionPolicy Bypass -File install\uninstall.ps1
 - 安装后到 **设置 → 时间和语言 → 语言 → 中文 → 选项 → 键盘** 添加“牧龙五笔”，用 `Win+Space` 切换；
   若未立即出现，注销/重新登录或重启 `ctfmon.exe`。
 
-`uninstall.ps1` 在删除上述注册表键前读取已注册的 DLL 目录，清理其中的安装文件（包括品牌 ICO、字根图与旧二进制备份），仅在目录为空时删除目录，保留无关文件。
+`uninstall.ps1` 在删除上述注册表键前停止 `wubi-ai`/`wubi-lexd` 进程、移除 `WubiIME.AI`/`WubiIME.Lex` 启动项，并读取已注册的 DLL 目录，清理其中的安装文件（包括 `wubi-lexd.exe`、品牌 ICO、字根图与旧二进制备份），仅在目录为空时删除目录，保留无关文件。
 也可用 `-InstallDir <安装目录>` 显式指定；无注册信息时默认 `%ProgramFiles%\WubiIME\`。
 
 ## 已知限制与未验证项
@@ -249,6 +257,6 @@ powershell -ExecutionPolicy Bypass -File install\uninstall.ps1
 ## 许可与数据
 
 - 代码许可证见 `Cargo.toml`（MIT）。
-- 英语词表、英→中释义和 IPA 数据来自 `qingjian-dicts`，按各自独立许可随 DLL 嵌入并随安装包 `licenses\` 目录附带 NOTICE 与许可原文（见 [`licenses/qingjian-dicts-NOTICE.txt`](licenses/qingjian-dicts-NOTICE.txt)）；这些数据不属于 MIT 代码许可，再分发须保留署名、许可与对应源数据。
+- 英语词表、英→中释义和 IPA 数据来自 `qingjian-dicts`，按各自独立许可随 `wubi_tsf.dll` 和 `wubi-lexd.exe` 嵌入，并随安装包 `licenses\` 目录附带 NOTICE 与许可原文（见 [`licenses/qingjian-dicts-NOTICE.txt`](licenses/qingjian-dicts-NOTICE.txt)）；这些数据不属于 MIT 代码许可，再分发须保留署名、许可与对应源数据。
 - 由微软 `ChsWubiNew.lex` 生成的 `data/wubi.yaml` 属于转换自系统自带数据的本地产物，
   **不要提交或再分发**（已在 `.gitignore` 中排除）。

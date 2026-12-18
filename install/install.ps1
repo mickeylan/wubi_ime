@@ -5,6 +5,7 @@ param(
     [string]$DllPath = "",
     [string]$TablePath = "",
     [string]$SettingsPath = "",
+    [string]$LexdPath = "",
     [string]$InstallDir = (Join-Path $env:ProgramFiles 'WubiIME'),
     # AI base package: wubi-ai.exe plus the llama.cpp CPU DLLs. Skipped when not built.
     [string]$AiPath = "",
@@ -85,6 +86,9 @@ if (-not (Test-Path -LiteralPath $TablePath)) {
 if (-not (Test-Path -LiteralPath $SettingsPath)) {
     throw "Settings app not found: $SettingsPath (run: cargo build --release -p wubi-settings --offline)"
 }
+if (-not (Test-Path -LiteralPath $LexdPath)) {
+    throw "Lexicon service not found: $LexdPath (run: cargo build --release -p wubi-lexd --offline)"
+}
 if (-not (Test-Path -LiteralPath $RootChartPath -PathType Leaf)) {
     throw "Root chart not found: $RootChartPath"
 }
@@ -96,6 +100,7 @@ Write-Host "Installing $TipName"
 Write-Host "  DLL   : $DllPath"
 Write-Host "  Table : $TablePath"
 Write-Host "  Setup : $SettingsPath"
+Write-Host "  Lexd  : $LexdPath"
 Write-Host "  Target: $InstallDir"
 
 function Install-Binary {
@@ -121,6 +126,10 @@ $installedIcon = Join-Path $InstallDir 'mulong.ico'
 Install-Binary $DllPath $installedDll
 # Opened by right-clicking the status bar; the DLL looks for it next to itself.
 Install-Binary $SettingsPath (Join-Path $InstallDir 'wubi-settings.exe')
+$installedLexd = Join-Path $InstallDir 'wubi-lexd.exe'
+Get-Process -Name 'wubi-lexd' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 200
+Install-Binary $LexdPath $installedLexd
 Copy-Item -LiteralPath $TablePath -Destination $installedTable -Force
 Copy-Item -LiteralPath $RootChartPath -Destination (Join-Path $InstallDir 'wubi-roots.jpg') -Force
 Copy-Item -LiteralPath $IconPath -Destination $installedIcon -Force
@@ -231,6 +240,14 @@ if ($NoAi) {
     Start-Process -FilePath (Join-Path $env:SystemRoot 'explorer.exe') -ArgumentList "`"$installedAi`""
     Write-Host "  Autostart: HKCU Run\$AiRunName (started now)"
 }
+
+# Per-user lexicon service. It starts as the normal user through explorer.exe
+# (this script is elevated); TSF also starts it on demand and falls back locally.
+$LexRunName = 'WubiIME.Lex'
+Ensure-Key $RunKey
+Set-ItemProperty -LiteralPath $RunKey -Name $LexRunName -Value "`"$installedLexd`""
+Start-Process -FilePath (Join-Path $env:SystemRoot 'explorer.exe') -ArgumentList "`"$installedLexd`""
+Write-Host "  Autostart: HKCU Run\$LexRunName (started now)"
 
 # COM in-proc server registration.
 $clsidKey = "HKLM:\SOFTWARE\Classes\CLSID\$Clsid"

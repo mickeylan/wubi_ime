@@ -100,7 +100,7 @@ function Copy-PayloadFile {
 
 function Resolve-PayloadSource {
     param([string]$Name)
-    if (@('wubi_tsf.dll', 'wubi-settings.exe', 'wubi.exe', 'wubi-ai.exe') -contains $Name) {
+    if (@('wubi_tsf.dll', 'wubi-settings.exe', 'wubi.exe', 'wubi-ai.exe', 'wubi-lexd.exe') -contains $Name) {
         return (Join-Path $ReleaseDir $Name)
     }
     if ($Name -eq 'mulong.ico' -or $Name -eq 'wubi-roots.jpg') {
@@ -168,7 +168,7 @@ $baseFiles = @(Get-PayloadFiles (Join-Path $PSScriptRoot 'base-payload.nsh'))
 $gpuFiles = @(Get-PayloadFiles (Join-Path $PSScriptRoot 'gpu-payload.nsh'))
 
 if ($baseFiles.Count -eq 0) { throw 'base-payload.nsh has no File directives' }
-foreach ($name in @('wubi_tsf.dll', 'wubi-settings.exe', 'wubi.exe', 'mulong.ico', 'wubi-roots.jpg',
+foreach ($name in @('wubi_tsf.dll', 'wubi-settings.exe', 'wubi.exe', 'wubi-lexd.exe', 'mulong.ico', 'wubi-roots.jpg',
         'wubi-ai.exe', 'llama.dll', 'ggml.dll', 'licenses\llama.cpp-LICENSE.txt',
         'licenses\qingjian-dicts-NOTICE.txt', 'licenses\CC-BY-SA-4.0.txt',
         'licenses\GPL-3.0-or-later.txt', 'licenses\CMUdict-LICENSE.txt',
@@ -196,7 +196,7 @@ $wantGpu = ($Product -eq 'gpu' -or $Product -eq 'all')
 
 if ($wantBase) {
     if (-not (Test-Path -LiteralPath $ReleaseDir -PathType Container)) {
-        throw "release directory not found: $ReleaseDir (run: cargo build --release -p wubi-tsf -p wubi-cli -p wubi-settings --offline)"
+        throw "release directory not found: $ReleaseDir (run: cargo build --release -p wubi-tsf -p wubi-cli -p wubi-settings -p wubi-lexd --offline)"
     }
     foreach ($name in @('llama.dll', 'ggml.dll', 'ggml-base.dll')) {
         if (-not (Test-Path -LiteralPath (Join-Path $BaseAiDir $name) -PathType Leaf)) {

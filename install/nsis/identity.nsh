@@ -26,6 +26,7 @@
 !define WUBI_SETTINGS    "wubi-settings.exe"
 !define WUBI_CLI         "wubi.exe"
 !define WUBI_AI          "wubi-ai.exe"
+!define WUBI_LEXD        "wubi-lexd.exe"
 !define WUBI_ICON        "mulong.ico"
 !define WUBI_ROOT_CHART  "wubi-roots.jpg"
 !define WUBI_GPU_BACKEND "ggml-cuda.dll"
@@ -45,6 +46,7 @@
 !define WUBI_UNINST_KEY  "SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\WubiIME"
 !define WUBI_RUN_KEY     "Software\Microsoft\Windows\CurrentVersion\Run"
 !define WUBI_RUN_VALUE   "WubiIME.AI"
+!define WUBI_LEX_RUN_VALUE "WubiIME.Lex"
 
 ; TSF categories of a plain in-process keyboard TIP. Do not copy the Microsoft
 ; Wubi list: its TIPCAP_LOCALSERVER/DUALMODE/COMLESS entries make TSF activate

@@ -183,6 +183,14 @@ name = "wubi-lex"
 version = "0.1.0"
 
 [[package]]
+name = "wubi-lexd"
+version = "0.1.0"
+dependencies = [
+ "windows",
+ "wubi-lex",
+]
+
+[[package]]
 name = "wubi-settings"
 version = "0.1.0"
 dependencies = [
@@ -201,4 +209,5 @@ dependencies = [
  "wubi-ai-proto",
  "wubi-ime-core",
  "wubi-lex",
+ "wubi-lexd",
 ]
