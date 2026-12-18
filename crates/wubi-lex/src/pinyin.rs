@@ -26,6 +26,7 @@ use crate::format::LexError;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
+use std::sync::Mutex;
 
 const MAGIC: &[u8; 4] = b"IMED";
 const VERSION: u32 = 6;
@@ -57,8 +58,13 @@ struct Word {
     rank: u32,
     initials_start: u32,
     initials_len: u8,
-    /// Lowest-rank reading of this word; the reading `pinyin_of` returns.
-    preferred: bool,
+    /// Entry index of this word's lowest-rank reading; the reading
+    /// `pinyin_of` returns. Keeping the index avoids a binary search per
+    /// match when computing `preferred_reading`.
+    preferred_entry: u32,
+    /// Shared id for entries with identical word text, used for query-time
+    /// deduplication without hashing every word string.
+    word_group: u32,
 }
 
 /// Borrowed match metadata for callers that rank pinyin candidates without
@@ -85,6 +91,39 @@ struct PinyinNode {
     entries: Vec<u32>,
 }
 
+/// Reusable per-lexicon lookup workspace, guarded so the immutable lexicon can
+/// stay `Sync`. Generation stamps replace zeroing dense marker arrays for every
+/// keystroke.
+#[derive(Default)]
+struct QueryScratch {
+    generation: u32,
+    entry_stamp: Vec<u32>,
+    entry_state: Vec<u8>,
+    node_stamp: Vec<u32>,
+    node_state: Vec<u8>,
+    word_stamp: Vec<u32>,
+    matched: Vec<u32>,
+    exact_bits: Vec<u64>,
+    prefix_bits: Vec<u64>,
+    roots_pending: Vec<(usize, usize)>,
+    roots_seen: HashSet<(usize, usize)>,
+    roots: Vec<(usize, bool)>,
+}
+
+impl QueryScratch {
+    fn next_generation(&mut self) -> u32 {
+        if self.generation == u32::MAX {
+            self.entry_stamp.fill(0);
+            self.node_stamp.fill(0);
+            self.word_stamp.fill(0);
+            self.generation = 1;
+        } else {
+            self.generation += 1;
+        }
+        self.generation
+    }
+}
+
 /// The pinyin word list with a syllable trie and reverse word index.
 pub struct PinyinLexicon {
     keys: String,
@@ -94,10 +133,15 @@ pub struct PinyinLexicon {
     entries: Vec<Word>,
     /// Indexes into `entries` sorted by `(word, rank)`, for word -> pinyin.
     by_word: Vec<u32>,
+    /// Entry index per original file rank, for rank-ordered lookup output.
+    by_rank: Vec<u32>,
+    /// Number of distinct word groups in `entries`.
+    word_groups: u32,
     index: Vec<PinyinNode>,
     /// True when any entry has unknown syllable boundaries and needs the
     /// legacy full-key prefix scan.
     legacy: bool,
+    scratch: Mutex<QueryScratch>,
 }
 
 fn rd_u16(raw: &[u8], off: usize) -> Option<u16> {
@@ -155,8 +199,11 @@ impl PinyinLexicon {
             initials: String::new(),
             entries: Vec::new(),
             by_word: Vec::new(),
+            by_rank: Vec::new(),
+            word_groups: 0,
             index: vec![PinyinNode::default()],
             legacy: false,
+            scratch: Mutex::new(QueryScratch::default()),
         };
         for (rank, (key, word)) in words.iter().enumerate() {
             let key_start = lex.keys.len();
@@ -199,7 +246,8 @@ impl PinyinLexicon {
                 rank,
                 initials_start: self.initials.len() as u32,
                 initials_len: initials.len() as u8,
-                preferred: false,
+                preferred_entry: u32::MAX,
+                word_group: u32::MAX,
             });
             self.initials.push_str(initials);
             if initials.is_empty() {
@@ -247,6 +295,8 @@ impl PinyinLexicon {
         self.by_word = by_word;
         let PinyinLexicon { words, entries, by_word, .. } = self;
         let mut previous: Option<usize> = None;
+        let mut preferred = 0u32;
+        let mut group = 0u32;
         for &entry in by_word.iter() {
             let idx = entry as usize;
             let same = previous.is_some_and(|p| {
@@ -256,10 +306,16 @@ impl PinyinLexicon {
                     == words[b.word_start as usize..][..b.word_len as usize]
             });
             if !same {
-                entries[idx].preferred = true;
+                if previous.is_some() {
+                    group += 1;
+                }
+                preferred = idx as u32;
             }
+            entries[idx].preferred_entry = preferred;
+            entries[idx].word_group = group;
             previous = Some(idx);
         }
+        self.word_groups = if previous.is_some() { group + 1 } else { 0 };
         // Ranks are sparse only when malformed/oversized records were skipped;
         // a direct rank-indexed table is much smaller and faster than hashing
         // every rank while sorting the trie.
@@ -269,10 +325,11 @@ impl PinyinLexicon {
             .map(|entry| entry.rank as usize + 1)
             .max()
             .unwrap_or(0);
-        let mut by_rank = vec![u32::MAX; max_rank];
+        self.by_rank = vec![u32::MAX; max_rank];
         for (i, entry) in self.entries.iter().enumerate() {
-            by_rank[entry.rank as usize] = i as u32;
+            self.by_rank[entry.rank as usize] = i as u32;
         }
+        let by_rank = &self.by_rank;
         for node in &mut self.index {
             for entry in &mut node.entries {
                 let rank = *entry as usize;
@@ -294,8 +351,9 @@ impl PinyinLexicon {
     /// Initials of the reading actually offered for `input` and `word`.
     /// In particular, a polyphonic word is not assigned its default reading.
     pub fn initials_for(&self, input: &str, word: &str) -> Option<&str> {
-        let entry = self
-            .matching_entries(input)
+        let mut matches = Vec::new();
+        self.matching_entries_into(input, &mut matches);
+        let entry = matches
             .into_iter()
             .map(|(i, _)| &self.entries[i as usize])
             .find(|entry| self.word(entry) == word)?;
@@ -314,6 +372,14 @@ impl PinyinLexicon {
     /// Number of words.
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Borrow a word by its internal entry index, so a ranked pool can keep
+    /// only compact entry references instead of cloning every word string.
+    pub fn entry_word(&self, entry_index: u32) -> Option<&str> {
+        self.entries
+            .get(entry_index as usize)
+            .map(|entry| self.word(entry))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -361,7 +427,19 @@ impl PinyinLexicon {
         &'a self,
         input: &str,
         limit: usize,
-        visit: impl FnMut(PinyinMatch<'a>),
+        mut visit: impl FnMut(PinyinMatch<'a>),
+    ) {
+        self.each_match(input, limit, |_, m| visit(m));
+    }
+
+    /// Like [`PinyinLexicon::visit_matches`], also handing out the stable
+    /// internal entry index so callers can retrieve the word lazily with
+    /// [`PinyinLexicon::entry_word`].
+    pub fn visit_indexed_matches<'a>(
+        &'a self,
+        input: &str,
+        limit: usize,
+        visit: impl FnMut(u32, PinyinMatch<'a>),
     ) {
         self.each_match(input, limit, visit);
     }
@@ -392,21 +470,21 @@ impl PinyinLexicon {
         &'a self,
         input: &str,
         limit: usize,
-        mut visit: impl FnMut(PinyinMatch<'a>),
+        mut visit: impl FnMut(u32, PinyinMatch<'a>),
     ) {
         if input.is_empty() || limit == 0 {
             return;
         }
-        let entries = self.matching_entries(input);
-        let mut seen: HashSet<&str> = HashSet::with_capacity(entries.len().min(limit));
-        for (i, exact) in entries {
+        let mut entries = Vec::new();
+        self.matching_entries_into(input, &mut entries);
+        for (visited, (i, exact)) in entries.into_iter().enumerate() {
+            if visited == limit {
+                break;
+            }
             let w = &self.entries[i as usize];
             let word = self.word(w);
-            if !seen.insert(word) {
-                continue;
-            }
             let start = w.initials_start as usize;
-            visit(PinyinMatch {
+            visit(i, PinyinMatch {
                 word,
                 pinyin: self.key(w),
                 rank: w.rank,
@@ -414,43 +492,43 @@ impl PinyinLexicon {
                 initials: &self.initials[start..start + w.initials_len as usize],
                 preferred_reading: self.preferred_is(w, input),
             });
-            if seen.len() == limit {
-                break;
-            }
         }
     }
 
     fn preferred_is(&self, entry: &Word, input: &str) -> bool {
-        if entry.preferred {
-            self.key(entry) == input
-        } else {
-            self.pinyin_of(self.word(entry)) == Some(input)
-        }
+        self.key(&self.entries[entry.preferred_entry as usize]) == input
     }
 
     /// True when full, abbreviated or mixed input can reach an indexed word.
     pub fn has_prefix(&self, input: &str) -> bool {
-        if !self.matching_roots(input).is_empty() {
+        let has_roots = {
+            let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+            self.fill_matching_roots(input, &mut scratch);
+            !scratch.roots.is_empty()
+        };
+        if has_roots {
             return true;
         }
         self.legacy_prefix(input).next().is_some()
     }
 
-    /// Trie roots reached after consuming input. `true` means a syllable
-    /// boundary; `false` means input ended inside that root's incoming edge.
-    fn matching_roots(&self, input: &str) -> Vec<(usize, bool)> {
+    /// Trie roots reached after consuming input, written into `scratch.roots`.
+    /// `true` means a syllable boundary; `false` means input ended inside that
+    /// root's incoming edge.
+    fn fill_matching_roots(&self, input: &str, scratch: &mut QueryScratch) {
+        scratch.roots.clear();
+        scratch.roots_pending.clear();
+        scratch.roots_seen.clear();
         if input.is_empty() || !input.bytes().all(|b| b.is_ascii_lowercase()) {
-            return Vec::new();
+            return;
         }
-        let mut pending = vec![(0, 0)];
-        let mut visited = HashSet::new();
-        let mut roots = Vec::new();
-        while let Some((node, offset)) = pending.pop() {
-            if !visited.insert((node, offset)) {
+        scratch.roots_pending.push((0, 0));
+        while let Some((node, offset)) = scratch.roots_pending.pop() {
+            if !scratch.roots_seen.insert((node, offset)) {
                 continue;
             }
             if offset == input.len() {
-                roots.push((node, true));
+                scratch.roots.push((node, true));
                 continue;
             }
             let remaining = &input[offset..];
@@ -464,15 +542,14 @@ impl PinyinLexicon {
                 if !syllable.starts_with(first) {
                     break;
                 }
-                pending.push((child, offset + 1));
+                scratch.roots_pending.push((child, offset + 1));
                 if syllable.len() > 1 && remaining.starts_with(syllable) {
-                    pending.push((child, offset + syllable.len()));
+                    scratch.roots_pending.push((child, offset + syllable.len()));
                 } else if remaining.len() > 1 && syllable.starts_with(remaining) {
-                    roots.push((child, false));
+                    scratch.roots.push((child, false));
                 }
             }
         }
-        roots
     }
 
     fn legacy_prefix<'a>(&'a self, input: &'a str) -> impl Iterator<Item = u32> + 'a {
@@ -489,54 +566,130 @@ impl PinyinLexicon {
             .map(move |(i, _)| (start + i) as u32)
     }
 
-    fn matching_entries(&self, input: &str) -> Vec<(u32, bool)> {
+    fn matching_entries_into(&self, input: &str, out: &mut Vec<(u32, bool)>) {
+        out.clear();
         if input.is_empty() || !input.bytes().all(|b| b.is_ascii_lowercase()) {
-            return Vec::new();
+            return;
         }
-        // 0 = unseen, 1 = prefix-only, 2 = exact. A dense marker array avoids
-        // hashing every visited entry; it is local to this immutable lookup.
-        let mut state = vec![0u8; self.entries.len()];
-        let mut matched: Vec<u32> = Vec::new();
-        let mut pending = self.matching_roots(input);
-        // Bit 0/1 marks a prefix/exact visit to a node. A dense array avoids
-        // hashing every node visited in this immutable lookup.
-        let mut visited = vec![0u8; self.index.len()];
-        while let Some((node, exact)) = pending.pop() {
+        let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = scratch.next_generation();
+        if scratch.entry_stamp.len() < self.entries.len() {
+            scratch.entry_stamp.resize(self.entries.len(), 0);
+            scratch.entry_state.resize(self.entries.len(), 0);
+        }
+        if scratch.node_stamp.len() < self.index.len() {
+            scratch.node_stamp.resize(self.index.len(), 0);
+            scratch.node_state.resize(self.index.len(), 0);
+        }
+        if scratch.word_stamp.len() < self.word_groups as usize {
+            scratch.word_stamp.resize(self.word_groups as usize, 0);
+        }
+        let bit_words = self.by_rank.len().div_ceil(64);
+        if scratch.exact_bits.len() < bit_words {
+            scratch.exact_bits.resize(bit_words, 0);
+            scratch.prefix_bits.resize(bit_words, 0);
+        }
+        scratch.exact_bits[..bit_words].fill(0);
+        scratch.prefix_bits[..bit_words].fill(0);
+        self.fill_matching_roots(input, &mut scratch);
+        scratch.matched.clear();
+        // Bit 0/1 marks a prefix/exact visit to a node; 1/2 marks an entry's
+        // prefix-only/exact state. Generation stamps avoid zeroing both dense
+        // marker arrays on every keystroke.
+        while let Some((node, exact)) = scratch.roots.pop() {
             let bit = if exact { 2u8 } else { 1u8 };
-            if visited[node] & bit != 0 {
-                continue;
+            if scratch.node_stamp[node] == generation {
+                if scratch.node_state[node] & bit != 0 {
+                    continue;
+                }
+                scratch.node_state[node] |= bit;
+            } else {
+                scratch.node_stamp[node] = generation;
+                scratch.node_state[node] = bit;
             }
-            visited[node] |= bit;
             for &entry in &self.index[node].entries {
-                let slot = &mut state[entry as usize];
-                if *slot == 0 {
-                    *slot = if exact { 2 } else { 1 };
-                    matched.push(entry);
+                let slot = entry as usize;
+                if scratch.entry_stamp[slot] != generation {
+                    scratch.entry_stamp[slot] = generation;
+                    scratch.entry_state[slot] = if exact { 2 } else { 1 };
+                    scratch.matched.push(entry);
                 } else if exact {
-                    *slot = 2;
+                    scratch.entry_state[slot] = 2;
                 }
             }
-            pending.extend(
-                self.index[node]
-                    .children
-                    .iter()
-                    .map(|entry| (entry.1, false)),
-            );
-        }
-        for i in self.legacy_prefix(input) {
-            let exact = self.key(&self.entries[i as usize]) == input;
-            let slot = &mut state[i as usize];
-            if *slot == 0 {
-                matched.push(i);
+            for child in &self.index[node].children {
+                scratch.roots.push((child.1, false));
             }
-            *slot = if exact { 2 } else { 1 };
         }
-        let mut found: Vec<_> = matched
-            .into_iter()
-            .map(|i| (i, state[i as usize] == 2))
-            .collect();
-        found.sort_unstable_by_key(|&(i, exact)| (!exact, self.entries[i as usize].rank));
-        found
+        if self.legacy {
+            for i in self.legacy_prefix(input) {
+                let slot = i as usize;
+                let exact = self.key(&self.entries[slot]) == input;
+                if scratch.entry_stamp[slot] != generation {
+                    scratch.entry_stamp[slot] = generation;
+                    scratch.matched.push(i);
+                }
+                scratch.entry_state[slot] = if exact { 2 } else { 1 };
+            }
+        }
+        // File ranks are unique. Bucket matches by rank so exact-then-prefix
+        // output is emitted in order without sorting every keystroke.
+        {
+            let QueryScratch {
+                matched,
+                entry_state,
+                exact_bits,
+                prefix_bits,
+                ..
+            } = &mut *scratch;
+            for &i in matched.iter() {
+                let rank = self.entries[i as usize].rank as usize;
+                let word = rank >> 6;
+                let mask = 1u64 << (rank & 63);
+                if entry_state[i as usize] == 2 {
+                    exact_bits[word] |= mask;
+                } else {
+                    prefix_bits[word] |= mask;
+                }
+            }
+        }
+        out.reserve(scratch.matched.len());
+        let QueryScratch {
+            exact_bits,
+            prefix_bits,
+            word_stamp,
+            ..
+        } = &mut *scratch;
+        for (word_index, &bits) in exact_bits[..bit_words].iter().enumerate() {
+            let mut bits = bits;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                let index = self.by_rank[word_index * 64 + bit];
+                if index != u32::MAX {
+                    let group = self.entries[index as usize].word_group as usize;
+                    if word_stamp[group] != generation {
+                        word_stamp[group] = generation;
+                        out.push((index, true));
+                    }
+                }
+                bits &= bits - 1;
+            }
+        }
+        for (word_index, &bits) in prefix_bits[..bit_words].iter().enumerate() {
+            let mut bits = bits;
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                let index = self.by_rank[word_index * 64 + bit];
+                if index != u32::MAX {
+                    let group = self.entries[index as usize].word_group as usize;
+                    if word_stamp[group] != generation {
+                        word_stamp[group] = generation;
+                        out.push((index, false));
+                    }
+                }
+                bits &= bits - 1;
+            }
+        }
     }
 }
 
@@ -599,8 +752,11 @@ fn read_words(
         initials: String::new(),
         entries: Vec::new(),
         by_word: Vec::new(),
+        by_rank: Vec::new(),
+        word_groups: 0,
         index: vec![PinyinNode::default()],
         legacy: false,
+        scratch: Mutex::new(QueryScratch::default()),
     };
     let mut off = start;
     let mut rank = 0u32;

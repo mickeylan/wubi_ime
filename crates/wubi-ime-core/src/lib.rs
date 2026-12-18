@@ -10,7 +10,6 @@
 //! engine's final candidate ordering is not established.
 
 use std::cmp::Reverse;
-use std::collections::HashSet;
 use std::sync::Arc;
 use wubi_lex::english::EnglishLexicon;
 use wubi_lex::{Candidate, Lexicon, PinyinLexicon, ReverseIndex};
@@ -161,6 +160,123 @@ struct Staged {
     pinyin: bool,
 }
 
+/// Compact ranked-pool record. Words live in the Wubi lookup arena, the
+/// pinyin lexicon (by internal entry index), or the small owned arena for user
+/// phrases and English candidates; only the visible window is materialized as
+/// `Candidate`.
+#[derive(Clone, Copy)]
+struct PoolEntry {
+    index: u32,
+    rank: u32,
+    code: [u8; 4],
+    flags: u8,
+    code_len: u8,
+}
+
+const KIND_WUBI: u8 = 0;
+const KIND_PINYIN: u8 = 1;
+const KIND_OWNED: u8 = 2;
+const KIND_ENGLISH: u8 = 3;
+const KIND_MASK: u8 = 3;
+const FLAG_EXACT: u8 = 4;
+
+impl PoolEntry {
+    fn wubi(index: u32, code: [u8; 4], code_len: u8, weight: u32, exact: bool) -> Self {
+        PoolEntry {
+            index,
+            rank: weight,
+            code,
+            flags: KIND_WUBI | if exact { FLAG_EXACT } else { 0 },
+            code_len,
+        }
+    }
+
+    fn pinyin(index: u32, rank: u32, exact: bool) -> Self {
+        PoolEntry {
+            index,
+            rank,
+            code: [0; 4],
+            flags: KIND_PINYIN | if exact { FLAG_EXACT } else { 0 },
+            code_len: 0,
+        }
+    }
+
+    fn owned(index: u32, exact: bool) -> Self {
+        PoolEntry {
+            index,
+            rank: 0,
+            code: [0; 4],
+            flags: KIND_OWNED | if exact { FLAG_EXACT } else { 0 },
+            code_len: 0,
+        }
+    }
+
+    fn english(index: u32) -> Self {
+        PoolEntry {
+            index,
+            rank: 0,
+            code: [0; 4],
+            flags: KIND_ENGLISH | FLAG_EXACT,
+            code_len: 0,
+        }
+    }
+
+    fn kind(self) -> u8 {
+        self.flags & KIND_MASK
+    }
+
+    fn is_pinyin(self) -> bool {
+        matches!(self.kind(), KIND_PINYIN | KIND_OWNED)
+    }
+
+    fn is_english(self) -> bool {
+        self.kind() == KIND_ENGLISH
+    }
+
+    fn is_exact(self) -> bool {
+        self.flags & FLAG_EXACT != 0
+    }
+
+    fn code_str(self) -> String {
+        self.code[..self.code_len as usize]
+            .iter()
+            .map(|&byte| byte as char)
+            .collect()
+    }
+}
+
+struct OwnedPoolEntry {
+    word: String,
+    initials: String,
+}
+
+/// One pool entry plus the ranking metadata used before the final stable sort.
+struct RankedEntry {
+    entry: PoolEntry,
+    source: CandidateSource,
+    count: u32,
+}
+
+/// Expanded UI views show at most this many candidates from the current page.
+const VISIBLE_WINDOW: usize = 36;
+
+/// Materialize candidates for the visible page and expanded window only.
+fn pool_entry_word<'a>(
+    entry: &PoolEntry,
+    wubi_words: &'a [String],
+    owned: &'a [OwnedPoolEntry],
+    mix: &'a Mix,
+) -> &'a str {
+    match entry.kind() {
+        KIND_WUBI => wubi_words.get(entry.index as usize).map_or("", String::as_str),
+        KIND_PINYIN => mix.pinyin.entry_word(entry.index).unwrap_or(""),
+        KIND_OWNED | KIND_ENGLISH => {
+            owned.get(entry.index as usize).map_or("", |item| item.word.as_str())
+        }
+        _ => "",
+    }
+}
+
 struct EnglishRuntime {
     builtin: EnglishLexicon,
     personal: EnglishLexicon,
@@ -177,9 +293,18 @@ struct EnglishRuntime {
 pub struct Session {
     settings: Settings,
     buffer: String,
-    candidates: Vec<Candidate>,
-    /// Syllable initials aligned with `candidates`; empty for Wubi/unknown readings.
-    candidate_initials: Vec<String>,
+    /// Compact ranked candidate pool; full `Candidate`s are materialized only
+    /// for the visible page/expanded window.
+    pool: Vec<PoolEntry>,
+    /// Wubi words referenced by `KIND_WUBI` pool entries.
+    wubi_words: Vec<String>,
+    /// User phrases and English candidates referenced by owned pool entries.
+    owned: Vec<OwnedPoolEntry>,
+    /// Snapshot of the mixed lexicon that owns the pinyin entry indexes in
+    /// `pool`, so replacing `mix` mid-composition cannot remap existing words.
+    pool_mix: Option<Arc<Mix>>,
+    visible: Vec<Candidate>,
+    visible_start: usize,
     staged: Vec<Staged>,
     selected: usize,
     composing: bool,
@@ -194,8 +319,10 @@ pub struct Session {
     learning: Learning,
     /// Absent for legacy callers: English integration is explicitly opt-in.
     english: Option<EnglishRuntime>,
-    candidate_english: Vec<bool>,
     english_learning: Option<String>,
+    /// Reused by `type_letter` to test `buffer + next letter` without
+    /// allocating a new `String` on every keystroke.
+    next_buffer: String,
 }
 
 impl Session {
@@ -203,8 +330,12 @@ impl Session {
         Session {
             settings,
             buffer: String::new(),
-            candidates: Vec::new(),
-            candidate_initials: Vec::new(),
+            pool: Vec::new(),
+            wubi_words: Vec::new(),
+            owned: Vec::new(),
+            pool_mix: None,
+            visible: Vec::new(),
+            visible_start: 0,
             staged: Vec::new(),
             selected: 0,
             composing: false,
@@ -213,8 +344,8 @@ impl Session {
             mix: None,
             learning: Learning::new(),
             english: None,
-            candidate_english: Vec::new(),
             english_learning: None,
+            next_buffer: String::new(),
         }
     }
 
@@ -298,6 +429,7 @@ impl Session {
     /// with the lexicon when lookup/ranking options change.
     pub fn set_settings(&mut self, settings: Settings) {
         self.settings = settings;
+        self.sync_visible();
     }
 
     /// True while a composition (typed code string) is active.
@@ -333,29 +465,72 @@ impl Session {
         self.selected / self.page_size() * self.page_size()
     }
 
+    fn pool_word_at(&self, index: usize) -> Option<&str> {
+        let entry = *self.pool.get(index)?;
+        match entry.kind() {
+            KIND_WUBI => self.wubi_words.get(entry.index as usize).map(String::as_str),
+            KIND_PINYIN => self
+                .pool_mix
+                .as_deref()?
+                .pinyin
+                .entry_word(entry.index),
+            KIND_OWNED | KIND_ENGLISH => self
+                .owned
+                .get(entry.index as usize)
+                .map(|item| item.word.as_str()),
+            _ => None,
+        }
+    }
+
+    fn pool_is_pinyin_at(&self, index: usize) -> bool {
+        self.pool.get(index).is_some_and(|entry| entry.is_pinyin())
+    }
+
+    fn pool_is_exact_at(&self, index: usize) -> bool {
+        self.pool.get(index).is_some_and(|entry| entry.is_exact())
+    }
+
+    fn pool_is_english_at(&self, index: usize) -> bool {
+        self.pool.get(index).is_some_and(|entry| entry.is_english())
+    }
+
+    fn clear_pool(&mut self) {
+        self.pool.clear();
+        self.wubi_words.clear();
+        self.owned.clear();
+        self.pool_mix = None;
+        self.visible.clear();
+        self.visible_start = 0;
+    }
+
     /// Visible page, numbered locally from 1 for both TSF and CLI consumers.
     pub fn candidates(&self) -> &[Candidate] {
-        let start = self.page_start();
-        &self.candidates[start..(start + self.page_size()).min(self.candidates.len())]
+        let rel = self.page_start().saturating_sub(self.visible_start);
+        let end = rel.saturating_add(self.page_size()).min(self.visible.len());
+        self.visible.get(rel..end).unwrap_or(&[])
     }
 
     /// Candidates starting at the current keyboard page, for expanded views.
     /// The view limit never changes keyboard page size or candidate ordering.
     pub fn display_candidates(&self, limit: usize) -> &[Candidate] {
-        let start = self.page_start();
-        &self.candidates[start..start.saturating_add(limit).min(self.candidates.len())]
+        let rel = self.page_start().saturating_sub(self.visible_start);
+        let end = rel.saturating_add(limit).min(self.visible.len());
+        self.visible.get(rel..end).unwrap_or(&[])
     }
 
     /// Separate Wubi from pinyin without adding selectable entries.
     pub fn candidate_group_start(&self, offset: usize) -> bool {
         if !self.settings.group_candidates || offset == 0 { return false; }
         let Some(i) = self.page_start().checked_add(offset) else { return false; };
-        self.candidates.get(i).is_some_and(|c| c.pinyin != self.candidates[i - 1].pinyin)
+        match (self.pool.get(i), i.checked_sub(1).and_then(|p| self.pool.get(p))) {
+            (Some(current), Some(previous)) => current.is_pinyin() != previous.is_pinyin(),
+            _ => false,
+        }
     }
 
     /// Whether the active candidate list spans more than one page.
     pub fn has_multiple_pages(&self) -> bool {
-        self.composing && self.candidates.len() > self.page_size()
+        self.composing && self.pool.len() > self.page_size()
     }
 
     /// Page-local index of the selected candidate.
@@ -366,9 +541,7 @@ impl Session {
     /// Recompute candidates for the current buffer.
     pub fn refresh(&mut self, lex: &Lexicon) {
         if self.buffer.is_empty() || self.inline_ascii {
-            self.candidates.clear();
-            self.candidate_initials.clear();
-            self.candidate_english.clear();
+            self.clear_pool();
             self.selected = 0;
             return;
         }
@@ -376,51 +549,156 @@ impl Session {
         // wildcard (see `wubi_lex::normalize_code`); without it `type_letter`
         // only appends 'z' for pinyin. Pinyin longer than a code finds no
         // Wubi words.
-        let wubi = lex.lookup_with_dedup(&self.buffer, self.settings.dedup_candidates);
-        let list = match self.active_mix() {
-            Some(mix) => self.mixed(wubi, mix),
-            None => wubi.into_iter().map(|c| {
-                let source = if c.exact { CandidateSource::WubiExact } else { CandidateSource::WubiPrefix };
-                (c, String::new(), source)
-            }).collect(),
-        };
-        let len = list.len();
-        self.candidates.clear();
-        self.candidates.reserve(len);
-        self.candidate_initials.clear();
-        self.candidate_initials.reserve(len);
-        self.candidate_english.clear();
-        self.candidate_english.resize(len, false);
-        for (candidate, initials, _) in list {
-            self.candidates.push(candidate);
-            self.candidate_initials.push(initials);
+        let compact = lex.lookup_compact(&self.buffer, self.settings.dedup_candidates);
+        let mut wubi_words = std::mem::take(&mut self.wubi_words);
+        wubi_words.clear();
+        wubi_words.reserve(compact.len());
+        let mut wubi_entries = Vec::with_capacity(compact.len());
+        for candidate in compact {
+            let index = wubi_words.len() as u32;
+            wubi_words.push(candidate.word);
+            wubi_entries.push(PoolEntry::wubi(
+                index,
+                candidate.code,
+                candidate.code_len,
+                candidate.weight,
+                candidate.exact,
+            ));
         }
+        let (list, owned) = match self.active_mix() {
+            Some(mix) => self.mixed(wubi_entries, &wubi_words, mix),
+            None => (
+                wubi_entries
+                    .into_iter()
+                    .map(|entry| {
+                        let source = if entry.is_exact() {
+                            CandidateSource::WubiExact
+                        } else {
+                            CandidateSource::WubiPrefix
+                        };
+                        RankedEntry {
+                            entry,
+                            source,
+                            count: 0,
+                        }
+                    })
+                    .collect(),
+                Vec::new(),
+            ),
+        };
+        self.wubi_words = wubi_words;
+        self.owned = owned;
+        self.pool.clear();
+        self.pool.reserve(list.len());
+        for item in list {
+            self.pool.push(item.entry);
+        }
+        self.pool_mix = if self.settings.pinyin_mix {
+            self.mix.clone()
+        } else {
+            None
+        };
         self.add_english_candidates();
         // A new query starts on page one; no candidate is lost to a UI limit.
         self.selected = 0;
+        self.materialize_visible();
+    }
+
+    /// Rebuild the materialized window when the keyboard page changes.
+    fn sync_visible(&mut self) {
+        if self.visible_start != self.page_start() || self.visible_start > self.pool.len() {
+            self.materialize_visible();
+        } else {
+            self.resolve_visible_codes();
+        }
+    }
+
+    /// Materialize only the current page plus a bounded expanded-view window.
+    fn materialize_visible(&mut self) {
+        let start = self.page_start();
+        let end = start.saturating_add(VISIBLE_WINDOW).min(self.pool.len());
+        let mut visible = std::mem::take(&mut self.visible);
+        visible.clear();
+        visible.reserve(end.saturating_sub(start));
+        for index in start..end {
+            let entry = self.pool[index];
+            let Some(word) = self.pool_word_at(index).map(str::to_owned) else {
+                continue;
+            };
+            visible.push(Candidate {
+                word,
+                code: if entry.kind() == KIND_WUBI {
+                    entry.code_str()
+                } else {
+                    String::new()
+                },
+                weight: entry.rank,
+                exact: entry.is_exact(),
+                pinyin: entry.is_pinyin(),
+            });
+        }
+        self.visible = visible;
+        self.visible_start = start;
+        self.resolve_visible_codes();
+    }
+
+    /// Fill Wubi code hints only for the page that can currently be seen.
+    /// Reverse lookups for the rest of the pool are deferred until the user
+    /// pages to them or asks for a hint.
+    fn resolve_visible_codes(&mut self) {
+        if !self.settings.candidate_encoding {
+            return;
+        }
+        let end = self.page_size().min(self.visible.len());
+        let Some(mix) = self.mix.as_deref() else { return; };
+        for candidate in &mut self.visible[..end] {
+            if candidate.pinyin && candidate.code.is_empty() {
+                candidate.code = mix.codes.code(&candidate.word).unwrap_or_default();
+            }
+        }
     }
 
     fn add_english_candidates(&mut self) {
-        let Some(e) = self.english.as_ref().filter(|e| e.candidates) else { return; };
-        if !self.staged.is_empty() { return; }
-        // A prefix is not a completed word: never turn `hel` into `hello` on Space.
-        let personal = e.personal.exact(&self.buffer);
-        let hit = personal.or_else(|| e.builtin.exact(&self.buffer));
-        if hit.is_none() && (!e.raw || (!self.candidates.is_empty() && !e.learn)) { return; }
-        let word = hit.filter(|_| e.customary_case).map_or(self.buffer.as_str(), |m| m.spelling);
-        if self.candidates.iter().any(|c| c.word == word) { return; }
-        let at = if hit.is_some() && e.mode == 2 {
-            0
-        } else if hit.is_some() && (e.mode == 1 || personal.is_some()) && self.buffer.len() > 2 {
-            self.candidates.iter().rposition(|c| !c.pinyin && c.exact).map_or(0, |i| i + 1)
-        } else {
-            self.candidates.len()
+        let (hit_present, personal_present, mode, word) = {
+            let Some(e) = self.english.as_ref().filter(|e| e.candidates) else { return; };
+            if !self.staged.is_empty() { return; }
+            // A prefix is not a completed word: never turn `hel` into `hello` on Space.
+            let personal = e.personal.exact(&self.buffer);
+            let hit = personal.or_else(|| e.builtin.exact(&self.buffer));
+            let hit_present = hit.is_some();
+            if !hit_present && (!e.raw || (!self.pool.is_empty() && !e.learn)) { return; }
+            let word = hit
+                .filter(|_| e.customary_case)
+                .map_or(self.buffer.as_str(), |m| m.spelling)
+                .to_owned();
+            (hit_present, personal.is_some(), e.mode, word)
         };
-        self.candidates.insert(at, Candidate {
-            code: String::new(), word: word.to_owned(), weight: 0, exact: true, pinyin: false,
+        if self
+            .pool
+            .iter()
+            .enumerate()
+            .any(|(index, _)| self.pool_word_at(index) == Some(word.as_str()))
+        {
+            return;
+        }
+        let at = if hit_present && mode == 2 {
+            0
+        } else if hit_present && (mode == 1 || personal_present) && self.buffer.len() > 2 {
+            self.pool
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, entry)| !entry.is_pinyin() && entry.is_exact())
+                .map_or(0, |(index, _)| index + 1)
+        } else {
+            self.pool.len()
+        };
+        let owned_index = self.owned.len() as u32;
+        self.owned.push(OwnedPoolEntry {
+            word,
+            initials: String::new(),
         });
-        self.candidate_initials.insert(at, String::new());
-        self.candidate_english.insert(at, true);
+        self.pool.insert(at, PoolEntry::english(owned_index));
     }
 
     /// Code shown after a candidate (编码互查): the pinyin of a Wubi word, the
@@ -428,8 +706,13 @@ impl Session {
     /// data is not loaded, or the word has no such code.
     pub fn hint(&self, candidate: &Candidate) -> Option<String> {
         if candidate.pinyin {
-            let show = self.settings.candidate_encoding && !candidate.code.is_empty();
-            return show.then(|| candidate.code.clone());
+            if !self.settings.candidate_encoding {
+                return None;
+            }
+            if !candidate.code.is_empty() {
+                return Some(candidate.code.clone());
+            }
+            return self.mix.as_deref()?.codes.code(&candidate.word);
         }
         if !self.settings.pinyin_hint {
             return None;
@@ -440,77 +723,180 @@ impl Session {
 
     /// Rank the full pool before paging. Source and actual reading travel together.
     /// Stable sorts preserve Wubi code-table order under every ranking policy.
-    fn mixed(&self, wubi: Vec<Candidate>, mix: &Mix) -> Vec<(Candidate, String, CandidateSource)> {
-        let (wubi_exact, wubi_prefix): (Vec<_>, Vec<_>) = wubi.into_iter().partition(|c| c.exact);
+    fn mixed(
+        &self,
+        wubi: Vec<PoolEntry>,
+        wubi_words: &[String],
+        mix: &Mix,
+    ) -> (Vec<RankedEntry>, Vec<OwnedPoolEntry>) {
+        let (wubi_exact, wubi_prefix): (Vec<_>, Vec<_>) =
+            wubi.into_iter().partition(|entry| entry.is_exact());
+        let counts_empty = self.learning.counts_is_empty();
+        let mut any_count = false;
         // Rank and deduplicate before paging, including words beyond the
         // former fixed pool. Carry the actual reading, not a reverse guess.
-        let mut pinyin_exact = Vec::new();
+        // Exact matches are collected per source bucket; within each bucket
+        // visit order is already frequency/rank order.
+        let mut pinyin_learned = Vec::new();
+        let mut pinyin_full = Vec::new();
+        let mut pinyin_mixed = Vec::new();
+        let mut pinyin_initials = Vec::new();
         let mut pinyin_prefix = Vec::new();
-        mix.pinyin.visit_matches(&self.buffer, usize::MAX, |m| {
-            let candidate = Candidate {
-                code: String::new(),
-                word: m.word.to_owned(),
-                weight: m.rank,
-                exact: m.exact,
-                pinyin: true,
-            };
-            let initials = m.initials.to_owned();
-            if m.exact {
-                let source = if self.learning.count(m.word) > 0 {
-                    CandidateSource::LearnedPinyin
-                } else if m.preferred_reading {
-                    CandidateSource::FullPinyin
-                } else if !m.initials.is_empty() && m.initials == self.buffer {
-                    CandidateSource::Initials
+        mix.pinyin
+            .visit_indexed_matches(&self.buffer, usize::MAX, |entry_index, m| {
+                let count = if counts_empty { 0 } else { self.learning.count(m.word) };
+                if count > 0 {
+                    any_count = true;
+                }
+                let entry = PoolEntry::pinyin(entry_index, m.rank, m.exact);
+                if m.exact {
+                    let source = if count > 0 {
+                        CandidateSource::LearnedPinyin
+                    } else if m.preferred_reading {
+                        CandidateSource::FullPinyin
+                    } else if !m.initials.is_empty() && m.initials == self.buffer {
+                        CandidateSource::Initials
+                    } else {
+                        CandidateSource::MixedPinyin
+                    };
+                    let item = RankedEntry {
+                        entry,
+                        source,
+                        count,
+                    };
+                    match source {
+                        CandidateSource::LearnedPinyin => pinyin_learned.push(item),
+                        CandidateSource::FullPinyin => pinyin_full.push(item),
+                        CandidateSource::MixedPinyin => pinyin_mixed.push(item),
+                        CandidateSource::Initials => pinyin_initials.push(item),
+                        _ => unreachable!(),
+                    }
                 } else {
-                    CandidateSource::MixedPinyin
-                };
-                pinyin_exact.push((candidate, initials, source));
-            } else {
-                pinyin_prefix.push((candidate, initials, CandidateSource::PinyinPrefix));
-            }
-        });
+                    pinyin_prefix.push(RankedEntry {
+                        entry,
+                        source: CandidateSource::PinyinPrefix,
+                        count,
+                    });
+                }
+            });
+        let mut owned = Vec::new();
         let (user_exact, user_prefix): (Vec<_>, Vec<_>) = self
             .learning
             .phrases(&self.buffer)
             .into_iter()
             .map(|(initials, word, _)| {
-                (
-                    Candidate {
-                        code: String::new(),
-                        word: word.to_string(),
-                        weight: 0,
-                        exact: initials == self.buffer,
-                        pinyin: true,
+                let count = if counts_empty { 0 } else { self.learning.count(word) };
+                if count > 0 {
+                    any_count = true;
+                }
+                let exact = initials == self.buffer;
+                let owned_index = owned.len() as u32;
+                owned.push(OwnedPoolEntry {
+                    word: word.to_string(),
+                    initials: initials.to_string(),
+                });
+                RankedEntry {
+                    entry: PoolEntry::owned(owned_index, exact),
+                    source: if exact {
+                        CandidateSource::LearnedPinyin
+                    } else {
+                        CandidateSource::PinyinPrefix
                     },
-                    initials.to_string(),
-                )
+                    count,
+                }
             })
-            .partition(|(c, _)| c.exact);
-        let mut list = Vec::with_capacity(
-            wubi_exact.len() + wubi_prefix.len() + pinyin_exact.len() + pinyin_prefix.len()
-                + user_exact.len() + user_prefix.len(),
-        );
-        list.extend(wubi_exact.into_iter().map(|c| (c, String::new(), CandidateSource::WubiExact)));
-        list.extend(wubi_prefix.into_iter().map(|c| (c, String::new(), CandidateSource::WubiPrefix)));
-        list.extend(user_exact.into_iter().map(|(c, i)| (c, i, CandidateSource::LearnedPinyin)));
-        list.extend(pinyin_exact);
-        list.extend(user_prefix.into_iter().map(|(c, i)| (c, i, CandidateSource::PinyinPrefix)));
-        list.extend(pinyin_prefix);
-        // One stable sort below preserves the lexicon order for ties.
-        list.sort_by_cached_key(|(c, _, source)| {
-            let rank = *source as u8;
-            let count = if c.pinyin { self.learning.count(&c.word) } else { 0 };
-            match self.settings.candidate_order {
-                CandidateOrder::WubiFirst => (0, rank, Reverse(count)),
-                CandidateOrder::PinyinFirst => (0, if c.pinyin { rank - 2 } else { rank + 5 }, Reverse(count)),
-                CandidateOrder::Frequency => (u32::MAX - count, rank, Reverse(0)),
+            .partition(|item| item.entry.is_exact());
+        let capacity = wubi_exact.len()
+            + wubi_prefix.len()
+            + user_exact.len()
+            + user_prefix.len()
+            + pinyin_learned.len()
+            + pinyin_full.len()
+            + pinyin_mixed.len()
+            + pinyin_initials.len()
+            + pinyin_prefix.len();
+        let mut list = Vec::with_capacity(capacity);
+        // If this query has no learned counts at all, the stable sort key only
+        // depends on source rank, so concatenate buckets directly instead of
+        // sorting the full candidate pool.
+        if counts_empty || !any_count {
+            let pinyin_first = self.settings.candidate_order == CandidateOrder::PinyinFirst;
+            if pinyin_first {
+                list.extend(user_exact);
+                list.extend(pinyin_learned);
+                list.extend(pinyin_full);
+                list.extend(pinyin_mixed);
+                list.extend(pinyin_initials);
+                list.extend(user_prefix);
+                list.extend(pinyin_prefix);
+                list.extend(wubi_exact.into_iter().map(|entry| RankedEntry {
+                    entry,
+                    source: CandidateSource::WubiExact,
+                    count: 0,
+                }));
+                list.extend(wubi_prefix.into_iter().map(|entry| RankedEntry {
+                    entry,
+                    source: CandidateSource::WubiPrefix,
+                    count: 0,
+                }));
+            } else {
+                list.extend(wubi_exact.into_iter().map(|entry| RankedEntry {
+                    entry,
+                    source: CandidateSource::WubiExact,
+                    count: 0,
+                }));
+                list.extend(wubi_prefix.into_iter().map(|entry| RankedEntry {
+                    entry,
+                    source: CandidateSource::WubiPrefix,
+                    count: 0,
+                }));
+                list.extend(user_exact);
+                list.extend(pinyin_learned);
+                list.extend(pinyin_full);
+                list.extend(pinyin_mixed);
+                list.extend(pinyin_initials);
+                list.extend(user_prefix);
+                list.extend(pinyin_prefix);
             }
-        });
+        } else {
+            list.extend(wubi_exact.into_iter().map(|entry| RankedEntry {
+                entry,
+                source: CandidateSource::WubiExact,
+                count: 0,
+            }));
+            list.extend(wubi_prefix.into_iter().map(|entry| RankedEntry {
+                entry,
+                source: CandidateSource::WubiPrefix,
+                count: 0,
+            }));
+            list.extend(user_exact);
+            list.extend(pinyin_learned);
+            list.extend(pinyin_full);
+            list.extend(pinyin_mixed);
+            list.extend(pinyin_initials);
+            list.extend(user_prefix);
+            list.extend(pinyin_prefix);
+            // One stable sort below preserves the lexicon order for ties.
+            list.sort_by_cached_key(|item| {
+                let rank = item.source as u8;
+                let count = item.count;
+                match self.settings.candidate_order {
+                    CandidateOrder::WubiFirst => (0, rank, Reverse(count)),
+                    CandidateOrder::PinyinFirst => {
+                        (0, if item.entry.is_pinyin() { rank - 2 } else { rank + 5 }, Reverse(count))
+                    }
+                    CandidateOrder::Frequency => (u32::MAX - count, rank, Reverse(0)),
+                }
+            });
+        }
         if self.settings.dedup_candidates {
             let keep: Vec<bool> = {
-                let mut seen: HashSet<&str> = HashSet::with_capacity(list.len());
-                list.iter().map(|(c, _, _)| seen.insert(c.word.as_str())).collect()
+                let mut seen = wubi_lex::hash::fast_set::<&str>(list.len());
+                list.iter()
+                    .map(|item| {
+                        seen.insert(pool_entry_word(&item.entry, wubi_words, &owned, mix))
+                    })
+                    .collect()
             };
             let mut index = 0;
             list.retain(|_| {
@@ -524,26 +910,17 @@ impl Session {
         let size = self.page_size();
         if self.settings.candidate_order == CandidateOrder::WubiFirst
             && size > 1
-            && list.iter().take(size).any(|(_, _, s)| *s == CandidateSource::WubiPrefix)
-            && list.iter().take(size).all(|(c, _, _)| !c.pinyin)
+            && list.iter().take(size).any(|item| item.source == CandidateSource::WubiPrefix)
+            && list.iter().take(size).all(|item| !item.entry.is_pinyin())
         {
-            if let Some(index) = list.iter().position(|(c, _, _)| c.pinyin) {
+            if let Some(index) = list.iter().position(|item| item.entry.is_pinyin()) {
                 if index >= size {
                     let candidate = list.remove(index);
                     list.insert(size - 1, candidate);
                 }
             }
         }
-        // Only surviving pinyin rows need their reverse Wubi code. Computing
-        // it after ranking/dedup avoids lookups for words that were dropped.
-        if self.settings.candidate_encoding {
-            for (candidate, _, _) in &mut list {
-                if candidate.pinyin {
-                    candidate.code = mix.codes.code(&candidate.word).unwrap_or_default();
-                }
-            }
-        }
-        list
+        (list, owned)
     }
 
     /// Feed a letter key. Non-letter keys return `consumed = false`.
@@ -556,12 +933,14 @@ impl Session {
             return self.push_ascii(ch);
         }
         let lower = ch.to_ascii_lowercase();
-        let next = format!("{}{lower}", self.buffer);
-        let pinyin_next = self.pinyin_prefix(&next);
+        self.next_buffer.clear();
+        self.next_buffer.push_str(&self.buffer);
+        self.next_buffer.push(lower);
+        let pinyin_next = self.pinyin_prefix(&self.next_buffer);
         let english_continuation = self.staged.is_empty() && self.english.as_ref().is_some_and(|e| {
-            let known = e.candidates && (e.builtin.has_prefix(&next) || e.personal.has_prefix(&next));
-            let wubi = self.buffer.len() == MAX_CODE_LEN && self.candidates.iter()
-                .zip(&self.candidate_english).any(|(c, en)| !c.pinyin && !en);
+            let known = e.candidates && (e.builtin.has_prefix(&self.next_buffer) || e.personal.has_prefix(&self.next_buffer));
+            let wubi = self.buffer.len() == MAX_CODE_LEN
+                && self.pool.iter().any(|entry| !entry.is_pinyin() && !entry.is_english());
             if wubi { e.mode != 0 && e.protect && known } else { e.raw || known }
         });
         if lower == 'z' && !self.settings.wildcard_z && !pinyin_next && !english_continuation {
@@ -578,7 +957,7 @@ impl Session {
         }
         // Only Wubi can finalize on overflow. Keep a mistyped pinyin tail
         // editable instead of selecting the previous match on the user's behalf.
-        let pinyin_top = self.candidates.first().is_some_and(|c| c.pinyin);
+        let pinyin_top = self.pool.first().is_some_and(|entry| entry.is_pinyin());
         if self.buffer.len() >= MAX_CODE_LEN && (pinyin_next || pinyin_top || english_continuation) {
             let limit = if english_continuation { wubi_lex::english::MAX_ENGLISH_WORD_LEN } else { MAX_PINYIN_LEN };
             if self.buffer.len() >= limit {
@@ -596,7 +975,7 @@ impl Session {
         if self.buffer.len() >= MAX_CODE_LEN {
             // A full code with no match is dropped and the letter starts a new
             // code, so typing continues (librime `auto_clear: max_length`).
-            if self.candidates.is_empty() {
+            if self.pool.is_empty() {
                 // A staged phrase must not silently lose the unfinished tail.
                 // Keep it editable; ordinary Wubi retains its auto-clear rule.
                 if !self.staged.is_empty() {
@@ -625,7 +1004,7 @@ impl Session {
             // Buffer full: optional 5th-key auto-finalize, then start over
             // with the new letter as the first code letter.
             if self.settings.auto_finalize_at_5th_key {
-                if self.candidates[self.selected].pinyin {
+                if self.pool_is_pinyin_at(self.selected) {
                     return Outcome::consumed_only();
                 }
                 if !self.staged.is_empty() {
@@ -638,15 +1017,16 @@ impl Session {
                         ..Outcome::default()
                     };
                 }
-                if let Some(top) = self.candidates.get(self.selected).cloned() {
-                    self.learn(&top.word);
+                if self.selected < self.pool.len() {
+                    let top_word = self.pool_word_at(self.selected).unwrap_or_default().to_owned();
+                    self.learn(&top_word);
                     self.reset();
                     self.buffer.push(lower);
                     self.composing = true;
                     self.refresh(lex);
                     return Outcome {
                         consumed: true,
-                        commit: Some(top.word),
+                        commit: Some(top_word),
                         cancelled: false,
                         changed: true,
                     };
@@ -736,7 +1116,7 @@ impl Session {
         if self.buffer.is_empty() && !self.staged.is_empty() {
             return self.commit_word(String::new());
         }
-        if self.candidates.is_empty() {
+        if self.pool.is_empty() {
             if self.staged.is_empty() && self.english.as_ref().is_some_and(|e| e.raw) {
                 let mut raw = self.buffer.clone();
                 if self.english.as_ref().is_some_and(|e| e.space) { raw.push(' '); }
@@ -744,9 +1124,9 @@ impl Session {
             }
             return if self.staged.is_empty() { Outcome::ignored() } else { Outcome::consumed_only() };
         }
-        let word = self.candidates[self.selected].word.clone();
-        let append_space = self.candidate_english.get(self.selected).copied().unwrap_or(false)
-            && self.candidates[self.selected].exact
+        let word = self.pool_word_at(self.selected).unwrap_or_default().to_owned();
+        let append_space = self.pool_is_english_at(self.selected)
+            && self.pool_is_exact_at(self.selected)
             && self.english.as_ref().is_some_and(|e| e.space);
         self.commit_word(if append_space { format!("{word} ") } else { word })
     }
@@ -776,20 +1156,20 @@ impl Session {
         let Some(index) = self.page_start().checked_add(offset) else {
             return Outcome::ignored();
         };
-        match self.candidates.get(index) {
-            Some(c) => {
-                if self.candidate_english.get(index).copied().unwrap_or(false) {
-                    let word = c.word.clone();
+        match self.pool.get(index).copied() {
+            Some(entry) => {
+                if entry.is_english() {
+                    let word = self.pool_word_at(index).unwrap_or_default().to_owned();
                     let learn = self.english.as_ref().is_some_and(|e| e.learn);
                     let text = if self.english.as_ref().is_some_and(|e| e.space) { format!("{word} ") } else { word.clone() };
                     let out = self.commit_word(text);
                     if learn { self.english_learning = Some(word); }
                     return out;
                 }
-                if c.pinyin || !self.staged.is_empty() {
+                if entry.is_pinyin() || !self.staged.is_empty() {
                     self.stage(index)
                 } else {
-                    let word = c.word.clone();
+                    let word = self.pool_word_at(index).unwrap_or_default().to_owned();
                     self.commit_word(word)
                 }
             }
@@ -809,8 +1189,8 @@ impl Session {
         let word = match self.settings.enter_action {
             EnterAction::Clear => return self.escape(),
             EnterAction::CommitRaw => self.buffer.clone(),
-            EnterAction::CommitTopCandidate => match self.candidates.get(self.selected) {
-                Some(c) => c.word.clone(),
+            EnterAction::CommitTopCandidate => match self.pool.get(self.selected) {
+                Some(_) => self.pool_word_at(self.selected).unwrap_or_default().to_owned(),
                 None => self.buffer.clone(),
             },
         };
@@ -833,13 +1213,16 @@ impl Session {
 
     /// Move candidate selection by `delta` (wraps within the candidate list).
     pub fn move_selection(&mut self, delta: i32) -> Outcome {
-        if !self.composing || self.candidates.is_empty() {
+        if !self.composing || self.pool.is_empty() {
             return Outcome::ignored();
         }
-        let len = self.candidates.len() as i64;
+        let len = self.pool.len() as i64;
         let next = (self.selected as i64 + delta as i64).rem_euclid(len);
         let changed = next as usize != self.selected;
         self.selected = next as usize;
+        if changed {
+            self.sync_visible();
+        }
         Outcome {
             consumed: true,
             commit: None,
@@ -850,18 +1233,21 @@ impl Session {
 
     /// Page through candidates by `direction` (+1 next page, -1 previous page).
     pub fn page(&mut self, direction: i32) -> Outcome {
-        if !self.composing || self.candidates.is_empty() {
+        if !self.composing || self.pool.is_empty() {
             return Outcome::ignored();
         }
         let size = self.page_size();
-        let pages = self.candidates.len().div_ceil(size);
+        let pages = self.pool.len().div_ceil(size);
         let page =
             ((self.selected / size) as i64 + direction as i64).rem_euclid(pages as i64) as usize;
         let start = page * size;
         let row = self.selected % size;
-        let next = start + row.min(self.candidates.len() - start - 1);
+        let next = start + row.min(self.pool.len() - start - 1);
         let changed = next != self.selected;
         self.selected = next;
+        if changed {
+            self.sync_visible();
+        }
         Outcome {
             consumed: true,
             changed,
@@ -875,8 +1261,8 @@ impl Session {
         if !self.composing {
             return None;
         }
-        let word = match self.candidates.get(self.selected) {
-            Some(c) => c.word.clone(),
+        let word = match self.pool.get(self.selected) {
+            Some(_) => self.pool_word_at(self.selected).unwrap_or_default().to_owned(),
             None => self.buffer.clone(),
         };
         self.commit_word(word).commit
@@ -900,8 +1286,7 @@ impl Session {
         self.inline_from = self.buffer.clone();
         self.inline_ascii = true;
         self.composing = true;
-        self.candidates.clear();
-        self.candidate_initials.clear();
+        self.clear_pool();
         self.selected = 0;
         if let Some(ch) = ch {
             self.buffer.push(ch);
@@ -969,23 +1354,53 @@ impl Session {
 
     /// Count a commit of `word` when it is one of the pinyin candidates.
     fn learn(&mut self, word: &str) {
-        if self.candidates.iter().any(|c| c.pinyin && c.word == word) {
+        if (0..self.pool.len())
+            .any(|i| self.pool_is_pinyin_at(i) && self.pool_word_at(i) == Some(word))
+        {
             self.learning.record(word);
         }
+    }
+
+    /// Initials for a candidate: stored directly for user phrases, derived from
+    /// the selected reading for lexicon candidates only when needed.
+    fn candidate_initials_at(&self, index: usize) -> String {
+        let Some(entry) = self.pool.get(index).copied() else { return String::new(); };
+        if entry.kind() == KIND_OWNED {
+            let stored = self
+                .owned
+                .get(entry.index as usize)
+                .map_or("", |item| item.initials.as_str());
+            if !stored.is_empty() {
+                return stored.to_owned();
+            }
+        }
+        if !entry.is_pinyin() {
+            return String::new();
+        }
+        let Some(word) = self.pool_word_at(index) else { return String::new(); };
+        self.pool_mix
+            .as_deref()
+            .and_then(|mix| mix.pinyin.initials_for(&self.buffer, word))
+            .unwrap_or_default()
+            .to_string()
     }
 
     /// Select without committing or learning. Wubi selections only enter this
     /// path when a pinyin phrase is already being assembled.
     fn stage(&mut self, index: usize) -> Outcome {
-        let candidate = &self.candidates[index];
+        let Some(entry) = self.pool.get(index).copied() else {
+            return Outcome::ignored();
+        };
+        let word = self.pool_word_at(index).unwrap_or_default().to_owned();
+        let pinyin = entry.is_pinyin();
+        let initials = self.candidate_initials_at(index);
         self.staged.push(Staged {
-            word: candidate.word.clone(),
+            word,
             input: std::mem::take(&mut self.buffer),
-            initials: self.candidate_initials[index].clone(),
-            pinyin: candidate.pinyin,
+            initials,
+            pinyin,
         });
-        self.candidates.clear();
-        self.candidate_initials.clear();
+        self.clear_pool();
         self.selected = 0;
         Outcome {
             consumed: true,
@@ -995,11 +1410,9 @@ impl Session {
     }
 
     fn commit_word(&mut self, word: String) -> Outcome {
-        let final_initials = self
-            .candidates
-            .iter()
-            .position(|c| c.pinyin && c.word == word)
-            .map(|i| self.candidate_initials[i].clone());
+        let final_initials = (0..self.pool.len())
+            .find(|&i| self.pool_is_pinyin_at(i) && self.pool_word_at(i) == Some(word.as_str()))
+            .map(|i| self.candidate_initials_at(i));
         let mut initials: String = self
             .staged
             .iter()
@@ -1035,9 +1448,7 @@ impl Session {
     fn reset(&mut self) {
         self.english_learning = None;
         self.buffer.clear();
-        self.candidates.clear();
-        self.candidate_initials.clear();
-        self.candidate_english.clear();
+        self.clear_pool();
         self.staged.clear();
         self.selected = 0;
         self.composing = false;
@@ -1273,6 +1684,32 @@ mod tests {
             words(&s),
             before.iter().map(String::as_str).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn unrelated_learning_counts_keep_candidate_order_under_every_policy() {
+        let lex = test_lexicon();
+        for candidate_order in [
+            CandidateOrder::WubiFirst,
+            CandidateOrder::PinyinFirst,
+            CandidateOrder::Frequency,
+        ] {
+            let settings = Settings {
+                candidate_order,
+                ..Settings::default()
+            };
+            let mut plain = mixed_session(settings.clone(), &lex);
+            let mut learned = mixed_session(settings, &lex);
+            learned.learning_mut().record("无关词");
+            for key in "ni".chars() {
+                plain.type_letter(key, &lex);
+                learned.type_letter(key, &lex);
+            }
+            assert_eq!(words(&plain), words(&learned));
+            let plain_codes: Vec<_> = plain.candidates().iter().map(|c| c.code.clone()).collect();
+            let learned_codes: Vec<_> = learned.candidates().iter().map(|c| c.code.clone()).collect();
+            assert_eq!(plain_codes, learned_codes);
+        }
     }
 
     #[test]
@@ -1606,7 +2043,7 @@ mod tests {
             let mut settings = s.settings().clone();
             settings.max_candidates = size;
             s.set_settings(settings);
-            assert_eq!(s.candidates.len(), 7);
+            assert_eq!(s.pool.len(), 7);
             assert!(s.candidates().len() <= 9);
         }
     }

@@ -224,38 +224,47 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
             }
             let _ = set_keyboard_open(&tm, tid, None);
         }
-        let mut st = lock(&self.state);
-        learning_store::save(st.session.learning_mut());
-        st.key_sink = None;
-        st.composition = None;
-        st.range = None;
-        st.context = None;
-        st.thread_mgr = None;
-        st.tid = 0;
-        st.session = Session::new(wubi_ime_core::Settings::default());
-        st.english_config = wubi_ime_core::config::Config::default();
-        st.english_personal.clear();
-        st.english_refresh_at = None;
-        st.english_refresh = None;
-        st.lexicon = None;
-        st.mix = None;
-        st.lexicon_generation = 0;
-        st.association_index = None;
-        st.association_index_key = None;
-        st.association_build = None;
-        st.association_build_key = None;
-        st.candidate_window.hide();
-        st.candidate_window.destroy();
-        st.status_window.destroy();
-        st.chinese = true;
-        st.full_width_punct = true;
-        st.punctuator = Punctuator::new();
-        st.shift_pending = false;
-        st.shift_since = None;
-        st.last_key = None;
-        st.typed_digit = false;
-        st.after_digit = false;
-        st.thread_focus = false;
+        // Take the learning snapshot under the lock, then do disk I/O after
+        // releasing it so UI/AI threads never wait on file writes.
+        let mut learning = {
+            let mut st = lock(&self.state);
+            let mut old_session = std::mem::replace(
+                &mut st.session,
+                Session::new(wubi_ime_core::Settings::default()),
+            );
+            let learning = std::mem::take(old_session.learning_mut());
+            st.key_sink = None;
+            st.composition = None;
+            st.range = None;
+            st.context = None;
+            st.thread_mgr = None;
+            st.tid = 0;
+            st.english_config = wubi_ime_core::config::Config::default();
+            st.english_personal.clear();
+            st.english_refresh_at = None;
+            st.english_refresh = None;
+            st.lexicon = None;
+            st.mix = None;
+            st.lexicon_generation = 0;
+            st.association_index = None;
+            st.association_index_key = None;
+            st.association_build = None;
+            st.association_build_key = None;
+            st.candidate_window.hide();
+            st.candidate_window.destroy();
+            st.status_window.destroy();
+            st.chinese = true;
+            st.full_width_punct = true;
+            st.punctuator = Punctuator::new();
+            st.shift_pending = false;
+            st.shift_since = None;
+            st.last_key = None;
+            st.typed_digit = false;
+            st.after_digit = false;
+            st.thread_focus = false;
+            learning
+        };
+        learning_store::save(&mut learning);
         Ok(())
     }
 }
@@ -548,17 +557,24 @@ impl ITfThreadFocusSink_Impl for EventSink_Impl {
     }
 
     fn OnKillThreadFocus(&self) -> Result<()> {
-        let mut st = lock(&self.state);
-        st.thread_focus = false;
-        reset_association(&mut st);
-        st.candidate_window.hide();
-        st.shift_pending = false;
-        st.last_key = None;
-        learning_store::save(st.session.learning_mut());
-        refresh_status(&mut st);
-        drop(st);
+        let mut learning = {
+            let mut st = lock(&self.state);
+            st.thread_focus = false;
+            reset_association(&mut st);
+            st.candidate_window.hide();
+            st.shift_pending = false;
+            st.last_key = None;
+            let learning = std::mem::take(st.session.learning_mut());
+            refresh_status(&mut st);
+            learning
+        };
         // Pending answers belong to the document that just lost focus.
         crate::ai::cancel();
+        // Merge other processes' counts into the saved snapshot outside the
+        // lock, then publish them back into the session.
+        learning_store::save(&mut learning);
+        let mut st = lock(&self.state);
+        st.session.learning_mut().merge(&learning);
         Ok(())
     }
 }

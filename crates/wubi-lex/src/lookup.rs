@@ -1,6 +1,17 @@
-use crate::format::{Entry, Lexicon, BUCKET_COUNT};
-use std::collections::HashSet;
+use crate::format::{packed_code_key, Entry, Lexicon, BUCKET_COUNT};
+use crate::hash::fast_set;
 use std::fmt;
+
+/// Compact match used before deciding which records survive dedup. Keeping
+/// the word alongside its sort key avoids allocating the code string and
+/// moving a full `Candidate` around during the large single-letter sort.
+struct Pending {
+    entry_index: u32,
+    weight: u32,
+    code_len: u8,
+    code_key: u32,
+    word: String,
+}
 
 /// A candidate returned by a lexicon query.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -14,6 +25,39 @@ pub struct Candidate {
     /// The word came from the pinyin table (mixed input); `code` then holds
     /// its Wubi code for display (编码互查), or is empty when unknown.
     pub pinyin: bool,
+}
+
+/// A lexicon match before allocating its display code string. Used by the
+/// input session to keep only a compact ranked pool and materialize full
+/// [`Candidate`] values for the visible window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompactCandidate {
+    pub word: String,
+    pub code: [u8; 4],
+    pub code_len: u8,
+    pub weight: u32,
+    /// True when the record's code has the same length as the query.
+    pub exact: bool,
+}
+
+impl CompactCandidate {
+    pub fn code_str(&self) -> String {
+        self.code[..self.code_len as usize]
+            .iter()
+            .map(|&byte| byte as char)
+            .collect()
+    }
+
+    pub fn into_candidate(self) -> Candidate {
+        let code = self.code_str();
+        Candidate {
+            word: self.word,
+            code,
+            weight: self.weight,
+            exact: self.exact,
+            pinyin: false,
+        }
+    }
 }
 
 /// Why an input string is not a usable Wubi code.
@@ -117,55 +161,95 @@ impl Lexicon {
     /// Query the full pool, optionally retaining the same word at different codes.
     /// Duplicate records at the same code are always collapsed.
     pub fn lookup_with_dedup(&self, input: &str, dedup: bool) -> Vec<Candidate> {
+        self.lookup_compact(input, dedup)
+            .into_iter()
+            .map(CompactCandidate::into_candidate)
+            .collect()
+    }
+
+    /// Same as [`Lexicon::lookup_with_dedup`], but defers code-string
+    /// allocation and keeps each match in a compact form for the session's
+    /// ranked pool.
+    pub fn lookup_compact(&self, input: &str, dedup: bool) -> Vec<CompactCandidate> {
         let Ok(code) = normalize_code(input) else {
             return Vec::new();
         };
         if code.bucket >= BUCKET_COUNT {
             return Vec::new();
         }
-        let mut exact: Vec<Candidate> = Vec::new();
-        let mut prefix: Vec<Candidate> = Vec::new();
-        for entry in self.bucket(code.bucket) {
-            if (entry.code_len as usize) < code.len || !matches_at(entry, &code) {
-                continue;
+        let mut exact: Vec<Pending> = Vec::new();
+        let mut prefix: Vec<Pending> = Vec::new();
+        let wildcard = code.as_bytes().contains(&b'z');
+        // A non-wildcard single-letter query matches every record in its
+        // bucket, so it can skip the per-record prefix comparison and reserve
+        // the whole bucket up front.
+        let whole_bucket = !wildcard && code.len == 1;
+        if whole_bucket {
+            prefix.reserve(self.buckets[code.bucket].len());
+        }
+        let mut collect = |index: u32, entry: &Entry| {
+            if (entry.code_len as usize) < code.len
+                || (!whole_bucket && !matches_at(entry, &code))
+            {
+                return;
             }
-            let candidate = Candidate {
-                word: self.word(entry),
-                code: self.code(entry),
+            let pending = Pending {
+                entry_index: index,
                 weight: entry.weight,
-                exact: entry.code_len as usize == code.len,
-                pinyin: false,
+                code_len: entry.code_len,
+                code_key: packed_code_key(entry),
+                word: self.word(entry),
             };
-            if candidate.exact {
-                exact.push(candidate);
+            if entry.code_len as usize == code.len {
+                exact.push(pending);
             } else {
-                prefix.push(candidate);
+                prefix.push(pending);
+            }
+        };
+        if wildcard {
+            let start = self.buckets[code.bucket].start;
+            let end = self.buckets[code.bucket].end;
+            for index in start..end {
+                collect(index as u32, &self.entries[index]);
+            }
+        } else {
+            let mut lower = 0u32;
+            for (i, &byte) in code.as_bytes().iter().enumerate() {
+                lower |= (u32::from(byte - b'a') + 1) << (15 - i * 5);
+            }
+            let upper = lower + (1u32 << (5 * (4 - code.len as u32)));
+            let start = self
+                .code_order
+                .partition_point(|&index| packed_code_key(&self.entries[index as usize]) < lower);
+            let end = self
+                .code_order
+                .partition_point(|&index| packed_code_key(&self.entries[index as usize]) < upper);
+            for &index in &self.code_order[start..end] {
+                collect(index, &self.entries[index as usize]);
             }
         }
         sort_and_dedup(&mut exact);
         sort_and_dedup(&mut prefix);
         let total = exact.len() + prefix.len();
-        let mut out = Vec::with_capacity(total);
-        if dedup {
-            // Borrow words while choosing survivors; only the final candidates
-            // own their strings. Hash the existing allocations instead of
-            // cloning every word into the dedup set.
-            let keep: Vec<bool> = {
-                let mut seen: HashSet<&str> = HashSet::with_capacity(total);
-                exact
-                    .iter()
-                    .chain(prefix.iter())
-                    .map(|candidate| seen.insert(candidate.word.as_str()))
-                    .collect()
-            };
-            for (candidate, keep) in exact.into_iter().chain(prefix).zip(keep) {
-                if keep {
-                    out.push(candidate);
-                }
-            }
+        let keep: Vec<bool> = if dedup {
+            // Choose surviving words while they are still compact records;
+            // dropped duplicates never allocate a code string or Candidate.
+            let mut seen = fast_set::<&str>(total);
+            exact
+                .iter()
+                .chain(prefix.iter())
+                .map(|pending| seen.insert(pending.word.as_str()))
+                .collect()
         } else {
-            out.extend(exact);
-            out.extend(prefix);
+            vec![true; total]
+        };
+        let mut out = Vec::with_capacity(keep.iter().filter(|&&keep| keep).count());
+        let exact = exact.into_iter().map(|pending| (pending, true));
+        let prefix = prefix.into_iter().map(|pending| (pending, false));
+        for ((pending, exact), keep) in exact.chain(prefix).zip(keep) {
+            if keep {
+                out.push(self.materialize_one(pending, exact));
+            }
         }
         out
     }
@@ -174,17 +258,30 @@ impl Lexicon {
     pub fn lookup_exact(&self, input: &str) -> Vec<Candidate> {
         self.lookup(input).into_iter().filter(|c| c.exact).collect()
     }
+
+    fn materialize_one(&self, pending: Pending, exact: bool) -> CompactCandidate {
+        let entry = &self.entries[pending.entry_index as usize];
+        CompactCandidate {
+            word: pending.word,
+            code: entry.code,
+            code_len: entry.code_len,
+            weight: pending.weight,
+            exact,
+        }
+    }
 }
 
-fn sort_and_dedup(items: &mut Vec<Candidate>) {
-    items.sort_by(|a, b| {
+fn sort_and_dedup(items: &mut Vec<Pending>) {
+    items.sort_unstable_by(|a, b| {
         a.weight
             .cmp(&b.weight)
-            .then_with(|| a.code.len().cmp(&b.code.len()))
-            .then_with(|| a.code.cmp(&b.code))
+            .then_with(|| a.code_len.cmp(&b.code_len))
+            .then_with(|| a.code_key.cmp(&b.code_key))
             .then_with(|| a.word.cmp(&b.word))
     });
-    items.dedup_by(|a, b| a.code == b.code && a.word == b.word);
+    items.dedup_by(|a, b| {
+        a.code_len == b.code_len && a.code_key == b.code_key && a.word == b.word
+    });
 }
 
 #[cfg(test)]
@@ -272,5 +369,29 @@ mod tests {
         assert_eq!(words, vec!["工", "式"]);
         assert_eq!(got[0].code, "a");
         assert!(got[0].exact);
+    }
+
+    #[test]
+    fn code_index_ranges_match_prefix_and_wildcard_semantics() {
+        let lex = Lexicon::from_bytes(build_lexicon(&[
+            ("a", 10, "甲"),
+            ("aa", 20, "乙"),
+            ("aaa", 30, "丙"),
+            ("aab", 40, "丁"),
+            ("ab", 50, "戊"),
+            ("b", 60, "己"),
+        ]))
+        .unwrap();
+        let codes = |input: &str| {
+            lex.lookup(input)
+                .into_iter()
+                .map(|c| c.code)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(codes("aa"), ["aa", "aaa", "aab"]);
+        assert_eq!(codes("aaz"), ["aaa", "aab"]);
+        assert_eq!(codes("aaa"), ["aaa"]);
+        assert_eq!(codes("a"), ["a", "aa", "aaa", "aab", "ab"]);
+        assert!(codes("bb").is_empty());
     }
 }

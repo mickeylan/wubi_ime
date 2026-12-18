@@ -143,6 +143,7 @@ impl UserTable {
             raw: Vec::new(),
             entries: Vec::new(),
             buckets: std::array::from_fn(|_| 0..0),
+            code_order: Vec::new(),
             checksum: 0,
             format_version: 0,
         };
@@ -194,6 +195,7 @@ impl UserTable {
             }
             result.buckets[bucket] = start..cursor;
         }
+        result.code_order = crate::format::build_code_order(&result.entries);
         result
     }
 

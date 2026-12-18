@@ -99,8 +99,70 @@ pub struct Lexicon {
     pub(crate) raw: Vec<u8>,
     pub(crate) entries: Vec<Entry>,
     pub(crate) buckets: [Range<usize>; BUCKET_COUNT],
+    /// Entry indices sorted by packed code, so a non-wildcard prefix query
+    /// scans only the matching range instead of its whole first-letter bucket.
+    pub(crate) code_order: Vec<u32>,
     pub(crate) checksum: u32,
     pub(crate) format_version: u32,
+}
+
+/// Pack `a..=y` as 1..=25 in 5-bit slots; missing trailing letters are zero,
+/// so numeric order matches code order and every prefix is a contiguous range.
+pub(crate) fn packed_code_key(entry: &Entry) -> u32 {
+    let mut key = 0u32;
+    for i in 0..4 {
+        let value = if i < entry.code_len as usize {
+            u32::from(entry.code[i].wrapping_sub(b'a')) + 1
+        } else {
+            0
+        };
+        key |= value << (15 - i * 5);
+    }
+    key
+}
+
+pub(crate) fn build_code_order(entries: &[Entry]) -> Vec<u32> {
+    let len = entries.len();
+    if len == 0 {
+        return Vec::new();
+    }
+    // Two stable 10-bit LSD radix passes over the 20-bit packed code. This is
+    // several times faster than comparison-sorting half a million entries.
+    const RADIX: usize = 1 << 10;
+    const MASK: u32 = (RADIX as u32) - 1;
+    let mut offsets = [0u32; RADIX];
+    for entry in entries {
+        offsets[(packed_code_key(entry) & MASK) as usize] += 1;
+    }
+    let mut sum = 0u32;
+    for slot in &mut offsets {
+        let count = *slot;
+        *slot = sum;
+        sum += count;
+    }
+    let mut temp = vec![0u32; len];
+    for (index, entry) in entries.iter().enumerate() {
+        let bucket = (packed_code_key(entry) & MASK) as usize;
+        temp[offsets[bucket] as usize] = index as u32;
+        offsets[bucket] += 1;
+    }
+    let mut offsets = [0u32; RADIX];
+    for &index in &temp {
+        offsets[(packed_code_key(&entries[index as usize]) >> 10) as usize] += 1;
+    }
+    let mut sum = 0u32;
+    for slot in &mut offsets {
+        let count = *slot;
+        *slot = sum;
+        sum += count;
+    }
+    let mut order = vec![0u32; len];
+    for &index in &temp {
+        let bucket = (packed_code_key(&entries[index as usize]) >> 10) as usize;
+        order[offsets[bucket] as usize] = index;
+        offsets[bucket] += 1;
+    }
+    order
 }
 
 fn rd_u16(raw: &[u8], off: usize) -> u16 {
@@ -260,10 +322,12 @@ impl Lexicon {
             buckets[bucket] = first..entries.len();
         }
 
+        let code_order = build_code_order(&entries);
         Ok(Lexicon {
             raw,
             entries,
             buckets,
+            code_order,
             checksum,
             format_version,
         })

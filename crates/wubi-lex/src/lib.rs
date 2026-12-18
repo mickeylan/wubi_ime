@@ -20,11 +20,14 @@
 //! ```
 //!
 //! Records inside a bucket are *not* sorted by code in the shipped files, so
-//! lookup scans the bucket selected by the first letter.
+//! `Lexicon` keeps a packed-code order index: non-wildcard lookups scan only
+//! the contiguous range matching the query prefix, while wildcard lookups
+//! fall back to scanning the first-letter bucket.
 
 mod association;
 pub mod english;
 mod format;
+pub mod hash;
 pub mod learning;
 mod lookup;
 pub mod mldict;
@@ -45,6 +48,6 @@ pub use learning::{
     AppCategory, LearningEntry, LearningError, LearningStats, LearningStore, RecordOutcome,
     RecordRequest, SortOrder, SourceType, MAX_WORDS,
 };
-pub use lookup::{normalize_code, Candidate, CodeError, NormalizedCode};
+pub use lookup::{normalize_code, Candidate, CodeError, CompactCandidate, NormalizedCode};
 pub use pinyin::{PinyinCandidate, PinyinLexicon, PinyinMatch};
 pub use reverse::ReverseIndex;

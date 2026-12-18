@@ -147,10 +147,12 @@ impl Lexicon {
             entries.extend(list);
             buckets[bucket] = first..entries.len();
         }
+        let code_order = crate::format::build_code_order(&entries);
         Ok(Lexicon {
             raw,
             entries,
             buckets,
+            code_order,
             checksum: 0,
             format_version: 0,
         })

@@ -140,6 +140,12 @@ impl Learning {
     pub fn is_empty(&self) -> bool {
         self.counts.is_empty() && self.phrases.is_empty()
     }
+
+    /// True when no word frequency counts are loaded or learned yet. Candidate
+    /// ranking then has no frequency tie-break to compute.
+    pub fn counts_is_empty(&self) -> bool {
+        self.counts.is_empty()
+    }
 }
 
 fn valid_phrase(initials: &str, word: &str) -> bool {
