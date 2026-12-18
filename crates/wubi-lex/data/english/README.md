@@ -14,3 +14,9 @@ See `licenses/qingjian-dicts-NOTICE.txt` and the license texts under
 `licenses/` for attribution, hashes and full terms. The embedded English data
 is separate from the MIT-licensed source code; it is not part of the P2
 manually-reviewed dictionary acceptance and P2 remains unchecked.
+
+At runtime `wubi_lex::english` also derives a lazy Chinese-to-English exact
+index from the unchanged `glossary-zh.tsv` (no extra source files and no
+network access). It only matches the stored Chinese gloss text, ranks the
+English words by wordfreq score, and is not a manually reviewed bidirectional
+dictionary.

@@ -115,7 +115,7 @@ wubi sim [--max-candidates N] [--no-auto-finalize] [--enter raw|top] <steps...>
 - 五笔单独组字时保留四码自动上屏、第五码顶屏与数字选词直接上屏的设置行为。
 - 首字母 `z` 在能够匹配拼音或用户词首字母时参与混输，否则交给应用；组字后仍可按设置作为五笔通配符。
 - 发布配置：`opt-level="z"`、LTO、`codegen-units=1`、`panic="abort"`、`strip="symbols"`；
-  当前 `wubi_tsf.dll` 实测 **6,590,976 字节（约 6.3 MiB）**，其中嵌入了约 5.7 MB 的英语词表/释义/IPA 数据。
+  当前 `wubi_tsf.dll` 实测 **6,603,776 字节（约 6.3 MiB）**，其中嵌入了约 5.7 MB 的英语词表/释义/IPA 数据。
 
 ### 拼音组词与用户词
 
@@ -142,12 +142,12 @@ wubi sim [--max-candidates N] [--no-auto-finalize] [--enter raw|top] <steps...>
 ### 中英文混输（默认五笔优先）
 
 - `wubi-lex::english::EnglishLexicon::builtin()` 在编译时嵌入经项目所有者明确授权（仅限英语）采用的 `qingjian-dicts` 英语数据（commit `cabc206567880290f949da7164de9f09f872a352`）：94,568 条词表（v1.0.2，词频与惯用大小写）、44,924 条中文释义（v1.0.1，LLM 生成、约 170 条人工改写）和 117,470 条 IPA（v1.0.0，CMUdict 规则转换），另保留原手选清单中缺失的 10 个技术词（无词频/释义/音标）。数据来源、哈希、独立许可（`MIT AND CC-BY-SA-4.0 AND GPL-3.0-or-later`、`CC-BY-SA-4.0`、`BSD-2-Clause`）及修改记录见 [`crates/wubi-lex/data/english/README.md`](crates/wubi-lex/data/english/README.md) 和 [`licenses/qingjian-dicts-NOTICE.txt`](licenses/qingjian-dicts-NOTICE.txt)；运行时不下载或读取第三方词典，也不访问个人数据。
-- `has_prefix` / `exact` / `lookup` / `gloss` / `ipa` 提供大小写不敏感的前缀、完整词、限量候选及内置中文释义/音标查询。前缀补全先给精确词，再按词频（wordfreq Zipf×1000）降序、匹配键升序，单次最多 8 条；个人词库无词频，保持字典序。小写匹配键与惯用拼写（如 `ChatGPT`、`OpenAI`）分别保留；查询本身不改变用户输入大小写，也不决定中英文优先级。`an` 是英语完整词，默认仍先选中文。
+- `has_prefix` / `exact` / `lookup` / `gloss` / `ipa` / `reverse_lookup` 提供大小写不敏感的前缀、完整词、限量候选、内置中文释义/音标查询，以及由同一份 `glossary-zh.tsv` 懒构建的中文→英文精确反查。前缀补全先给精确词，再按词频（wordfreq Zipf×1000）降序、匹配键升序，单次最多 8 条；个人词库无词频，保持字典序。反查以存储的中文释义精确匹配，英文词同样按词频降序、键升序取首词。小写匹配键与惯用拼写（如 `ChatGPT`、`OpenAI`）分别保留；查询本身不改变用户输入大小写，也不决定中英文优先级。`an` 是英语完整词，默认仍先选中文。
 - 词库快照按小写键排序、去重；非法词条整批拒绝，支持 1～64 字节英文单词，可含撇号和连字符，以字母部分匹配，个人词库最多 10000 条。错误信息不回显词条；索引不记录输入、不学习、不写磁盘。
 - 五笔优先模式下，无中文候选且没有暂选拼音时按空格提交原文，不自动补全；候选窗仍提供按词频排序的英文前缀补全供数字或鼠标显式选择。智能优先/英语优先模式下前缀补全会排在原文前（原文仍在末尾可选）。有效五笔四码仍按原规则处理，英文前缀不延迟上屏或第五码顶屏；冲突时可用临时英文模式。
-- 开启设置中的双语释义（`BiGlossEnable`，默认关闭）后，英文候选显示内置中文释义，详细模式附 IPA；关闭时不显示注解，不影响候选和输入。该机器生成/规则转换数据不构成人工审校词典，路线图 P2 仍未验收。
+- 开启设置中的双语释义（`BiGlossEnable`，默认关闭）后，英文候选显示内置中文释义，中文候选在 `.mldict` 未命中时按内置反查显示英文首词（详细模式均附 IPA）；关闭时不显示注解，不影响候选和输入。`.mldict` 命中的词条及其义项仍优先覆盖内置结果。原有的 Ctrl+数字/点击译词开关在无 `.mldict` 时也可提交内置反查显示的首词，未显示出的第二候选不会作为隐藏义项提交。该机器生成/规则转换数据不构成人工审校词典，路线图 P2 仍未验收。
 - 在常规页选择五笔优先、智能优先或英语优先；仅后两种可启用英文前缀保护。惯用大小写、追加空格与学习默认关闭。个人词库 `%APPDATA%\WubiIME\english.txt` 为 UTF-8 每行一词，导入替换原表。学习仅针对明确用数字或鼠标选中、成功写入且通过输入范围检查的英文词，不记录普通空格兜底。
-- 定向回归（纯内存，无桌面或配置操作）：`cargo test -p wubi-lex --offline english::tests`、`cargo test -p wubi-ime-core --offline english_`、`cargo test -p wubi-tsf --offline english_candidate`。
+- 定向回归（纯内存，无桌面或配置操作）：`cargo test -p wubi-lex --offline english::tests`、`cargo test -p wubi-ime-core --offline english_`、`cargo test -p wubi-tsf --offline english_candidate`、`cargo test -p wubi-tsf --offline chinese_candidates_use_embedded_reverse`。
 
 ### 本地词语联想
 

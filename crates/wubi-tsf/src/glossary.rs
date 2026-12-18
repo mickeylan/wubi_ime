@@ -328,6 +328,39 @@ pub fn english_annotation(word: &str, style: GlossStyle) -> String {
     shorten(text, style.max_chars())
 }
 
+/// English annotation for a Chinese candidate from the embedded reverse index:
+/// the highest-frequency matching word with its stored part of speech, and in
+/// detailed mode its stored IPA. Missing fields are skipped, controls are
+/// flattened and the style limit applies. Nothing is invented on a miss.
+pub fn chinese_english_annotation(word: &str, style: GlossStyle) -> String {
+    let lexicon = wubi_lex::english::EnglishLexicon::builtin();
+    let Some(hit) = lexicon.reverse_lookup(word, 1).into_iter().next() else {
+        return String::new();
+    };
+    let head = [hit.pos, Some(hit.spelling)]
+        .into_iter()
+        .flatten()
+        .map(clean)
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if head.is_empty() {
+        return String::new();
+    }
+    let text = match style {
+        GlossStyle::Detailed => {
+            let ipa = hit.ipa.map(clean).filter(|text| !text.is_empty());
+            [Some(head), ipa]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ")
+        }
+        _ => head,
+    };
+    shorten(text, style.max_chars())
+}
+
 /// The part of speech and English definition of one sense, either one alone
 /// when the other is blank.
 fn definition(sense: &Sense) -> Option<String> {
@@ -968,5 +1001,25 @@ mod tests {
         assert_eq!(english_annotation("chatgpt", GlossStyle::Concise), "");
         assert_eq!(english_annotation("zzzznotaword", GlossStyle::Detailed), "");
         assert!(english_annotation("hello", GlossStyle::Detailed).chars().count() <= 160);
+    }
+
+    #[test]
+    fn chinese_candidate_annotation_uses_embedded_reverse_gloss_and_detailed_ipa() {
+        assert_eq!(chinese_english_annotation("电脑", GlossStyle::Concise), "n. computer");
+        assert_eq!(chinese_english_annotation("电脑", GlossStyle::Standard), "n. computer");
+        assert_eq!(
+            chinese_english_annotation("电脑", GlossStyle::Detailed),
+            "n. computer · /kəmˈpjutɚ/"
+        );
+        assert_eq!(chinese_english_annotation("电脑", GlossStyle::Coding), "n. computer");
+        assert_eq!(chinese_english_annotation("工作", GlossStyle::Concise), "n. work");
+        assert_eq!(chinese_english_annotation("一", GlossStyle::Concise), "a");
+        assert_eq!(chinese_english_annotation("中国", GlossStyle::Concise), "n. China");
+        assert_eq!(chinese_english_annotation("不存在的中文词", GlossStyle::Concise), "");
+        assert_eq!(chinese_english_annotation("computer", GlossStyle::Concise), "");
+        assert_eq!(
+            chinese_english_annotation("电脑", GlossStyle::Detailed).chars().count() <= 160,
+            true
+        );
     }
 }

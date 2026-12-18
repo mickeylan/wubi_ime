@@ -760,7 +760,7 @@ impl EditSession {
                     if expected_word.as_deref().is_some_and(|expected| expected != word) {
                         return Ok(());
                     }
-                    let Some(text) = st.glossary.translation(&word, *sense) else {
+                    let Some(text) = glossary_translation(&st, &word, *sense) else {
                         return Ok(());
                     };
                     // Cancel the typed code (and any staged selection); the
@@ -1400,7 +1400,7 @@ fn glossary_select_allowed(
 ) -> bool {
     st.thread_focus
         && st.chinese
-        && st.glossary.is_active()
+        && (st.glossary.is_active() || st.bi_gloss_enabled)
         && st.session.is_composing()
         && st.association_items.is_empty()
         && !st.session.is_inline_ascii()
@@ -1434,8 +1434,30 @@ fn glossary_key_target(
     let index = (vk - VK_0 - 1) as usize;
     let sense = usize::from(shift);
     let word = glossary_word_at(st, index)?;
-    st.glossary.translation(&word, sense)?;
+    glossary_translation(st, &word, sense)?;
     Some((index, sense))
+}
+
+/// The English text to commit for a displayed candidate. An active `.mldict`
+/// layer wins for any word it knows; otherwise, while bilingual display is on,
+/// the embedded reverse glossary supplies the single word shown for a Chinese
+/// candidate. Derived alternatives beyond the first are never hidden commits.
+fn glossary_translation(st: &State, word: &str, sense: usize) -> Option<String> {
+    if let Some(text) = st.glossary.translation(word, sense) {
+        return Some(text);
+    }
+    if sense != 0 || !st.bi_gloss_enabled || !is_chinese_word(word) {
+        return None;
+    }
+    if st.glossary.translation(word, 0).is_some() {
+        return None;
+    }
+    let lexicon = wubi_lex::english::EnglishLexicon::builtin();
+    lexicon
+        .reverse_lookup(word, 1)
+        .into_iter()
+        .next()
+        .map(|hit| hit.spelling.to_owned())
 }
 
 fn candidate_selection(session: &mut Session, offset: usize) -> DocOp {
@@ -2320,24 +2342,33 @@ fn refresh_window(st: &mut State) {
             .iter()
             .map(|candidate| candidate.is_english())
             .collect();
-        let has_english = english.iter().any(|&flag| flag);
-        if st.glossary.is_active() || (st.bi_gloss_enabled && has_english) {
+        if st.glossary.is_active() || st.bi_gloss_enabled {
             let mut annotations = if st.glossary.is_active() {
                 st.glossary.annotations_styled(&words, st.bi_gloss_style)
             } else {
                 vec![String::new(); words.len()]
             };
-            if st.bi_gloss_enabled && has_english {
-                for (index, flag) in english.into_iter().enumerate() {
-                    if flag {
+            if st.bi_gloss_enabled {
+                for (index, &is_english) in english.iter().enumerate() {
+                    if is_english {
                         annotations[index] =
                             crate::glossary::english_annotation(&words[index], st.bi_gloss_style);
+                    } else if annotations[index].is_empty() {
+                        annotations[index] = crate::glossary::chinese_english_annotation(
+                            &words[index],
+                            st.bi_gloss_style,
+                        );
                     }
                 }
             }
-            st.candidate_window.show_grouped_with_annotations(
-                &code, &items, selected, anchor, groups, annotations,
-            );
+            if st.glossary.is_active() || annotations.iter().any(|note| !note.is_empty()) {
+                st.candidate_window.show_grouped_with_annotations(
+                    &code, &items, selected, anchor, groups, annotations,
+                );
+            } else {
+                st.candidate_window
+                    .show_grouped(&code, &items, selected, anchor, groups);
+            }
         } else {
             st.candidate_window
                 .show_grouped(&code, &items, selected, anchor, groups);
@@ -2561,6 +2592,135 @@ mod com_object_tests {
         refresh_window(&mut st);
         assert!(st.candidate_window.shown_annotations().is_empty());
         assert_eq!(st.candidate_window.shown_items().0, items);
+    }
+
+    #[test]
+    fn chinese_candidates_use_embedded_reverse_annotations_and_mldict_overrides() {
+        let lex = Lexicon::from_bytes(wubi_lex::build_lexicon(&[
+            ("aa", 1, "工作"),
+            ("aa", 2, "电脑"),
+            ("aa", 3, "你好"),
+        ]))
+        .unwrap();
+        let mut st = State::new();
+        st.thread_focus = true;
+        for letter in "aa".chars() {
+            st.session.type_letter(letter, &lex);
+        }
+        refresh_window(&mut st);
+        let items = st.candidate_window.shown_items().0;
+        assert_eq!(items, ["1. 工作", "2. 电脑", "3. 你好"]);
+        assert!(st.candidate_window.shown_annotations().is_empty());
+
+        st.bi_gloss_enabled = true;
+        st.bi_gloss_style = GlossStyle::Concise;
+        refresh_window(&mut st);
+        assert_eq!(
+            st.candidate_window.shown_annotations(),
+            ["n. work", "n. computer", "int. hello"]
+        );
+        assert_eq!(st.candidate_window.shown_items().0, items);
+
+        st.bi_gloss_style = GlossStyle::Detailed;
+        refresh_window(&mut st);
+        assert_eq!(
+            st.candidate_window.shown_annotations(),
+            [
+                "n. work · /ˈwɝk/",
+                "n. computer · /kəmˈpjutɚ/",
+                "int. hello · /həˈloʊ/",
+            ]
+        );
+
+        st.bi_gloss_style = GlossStyle::Concise;
+        let path = crate::glossary::write_dictionary(
+            "engine-reverse",
+            &[("工作", "n.", "dictionary work")],
+        );
+        st.glossary.apply(true, Some(&path));
+        refresh_window(&mut st);
+        assert_eq!(
+            st.candidate_window.shown_annotations(),
+            ["n. dictionary work", "n. computer", "int. hello"]
+        );
+        assert_eq!(
+            glossary_translation(&st, "工作", 0).as_deref(),
+            Some("dictionary work")
+        );
+        assert_eq!(
+            glossary_translation(&st, "电脑", 0).as_deref(),
+            Some("computer")
+        );
+        st.glossary.apply(false, Some(&path));
+        let _ = std::fs::remove_file(path);
+
+        st.bi_gloss_enabled = false;
+        refresh_window(&mut st);
+        assert!(st.candidate_window.shown_annotations().is_empty());
+        assert_eq!(st.candidate_window.shown_items().0, items);
+    }
+
+    #[test]
+    fn builtin_reverse_annotations_allow_ctrl_and_mouse_commits_without_mldict() {
+        let lex = Lexicon::from_bytes(wubi_lex::build_lexicon(&[
+            ("aa", 1, "工作"),
+            ("aa", 2, "电脑"),
+        ]))
+        .unwrap();
+        let mut st = State::new();
+        st.thread_focus = true;
+        st.bi_gloss_ctrl = true;
+        st.bi_gloss_mouse = true;
+        for letter in "aa".chars() {
+            st.session.type_letter(letter, &lex);
+        }
+        refresh_window(&mut st);
+        assert!(!glossary_select_allowed(&st, GlossaryTrigger::Key, None));
+
+        st.bi_gloss_enabled = true;
+        refresh_window(&mut st);
+        assert!(glossary_select_allowed(&st, GlossaryTrigger::Key, None));
+        assert_eq!(
+            glossary_key_target(&st, VK_0 + 1, true, false, false, false),
+            Some((0, 0))
+        );
+        assert_eq!(
+            glossary_key_target(&st, VK_0 + 2, true, false, false, false),
+            Some((1, 0))
+        );
+        assert_eq!(glossary_translation(&st, "工作", 0).as_deref(), Some("work"));
+        assert_eq!(
+            glossary_translation(&st, "电脑", 0).as_deref(),
+            Some("computer")
+        );
+        // Only the displayed first word is committed; derived alternatives are
+        // not hidden second senses.
+        assert_eq!(
+            glossary_key_target(&st, VK_0 + 1, true, true, false, false),
+            None
+        );
+        assert_eq!(glossary_translation(&st, "工作", 1), None);
+
+        let generation = (0..64)
+            .find(|&generation| st.candidate_window.is_current(generation))
+            .expect("visible generation");
+        assert!(glossary_select_allowed(
+            &st,
+            GlossaryTrigger::Mouse,
+            Some(generation)
+        ));
+        st.bi_gloss_enabled = false;
+        assert!(!glossary_select_allowed(&st, GlossaryTrigger::Key, None));
+        assert!(!glossary_select_allowed(
+            &st,
+            GlossaryTrigger::Mouse,
+            Some(generation)
+        ));
+        assert_eq!(
+            glossary_key_target(&st, VK_0 + 1, true, false, false, false),
+            None
+        );
+        assert_eq!(glossary_translation(&st, "工作", 0), None);
     }
 
     #[test]

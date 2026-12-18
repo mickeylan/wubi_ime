@@ -43,9 +43,11 @@ ESDB-Copyright.txt, CSpell-LICENSE.txt, typos-LICENSE.txt
 Modifications
 -------------
 The three TSV files are stored unchanged. At build time they are embedded into
-wubi_tsf.dll and parsed into a read-only in-memory index. Candidate rendering
-shortens long definitions and joins the stored senses with a separator; the
-source data is not modified. These data files remain under their own licenses, separate from
+wubi_tsf.dll and parsed into a read-only in-memory index. At runtime the parsed
+Chinese glossary also serves a lazily built Chinese-to-English exact lookup
+keyed by the stored Chinese gloss; no additional data file is embedded or
+downloaded. Candidate rendering shortens long definitions and joins the stored
+senses with a separator; the source data is not modified. These data files remain under their own licenses, separate from
 the MIT-licensed source code of this project. The Chinese glossary and the
 combined English wordlist include CC-BY-SA-4.0 material and the wordlist also
 includes GPL-3.0-or-later material; redistribution of the combined data must

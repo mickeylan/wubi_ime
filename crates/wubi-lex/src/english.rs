@@ -94,6 +94,30 @@ impl<'a> IntoIterator for &'a Words {
 #[derive(Debug, Default, Clone)]
 pub struct EnglishLexicon {
     words: Words,
+    /// Chinese → English index derived from the embedded glosses. Built only
+    /// on the first reverse lookup, and absent for personal snapshots.
+    reverse: Option<Arc<OnceLock<ReverseIndex>>>,
+}
+
+/// One English word reached from a Chinese gloss. `pos` is the stored part of
+/// speech alone (for example `n.`), `ipa` the stored pronunciation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EnglishReverseCandidate<'a> {
+    pub key: &'a str,
+    pub spelling: &'a str,
+    pub pos: Option<&'a str>,
+    pub ipa: Option<&'a str>,
+}
+
+#[derive(Debug, Default)]
+struct ReverseIndex {
+    by_gloss: HashMap<Box<str>, Box<[ReverseEntry]>>,
+}
+
+#[derive(Debug)]
+struct ReverseEntry {
+    word: usize,
+    pos: Option<Box<str>>,
 }
 
 /// A borrowed match, independent of Chinese candidate representation.
@@ -146,7 +170,7 @@ impl EnglishLexicon {
         // Stable sort preserves the first supplied spelling for duplicate keys.
         entries.sort_by(|a, b| a.key.cmp(&b.key));
         entries.dedup_by(|a, b| a.key == b.key);
-        Ok(Self { words: Words(Arc::new(entries)) })
+        Ok(Self { words: Words(Arc::new(entries)), reverse: None })
     }
 
     pub fn len(&self) -> usize {
@@ -226,9 +250,111 @@ impl EnglishLexicon {
         self.find_exact(letters)?.ipa.as_deref()
     }
 
+    /// English words whose built-in Chinese gloss equals `chinese`, ranked by
+    /// wordfreq score descending and lexical key ascending. Duplicate senses of
+    /// one word keep the first stored part of speech. Personal snapshots have
+    /// no embedded glosses, so their reverse index is always empty.
+    pub fn reverse_lookup(&self, chinese: &str, limit: usize) -> Vec<EnglishReverseCandidate<'_>> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let Some(slot) = self.reverse.as_ref() else {
+            return Vec::new();
+        };
+        let index = slot.get_or_init(|| build_reverse_index(&self.words));
+        let Some(entries) = index.by_gloss.get(chinese.trim()) else {
+            return Vec::new();
+        };
+        entries
+            .iter()
+            .take(limit)
+            .map(|entry| {
+                let word = &self.words[entry.word];
+                EnglishReverseCandidate {
+                    key: &word.key,
+                    spelling: &word.spelling,
+                    pos: entry.pos.as_deref(),
+                    ipa: word.ipa.as_deref(),
+                }
+            })
+            .collect()
+    }
+
     fn find_exact(&self, letters: &str) -> Option<&Word> {
         let (key, start) = self.prefix_start(letters)?;
         self.words.get(start).filter(|word| word.key == key)
+    }
+}
+
+fn is_han(ch: char) -> bool {
+    matches!(ch, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}')
+}
+
+/// Split a stored sense such as `n. 电脑` into its part of speech and gloss.
+/// A leading token is only a part of speech when it is 1–8 ASCII letters
+/// followed by a period and whitespace; otherwise the whole sense is a gloss.
+fn reverse_sense(sense: &str) -> (Option<&str>, &str) {
+    let sense = sense.trim();
+    if let Some((head, rest)) = sense.split_once('.') {
+        if !head.is_empty()
+            && head.len() <= 8
+            && head.bytes().all(|b| b.is_ascii_alphabetic())
+            && rest.chars().next().is_some_and(char::is_whitespace)
+        {
+            return (Some(&sense[..head.len() + 1]), rest.trim_start());
+        }
+    }
+    (None, sense)
+}
+
+fn build_reverse_index(words: &[Word]) -> ReverseIndex {
+    let positions: HashMap<&str, usize> = words
+        .iter()
+        .enumerate()
+        .map(|(index, word)| (word.key.as_str(), index))
+        .collect();
+    let mut by_gloss: HashMap<Box<str>, Vec<ReverseEntry>> = HashMap::new();
+    for line in GLOSSARY_TSV.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split('\t');
+        let key = fields.next().expect("glossary key");
+        let Some(&word_index) = positions.get(key) else {
+            continue;
+        };
+        for sense in fields.filter(|sense| !sense.is_empty()) {
+            let (pos, gloss) = reverse_sense(sense);
+            if gloss.is_empty() || !gloss.chars().any(is_han) {
+                continue;
+            }
+            let entries = by_gloss.entry(gloss.into()).or_default();
+            if let Some(existing) = entries.iter_mut().find(|entry| entry.word == word_index) {
+                if existing.pos.is_none() {
+                    existing.pos = pos.map(Into::into);
+                }
+            } else {
+                entries.push(ReverseEntry { word: word_index, pos: pos.map(Into::into) });
+            }
+        }
+    }
+    for entries in by_gloss.values_mut() {
+        entries.sort_by(|a, b| {
+            let a_word = &words[a.word];
+            let b_word = &words[b.word];
+            b_word
+                .frequency
+                .cmp(&a_word.frequency)
+                .then_with(|| a_word.key.cmp(&b_word.key))
+        });
+        entries.shrink_to_fit();
+    }
+    ReverseIndex {
+        by_gloss: by_gloss
+            .into_iter()
+            .map(|(gloss, entries)| (gloss, entries.into_boxed_slice()))
+            .collect(),
     }
 }
 
@@ -297,7 +423,10 @@ fn load_builtin() -> EnglishLexicon {
     assert!(!entries.is_empty(), "empty english wordlist");
     entries.sort_by(|a, b| a.key.cmp(&b.key));
     entries.dedup_by(|a, b| a.key == b.key);
-    EnglishLexicon { words: Words(Arc::new(entries)) }
+    EnglishLexicon {
+        words: Words(Arc::new(entries)),
+        reverse: Some(Arc::new(OnceLock::new())),
+    }
 }
 
 #[cfg(test)]
@@ -440,5 +569,38 @@ mod tests {
         let he = lex.lookup("he", 2);
         assert_eq!((he[0].key, he[0].exact), ("he", true));
         assert!(!he[1].exact);
+    }
+
+    #[test]
+    fn reverse_lookup_maps_chinese_glosses_to_frequency_ranked_english() {
+        let lex = EnglishLexicon::builtin();
+        let spellings = |word: &str, limit: usize| {
+            lex.reverse_lookup(word, limit)
+                .iter()
+                .map(|hit| hit.spelling)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(spellings("电脑", 5), ["computer", "computers"]);
+        assert_eq!(spellings("工作", 3), ["work", "job", "works"]);
+        assert_eq!(spellings("放弃", 2), ["abandon", "surrendered"]);
+        assert_eq!(spellings("银行", 2), ["bank", "banks"]);
+        assert_eq!(spellings("手机", 3), ["phone", "cellphone", "handset"]);
+        assert_eq!(spellings("你好", 2), ["hello", "hiya"]);
+        assert_eq!(spellings("中国", 1), ["China"]);
+
+        let computer = lex.reverse_lookup("电脑", 1)[0];
+        assert_eq!(computer.key, "computer");
+        assert_eq!(computer.pos, Some("n."));
+        assert_eq!(computer.ipa, lex.ipa("computer"));
+        let one = lex.reverse_lookup("一", 1)[0];
+        assert_eq!((one.spelling, one.pos), ("a", None));
+
+        assert!(lex.reverse_lookup("不存在的中文词", 5).is_empty());
+        assert!(lex.reverse_lookup("computer", 5).is_empty());
+        assert!(lex.reverse_lookup("电脑", 0).is_empty());
+        assert_eq!(lex.reverse_lookup("工作", 1).len(), 1);
+
+        let personal = EnglishLexicon::from_words(["computer"]).unwrap();
+        assert!(personal.reverse_lookup("电脑", 5).is_empty());
     }
 }

@@ -2037,7 +2037,7 @@ fn build_at_scale(hwnd: HWND, scale: f32) -> i32 {
     ui.check(ID_BI_GLOSS_MOUSE, "点击候选右侧译词上屏");
     ui.control(
         w!("STATIC"),
-        "释义词典",
+        "自定义词典",
         WINDOW_STYLE(0),
         0,
         (INNER_X, ui.y + 4, 80, 22),
@@ -2066,7 +2066,8 @@ fn build_at_scale(hwnd: HWND, scale: f32) -> i32 {
         ui.fonts.small,
     );
     ui.y += 26;
-    ui.label("仅接受本机已存在的 .mldict 文件；关闭或不可用时不影响正常输入。");
+    ui.label("内置英汉/汉英释义（含英语音标）随包提供；此处可选填本机已存在的 .mldict 作为覆盖/高级词典。");
+    ui.label("关闭双语释义或自定义词典不可用时，不影响正常输入。");
     ui.label("还原默认设置会关闭上述开关，但保留已保存的词典路径（未设置时用默认路径）。");
     ui.end_card();
 
@@ -3399,10 +3400,12 @@ fn bi_gloss_state_text(enabled: bool, text: &str) -> String {
     };
     match bi_gloss_file(text) {
         Ok(path) => format!(
-            "双语释义可用{suffix}：{}；只在候选中附加释义，不影响正常输入。",
+            "双语释义可用{suffix}：内置英汉/汉英释义已启用；自定义词典：{}；只在候选中附加释义，不影响正常输入。",
             path.display()
         ),
-        Err(error) => format!("双语释义不可用{suffix}：{error}；不影响正常输入。"),
+        Err(error) => {
+            format!("自定义词典不可用{suffix}：{error}；内置英汉/汉英释义仍可用，不影响正常输入。")
+        }
     }
 }
 
@@ -3444,7 +3447,9 @@ fn bi_gloss_path_changed(hwnd: HWND) {
             set_text(
                 hwnd,
                 ID_BI_GLOSS_STATE,
-                &format!("双语释义不可用：{error}；新路径未保存，不影响正常输入。"),
+                &format!(
+                    "自定义词典不可用：{error}；新路径未保存，内置英汉/汉英释义仍可用，不影响正常输入。"
+                ),
             );
         } else {
             update_bi_gloss_state(hwnd);
@@ -3463,7 +3468,7 @@ fn choose_bi_gloss_file(hwnd: HWND) {
     let wide: Vec<u16> = current.encode_utf16().collect();
     let n = wide.len().min(buffer.len() - 1);
     buffer[..n].copy_from_slice(&wide[..n]);
-    let mut filter: Vec<u16> = "双语词典 (*.mldict)\0*.mldict\0所有文件\0*.*\0\0"
+    let mut filter: Vec<u16> = "自定义词典 (*.mldict)\0*.mldict\0所有文件\0*.*\0\0"
         .encode_utf16()
         .collect();
     let mut dialog = OPENFILENAMEW {
@@ -3502,7 +3507,7 @@ fn choose_bi_gloss_file(hwnd: HWND) {
         unsafe {
             MessageBoxW(
                 Some(hwnd),
-                w!("无法保存释义词典路径。"),
+                w!("无法保存自定义词典路径。"),
                 &HSTRING::from(TITLE),
                 MB_OK | MB_ICONWARNING,
             );
@@ -5828,7 +5833,8 @@ fn bilingual_gloss_accepts_only_existing_local_mldict_files() {
         true,
         &base.join("missing.mldict").to_string_lossy(),
     );
-    assert!(unavailable.contains("双语释义不可用"));
+    assert!(unavailable.contains("自定义词典不可用"));
+    assert!(unavailable.contains("内置英汉/汉英释义仍可用"));
     assert!(unavailable.contains("不影响正常输入"));
     assert!(bi_gloss_state_text(true, "").contains("默认路径"));
     let _ = std::fs::remove_dir_all(&base);
