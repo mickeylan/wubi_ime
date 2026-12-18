@@ -1654,6 +1654,7 @@ fn apply_config(st: &mut State, activating: bool) {
             config.bi_gloss_base_enable,
         ],
     );
+    st.bi_gloss_enabled = config.bi_gloss;
     // Stored separately from the display switch: with both off, showing
     // definitions changes no key and no mouse action.
     st.bi_gloss_ctrl = config.bi_gloss_ctrl;
@@ -2297,24 +2298,43 @@ fn refresh_window(st: &mut State) {
         let groups = (0..items.len())
             .map(|i| st.session.candidate_group_start(i))
             .collect();
-        // Annotations only decorate the ordinary candidate view, and only
-        // while a dictionary is active. Order, selection and paging stay in
-        // the unchanged item list; a missing definition is an empty string.
-        if st.glossary.is_active() {
-            let limit = if expanded {
-                EXPANDED_LIMIT
+        // Annotations only decorate the ordinary candidate view. Order,
+        // selection and paging stay in the unchanged item list; a missing
+        // definition is an empty string. English candidates use the embedded
+        // English glossary while the bilingual display switch is on, even
+        // when no .mldict layer is configured.
+        let limit = if expanded {
+            EXPANDED_LIMIT
+        } else {
+            st.session.candidates().len()
+        };
+        let words: Vec<String> = st
+            .session
+            .display_candidates(limit)
+            .iter()
+            .map(|candidate| candidate.word.clone())
+            .collect();
+        let english: Vec<bool> = st
+            .session
+            .display_candidates(limit)
+            .iter()
+            .map(|candidate| candidate.is_english())
+            .collect();
+        let has_english = english.iter().any(|&flag| flag);
+        if st.glossary.is_active() || (st.bi_gloss_enabled && has_english) {
+            let mut annotations = if st.glossary.is_active() {
+                st.glossary.annotations_styled(&words, st.bi_gloss_style)
             } else {
-                st.session.candidates().len()
+                vec![String::new(); words.len()]
             };
-            let words: Vec<String> = st
-                .session
-                .display_candidates(limit)
-                .iter()
-                .map(|candidate| candidate.word.clone())
-                .collect();
-            let annotations = st
-                .glossary
-                .annotations_styled(&words, st.bi_gloss_style);
+            if st.bi_gloss_enabled && has_english {
+                for (index, flag) in english.into_iter().enumerate() {
+                    if flag {
+                        annotations[index] =
+                            crate::glossary::english_annotation(&words[index], st.bi_gloss_style);
+                    }
+                }
+            }
             st.candidate_window.show_grouped_with_annotations(
                 &code, &items, selected, anchor, groups, annotations,
             );
@@ -2502,6 +2522,45 @@ mod com_object_tests {
         assert!(st.candidate_window.shown_annotations().is_empty());
         assert_eq!(st.candidate_window.shown_items().0, ["1. 工作"]);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn english_candidate_annotations_follow_the_bilingual_display_switch_and_style() {
+        let lex = Lexicon::from_bytes(wubi_lex::build_lexicon(&[("aa", 1, "工作")])).unwrap();
+        let mut config = wubi_ime_core::config::Config::default();
+        config.english_mode = 2;
+        config.english_raw = false;
+        config.english_candidates = true;
+        let mut st = State::new();
+        st.thread_focus = true;
+        st.session.configure_english(&config, &[]);
+        for letter in "compu".chars() {
+            st.session.type_letter(letter, &lex);
+        }
+
+        refresh_window(&mut st);
+        assert!(st.candidate_window.shown_annotations().is_empty());
+        let items = st.candidate_window.shown_items().0;
+        assert!(items[0].contains("computer"), "{items:?}");
+
+        st.bi_gloss_enabled = true;
+        st.bi_gloss_style = GlossStyle::Concise;
+        refresh_window(&mut st);
+        let annotations = st.candidate_window.shown_annotations();
+        assert_eq!(annotations.len(), items.len());
+        assert_eq!(annotations[0], "n. 电脑");
+        assert_eq!(st.candidate_window.shown_items().0, items);
+
+        st.bi_gloss_style = GlossStyle::Detailed;
+        refresh_window(&mut st);
+        let detailed = st.candidate_window.shown_annotations();
+        assert!(detailed[0].starts_with("n. 电脑 · "), "{detailed:?}");
+        assert!(detailed[0].contains('/'), "{detailed:?}");
+
+        st.bi_gloss_enabled = false;
+        refresh_window(&mut st);
+        assert!(st.candidate_window.shown_annotations().is_empty());
+        assert_eq!(st.candidate_window.shown_items().0, items);
     }
 
     #[test]

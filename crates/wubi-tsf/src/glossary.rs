@@ -302,6 +302,32 @@ pub fn styled_annotation_text(entry: &Entry, style: GlossStyle) -> String {
     shorten(text, style.max_chars())
 }
 
+/// Chinese annotation for an English candidate from the embedded wordlist.
+/// Only the stored gloss is used; detailed mode appends stored IPA. Missing
+/// fields are skipped, controls are flattened and the style limit applies.
+pub fn english_annotation(word: &str, style: GlossStyle) -> String {
+    let lexicon = wubi_lex::english::EnglishLexicon::builtin();
+    let gloss = lexicon
+        .gloss(word)
+        .map(clean)
+        .filter(|text| !text.is_empty());
+    let text = match style {
+        GlossStyle::Detailed => {
+            let ipa = lexicon
+                .ipa(word)
+                .map(clean)
+                .filter(|text| !text.is_empty());
+            [gloss, ipa]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(" · ")
+        }
+        _ => gloss.unwrap_or_default(),
+    };
+    shorten(text, style.max_chars())
+}
+
 /// The part of speech and English definition of one sense, either one alone
 /// when the other is blank.
 fn definition(sense: &Sense) -> Option<String> {
@@ -932,5 +958,15 @@ mod tests {
         assert!(glossary.is_active());
         assert_eq!(glossary.annotations(&words(&["工作"])), ["n. work"]);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn english_candidate_annotation_uses_embedded_gloss_and_detailed_ipa() {
+        assert_eq!(english_annotation("computer", GlossStyle::Concise), "n. 电脑");
+        assert_eq!(english_annotation("COMPUTER", GlossStyle::Concise), "n. 电脑");
+        assert_eq!(english_annotation("hello", GlossStyle::Detailed), "int. 你好 · /həˈloʊ/");
+        assert_eq!(english_annotation("chatgpt", GlossStyle::Concise), "");
+        assert_eq!(english_annotation("zzzznotaword", GlossStyle::Detailed), "");
+        assert!(english_annotation("hello", GlossStyle::Detailed).chars().count() <= 160);
     }
 }

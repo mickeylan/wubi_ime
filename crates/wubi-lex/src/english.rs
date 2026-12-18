@@ -1,56 +1,33 @@
 //! Local English vocabulary for mixed input, independent of Wubi/Pinyin data.
 //!
-//! The built-in list is hand-curated for this project, not imported from a
-//! third-party dictionary. This immutable index does no I/O, logging or learning.
-//! Prefix/exact matches are evidence for the session's arbitration policy, NOT
-//! permission to override Chinese candidates or to learn text. Callers must gate
-//! sensitive contexts and decide whether to preserve typed or customary casing.
+//! The built-in list is the project-owner-authorized qingjian-dicts English
+//! wordlist (with wordfreq frequencies, Chinese glosses and General American
+//! IPA), embedded at build time. See `data/english/README.md` and
+//! `licenses/qingjian-dicts-NOTICE.txt` for provenance and licenses. This
+//! immutable index does no I/O, logging or learning. Prefix/exact matches are
+//! evidence for the session's arbitration policy, NOT permission to override
+//! Chinese candidates or to learn text. Callers must gate sensitive contexts
+//! and decide whether to preserve typed or customary casing.
+
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
 /// Bounds for a vocabulary snapshot, including any future personal overlay.
-pub const MAX_ENGLISH_WORDS: usize = 32_768;
+pub const MAX_ENGLISH_WORDS: usize = 131_072;
 pub const MAX_ENGLISH_WORD_LEN: usize = 64;
 
-// Original selection of everyday words and software terminology. Casing is
-// metadata only; matching is ASCII case-insensitive. No usage history is stored.
-const BUILTIN_WORDS: &str = "
-a about add after again all also an and any app application are array as ask at
-back be because before best between big bit book both branch buffer bug build
-but by byte cache call can case change check child class clear click client
-close code color column command commit common compile config connect console
-const continue control copy core count create current cursor custom cut data
-database date day debug default delete desktop dialog dictionary directory do
-document done double down download draw drive each edit editor else email empty
-end engine English enter enum error event example export false fast field file
-filter find first fix flag focus folder font for format forward free from full
-function get give go good group had handle has hash have header hello help here
-high history home hook host hotkey how icon if image import in index info input
-insert install instance int interface into is issue it item join JSON just keep
-key keyboard kind know language last later layout learn left length let library
-like line link list load local lock log long look loop low main make map match
-max memory menu message method min mode model module more mouse move much must
-my name need network new next no node not note now null number object of off
-OK old on once one only open option or order other our out output over own
-package page pair panel parse part password path people picture place please
-plugin point pointer port position prefix press print private process profile
-project property public push put query queue range rank raw read ready record
-redo ref refresh release remove render request reset resize response restore
-result return right root row run Rust safe same save screen script scroll search
-second select self send server session set setting shared shift short should show
-simple size skip small snapshot so some sort source space start state static
-status stop store string struct style success switch system table take target
-task test text than thank that the their them then there these they thing this
-thread time to today token tool top true try type undo Unicode union update
-upload use user value vector version view virtual wait want was way we web week
-well were what when where which while white who why width will window Windows
-with word work world would write year yes you your zero zoom
-API ASCII async await backend Bash Boolean browser callback Cargo ChatGPT
-Chrome CLI CSS Docker frontend Git GitHub Google HTML HTTP HTTPS Java JavaScript
-Linux Markdown Microsoft mutex offline online OpenAI PowerShell Python README
-regex repository rollback runtime SDK shell SQL terminal timeout TOML TSF
-TypeScript UI URL UTF Win WinUI XML YAML zip
-ComfyUI CUDA GGUF llama Qwen GPU CPU NVIDIA Linux Ubuntu macOS Android iPhone
-WeChat VSCode TensorFlow PyTorch JavaScript npm pip CMake Excel Chrome Firefox
-";
+const BUILTIN_TSV: &str = include_str!("../data/english/english.tsv");
+const GLOSSARY_TSV: &str = include_str!("../data/english/glossary-zh.tsv");
+const IPA_TSV: &str = include_str!("../data/english/english-ipa.tsv");
+
+// Software terms present in the original hand-curated snapshot that the
+// authorized qingjian wordlist does not contain. They keep their original
+// casing and have no frequency score (0), so they never outrank scored words.
+const SUPPLEMENTAL_WORDS: &[&str] = &[
+    "async", "TOML", "TSF", "UTF", "WinUI", "ComfyUI", "CUDA", "GGUF", "Qwen", "WeChat",
+];
+
+static BUILTIN: OnceLock<EnglishLexicon> = OnceLock::new();
 
 /// A malformed snapshot is rejected as a whole, never partially accepted.
 /// Error messages deliberately exclude the supplied word.
@@ -75,13 +52,48 @@ impl std::error::Error for EnglishLexiconError {}
 struct Word {
     key: String,
     spelling: String,
+    /// Wordfreq Zipf score times 1000; 0 for a personal word without one.
+    frequency: u32,
+    /// Chinese gloss senses joined for display; absent when the data has none.
+    gloss: Option<Box<str>>,
+    /// General American IPA enclosed in slashes; absent when unavailable.
+    ipa: Option<Box<str>>,
+}
+
+/// Read-only word vector shared by cheap clones. Deref keeps indexing and
+/// slices identical to a plain `Vec<Word>`.
+#[derive(Debug, Default)]
+struct Words(Arc<Vec<Word>>);
+
+impl std::ops::Deref for Words {
+    type Target = Vec<Word>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Clone for Words {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<'a> IntoIterator for &'a Words {
+    type Item = &'a Word;
+    type IntoIter = std::slice::Iter<'a, Word>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
 }
 
 /// Case-insensitive sorted index. Each spelling is stored once; prefixes are
 /// found by binary search rather than materializing every possible prefix.
-#[derive(Debug, Default)]
+/// The backing vector is shared, so cloning the built-in snapshot is cheap.
+#[derive(Debug, Default, Clone)]
 pub struct EnglishLexicon {
-    words: Vec<Word>,
+    words: Words,
 }
 
 /// A borrowed match, independent of Chinese candidate representation.
@@ -101,9 +113,9 @@ fn valid_word(word: &str) -> bool {
 }
 
 impl EnglishLexicon {
+    /// The embedded qingjian-dicts vocabulary, parsed once per process.
     pub fn builtin() -> Self {
-        Self::from_words(BUILTIN_WORDS.split_ascii_whitespace())
-            .expect("built-in English vocabulary must be valid")
+        BUILTIN.get_or_init(load_builtin).clone()
     }
 
     /// Build a complete immutable snapshot without accessing user data.
@@ -126,12 +138,15 @@ impl EnglishLexicon {
             entries.push(Word {
                 key: letters.to_ascii_lowercase(),
                 spelling: word.to_owned(),
+                frequency: 0,
+                gloss: None,
+                ipa: None,
             });
         }
         // Stable sort preserves the first supplied spelling for duplicate keys.
         entries.sort_by(|a, b| a.key.cmp(&b.key));
         entries.dedup_by(|a, b| a.key == b.key);
-        Ok(Self { words: entries })
+        Ok(Self { words: Words(Arc::new(entries)) })
     }
 
     pub fn len(&self) -> usize {
@@ -167,10 +182,11 @@ impl EnglishLexicon {
         Some(EnglishCandidate { key: &word.key, spelling: &word.spelling, exact: true })
     }
 
-    /// Complete words beginning with `prefix`, exact word first and then in
-    /// lexical order. This deterministic order is not a frequency estimate or
-    /// the final mixed-input ranking. No unrelated range is scanned, and result
-    /// allocation is bounded by min(limit, matching words).
+    /// Complete words beginning with `prefix`: an exact word first, then by
+    /// wordfreq score descending and lexical key ascending. Personal snapshots
+    /// have score 0, so their order stays lexical. The score orders English
+    /// suggestions only; it is not the final mixed-input ranking. No unrelated
+    /// range is scanned, and result allocation is bounded by min(limit, matches).
     pub fn lookup(&self, prefix: &str, limit: usize) -> Vec<EnglishCandidate<'_>> {
         if limit == 0 {
             return Vec::new();
@@ -178,8 +194,18 @@ impl EnglishLexicon {
         let Some((key, start)) = self.prefix_start(prefix) else {
             return Vec::new();
         };
-        self.words[start..].iter()
+        let mut matches: Vec<&Word> = self.words[start..]
+            .iter()
             .take_while(|word| word.key.starts_with(&key))
+            .collect();
+        matches.sort_by(|a, b| {
+            (b.key == key)
+                .cmp(&(a.key == key))
+                .then_with(|| b.frequency.cmp(&a.frequency))
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        matches
+            .into_iter()
             .take(limit)
             .map(|word| EnglishCandidate {
                 key: &word.key,
@@ -188,6 +214,90 @@ impl EnglishLexicon {
             })
             .collect()
     }
+
+    /// Chinese gloss of an exact word, without the display truncation applied
+    /// by the candidate popup. Casing is ignored.
+    pub fn gloss(&self, letters: &str) -> Option<&str> {
+        self.find_exact(letters)?.gloss.as_deref()
+    }
+
+    /// Stored IPA of an exact word, without display truncation.
+    pub fn ipa(&self, letters: &str) -> Option<&str> {
+        self.find_exact(letters)?.ipa.as_deref()
+    }
+
+    fn find_exact(&self, letters: &str) -> Option<&Word> {
+        let (key, start) = self.prefix_start(letters)?;
+        self.words.get(start).filter(|word| word.key == key)
+    }
+}
+
+/// Parse the embedded files once. Rows are trusted build inputs, but every
+/// column is still validated so a corrupted file fails loudly at first use.
+fn load_builtin() -> EnglishLexicon {
+    let mut glosses: HashMap<&str, String> = HashMap::new();
+    for line in GLOSSARY_TSV.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split('\t');
+        let key = fields.next().expect("glossary key");
+        let senses: Vec<&str> = fields.filter(|sense| !sense.is_empty()).collect();
+        assert!(!key.is_empty() && !senses.is_empty(), "malformed glossary row");
+        glosses.insert(key, senses.join("；"));
+    }
+    let mut pronunciations: HashMap<&str, String> = HashMap::new();
+    for line in IPA_TSV.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (key, ipa) = line.split_once('\t').expect("ipa row");
+        assert!(!key.is_empty() && ipa.starts_with('/') && ipa.ends_with('/'), "malformed ipa row");
+        pronunciations.insert(key, ipa.to_owned());
+    }
+    let mut entries = Vec::new();
+    for line in BUILTIN_TSV.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split('\t');
+        let spelling = fields.next().expect("english spelling");
+        let listed_key = fields.next().expect("english key");
+        let frequency = fields.next().expect("english frequency");
+        let letters = spelling.replace(['-', '\''], "");
+        assert!(valid_word(&letters) && spelling.len() <= MAX_ENGLISH_WORD_LEN, "invalid english word");
+        let key = letters.to_ascii_lowercase();
+        assert_eq!(key, listed_key, "english key mismatch");
+        let frequency: u32 = frequency.parse().expect("english frequency");
+        assert!(entries.len() < MAX_ENGLISH_WORDS, "too many english words");
+        entries.push(Word {
+            gloss: glosses.remove(key.as_str()).map(String::into_boxed_str),
+            ipa: pronunciations.remove(key.as_str()).map(String::into_boxed_str),
+            key,
+            spelling: spelling.to_owned(),
+            frequency,
+        });
+    }
+    for spelling in SUPPLEMENTAL_WORDS {
+        let key = spelling.to_ascii_lowercase();
+        if entries.iter().any(|word| word.key == key) {
+            continue;
+        }
+        entries.push(Word {
+            key,
+            spelling: (*spelling).to_owned(),
+            frequency: 0,
+            gloss: None,
+            ipa: None,
+        });
+    }
+    assert!(!entries.is_empty(), "empty english wordlist");
+    entries.sort_by(|a, b| a.key.cmp(&b.key));
+    entries.dedup_by(|a, b| a.key == b.key);
+    EnglishLexicon { words: Words(Arc::new(entries)) }
 }
 
 #[cfg(test)]
@@ -301,5 +411,34 @@ mod tests {
         assert!(lex.exact("a").is_none());
         assert!(lex.lookup("a", usize::MAX).is_empty());
         assert!(EnglishLexicon::from_words(std::iter::empty::<&str>()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn builtin_uses_authorized_qingjian_words_glosses_and_ipa() {
+        let lex = EnglishLexicon::builtin();
+        assert_eq!(lex.len(), 94_568 + SUPPLEMENTAL_WORDS.len());
+        for word in ["computer", "apple", "developer", "openai", "api", "github", "async", "gguf"] {
+            assert!(lex.exact(word).is_some(), "missing {word}");
+        }
+        assert_eq!(lex.exact("github").unwrap().spelling, "GitHub");
+        assert_eq!(lex.exact("openai").unwrap().spelling, "OpenAI");
+        assert_eq!(lex.gloss("hello"), Some("int. 你好"));
+        assert_eq!(lex.gloss("HELLO"), Some("int. 你好"));
+        assert_eq!(lex.gloss("computer"), Some("n. 电脑"));
+        assert_eq!(lex.gloss("chatgpt"), None);
+        assert_eq!(lex.gloss("async"), None);
+        assert_eq!(lex.ipa("hello"), Some("/həˈloʊ/"));
+        assert_eq!(lex.ipa("computer"), Some("/kəmˈpjutɚ/"));
+        assert_eq!(lex.ipa("chatgpt"), None);
+        assert_eq!(lex.ipa("zzzznotaword"), None);
+        // Frequency orders built-in prefix candidates; exact still leads.
+        assert_eq!(
+            lex.lookup("compu", 3).iter().map(|hit| hit.key).collect::<Vec<_>>(),
+            ["computer", "computers", "computing"]
+        );
+        assert_eq!(lex.lookup("pyth", 1)[0].key, "python");
+        let he = lex.lookup("he", 2);
+        assert_eq!((he[0].key, he[0].exact), ("he", true));
+        assert!(!he[1].exact);
     }
 }

@@ -211,12 +211,12 @@ impl PoolEntry {
         }
     }
 
-    fn english(index: u32) -> Self {
+    fn english(index: u32, exact: bool) -> Self {
         PoolEntry {
             index,
             rank: 0,
             code: [0; 4],
-            flags: KIND_ENGLISH | FLAG_EXACT,
+            flags: KIND_ENGLISH | if exact { FLAG_EXACT } else { 0 },
             code_len: 0,
         }
     }
@@ -250,6 +250,24 @@ struct OwnedPoolEntry {
     initials: String,
 }
 
+fn push_english_entry(
+    entries: &mut Vec<(String, bool)>,
+    seen: &mut Vec<String>,
+    customary_case: bool,
+    key: &str,
+    spelling: &str,
+    exact: bool,
+) {
+    if seen.iter().any(|existing| existing == key) {
+        return;
+    }
+    seen.push(key.to_owned());
+    entries.push((
+        if customary_case { spelling.to_owned() } else { key.to_owned() },
+        exact,
+    ));
+}
+
 /// One pool entry plus the ranking metadata used before the final stable sort.
 struct RankedEntry {
     entry: PoolEntry,
@@ -259,6 +277,9 @@ struct RankedEntry {
 
 /// Expanded UI views show at most this many candidates from the current page.
 const VISIBLE_WINDOW: usize = 36;
+
+/// Built-in English prefix completions offered for one composition.
+const ENGLISH_SUGGESTION_LIMIT: usize = 8;
 
 /// Materialize candidates for the visible page and expanded window only.
 fn pool_entry_word<'a>(
@@ -635,6 +656,7 @@ impl Session {
                 weight: entry.rank,
                 exact: entry.is_exact(),
                 pinyin: entry.is_pinyin(),
+                english: entry.is_english(),
             });
         }
         self.visible = visible;
@@ -659,31 +681,54 @@ impl Session {
     }
 
     fn add_english_candidates(&mut self) {
-        let (hit_present, personal_present, mode, word) = {
+        let (personal_present, mode, prioritized, entries) = {
             let Some(e) = self.english.as_ref().filter(|e| e.candidates) else { return; };
             if !self.staged.is_empty() { return; }
-            // A prefix is not a completed word: never turn `hel` into `hello` on Space.
-            let personal = e.personal.exact(&self.buffer);
-            let hit = personal.or_else(|| e.builtin.exact(&self.buffer));
-            let hit_present = hit.is_some();
-            if !hit_present && (!e.raw || (!self.pool.is_empty() && !e.learn)) { return; }
-            let word = hit
-                .filter(|_| e.customary_case)
-                .map_or(self.buffer.as_str(), |m| m.spelling)
-                .to_owned();
-            (hit_present, personal.is_some(), e.mode, word)
+            let customary_case = e.customary_case;
+            let personal_present = e.personal.exact(&self.buffer).is_some();
+            let exact = e.personal.exact(&self.buffer).or_else(|| e.builtin.exact(&self.buffer));
+            let mut entries: Vec<(String, bool)> = Vec::new();
+            let mut seen: Vec<String> = Vec::new();
+            let mut dictionary_matches = 0usize;
+            if let Some(hit) = exact {
+                push_english_entry(&mut entries, &mut seen, customary_case, hit.key, hit.spelling, true);
+                dictionary_matches = 1;
+            }
+            // Preserve the documented fallback: in Wubi-first mode a typed
+            // prefix is never auto-completed on Space; raw text leads and the
+            // suggestions stay explicitly selectable. In smart/English modes
+            // the frequency-ranked completions lead and raw text follows.
+            let raw_allowed = exact.is_none() && e.raw && (self.pool.is_empty() || e.learn);
+            let raw_first = raw_allowed && e.mode == 0;
+            if raw_first {
+                push_english_entry(&mut entries, &mut seen, customary_case, &self.buffer, &self.buffer, true);
+            }
+            if dictionary_matches < ENGLISH_SUGGESTION_LIMIT {
+                for lexicon in [&e.personal, &e.builtin] {
+                    for hit in lexicon.lookup(&self.buffer, ENGLISH_SUGGESTION_LIMIT) {
+                        if dictionary_matches >= ENGLISH_SUGGESTION_LIMIT {
+                            break;
+                        }
+                        if seen.iter().any(|existing| existing == hit.key) {
+                            continue;
+                        }
+                        push_english_entry(&mut entries, &mut seen, customary_case, hit.key, hit.spelling, hit.exact);
+                        dictionary_matches += 1;
+                    }
+                }
+            }
+            if raw_allowed && !raw_first && !seen.iter().any(|key| key == &self.buffer) {
+                entries.push((self.buffer.clone(), true));
+            }
+            let prioritized = dictionary_matches > 0 || personal_present;
+            (personal_present, e.mode, prioritized, entries)
         };
-        if self
-            .pool
-            .iter()
-            .enumerate()
-            .any(|(index, _)| self.pool_word_at(index) == Some(word.as_str()))
-        {
+        if entries.is_empty() {
             return;
         }
-        let at = if hit_present && mode == 2 {
+        let mut at = if prioritized && mode == 2 {
             0
-        } else if hit_present && (mode == 1 || personal_present) && self.buffer.len() > 2 {
+        } else if prioritized && (mode == 1 || personal_present) && self.buffer.len() > 2 {
             self.pool
                 .iter()
                 .enumerate()
@@ -693,12 +738,23 @@ impl Session {
         } else {
             self.pool.len()
         };
-        let owned_index = self.owned.len() as u32;
-        self.owned.push(OwnedPoolEntry {
-            word,
-            initials: String::new(),
-        });
-        self.pool.insert(at, PoolEntry::english(owned_index));
+        for (word, exact) in entries {
+            if self
+                .pool
+                .iter()
+                .enumerate()
+                .any(|(index, _)| self.pool_word_at(index) == Some(word.as_str()))
+            {
+                continue;
+            }
+            let owned_index = self.owned.len() as u32;
+            self.owned.push(OwnedPoolEntry {
+                word,
+                initials: String::new(),
+            });
+            self.pool.insert(at, PoolEntry::english(owned_index, exact));
+            at += 1;
+        }
     }
 
     /// Code shown after a candidate (编码互查): the pinyin of a Wubi word, the
@@ -2534,5 +2590,71 @@ mod tests {
         let out = s.page(1);
         assert!(out.consumed);
         assert_eq!(s.selected(), 1); // 3 candidates, +3 wraps to same index
+    }
+
+    #[test]
+    fn english_prefix_completions_rank_by_frequency_and_selection_commits() {
+        let lex = test_lexicon();
+        let mut config = config::Config::default();
+        config.english_mode = 2;
+        config.english_raw = false;
+        let mut s = Session::new(Settings { auto_finalize: true, ..Settings::default() });
+        s.configure_english(&config, &[]);
+        for ch in "compu".chars() {
+            s.type_letter(ch, &lex);
+        }
+        let list = words(&s);
+        assert_eq!(&list[..4], ["computer", "computers", "computing", "compulsory"]);
+        assert!(s.candidates()[0].is_english());
+        assert!(!s.candidates()[0].exact);
+        assert_eq!(s.select_candidate(0).commit.as_deref(), Some("computer"));
+    }
+
+    #[test]
+    fn english_wubi_first_prefix_keeps_raw_fallback_and_offers_explicit_completions() {
+        let lex = test_lexicon();
+        let mut config = config::Config::default();
+        config.english_mode = 0;
+        config.english_raw = true;
+        config.english_candidates = true;
+        let mut s = Session::new(Settings { auto_finalize: false, ..Settings::default() });
+        s.configure_english(&config, &[]);
+        for ch in "compu".chars() {
+            s.type_letter(ch, &lex);
+        }
+        let list = words(&s);
+        assert_eq!(list[0], "compu");
+        assert!(list.contains(&"computer"));
+        assert!(s.candidates()[0].is_english());
+        assert!(s.candidates()[0].exact);
+        // Space commits the typed prefix; the completion needs an explicit pick.
+        let mut picked = Session::new(Settings { auto_finalize: false, ..Settings::default() });
+        picked.configure_english(&config, &[]);
+        for ch in "compu".chars() {
+            picked.type_letter(ch, &lex);
+        }
+        assert_eq!(picked.space().commit.as_deref(), Some("compu"));
+        for ch in "compu".chars() {
+            picked.type_letter(ch, &lex);
+        }
+        let computer = picked.candidates().iter().position(|c| c.word == "computer").unwrap();
+        assert_eq!(picked.select_candidate(computer).commit.as_deref(), Some("computer"));
+    }
+
+    #[test]
+    fn english_customary_case_applies_to_completions_only_when_enabled() {
+        let lex = test_lexicon();
+        for (customary, expected) in [(false, "openai"), (true, "OpenAI")] {
+            let mut config = config::Config::default();
+            config.english_mode = 2;
+            config.english_raw = false;
+            config.english_case = customary;
+            let mut s = Session::new(Settings { auto_finalize: false, ..Settings::default() });
+            s.configure_english(&config, &[]);
+            for ch in "openai".chars() {
+                s.type_letter(ch, &lex);
+            }
+            assert_eq!(words(&s)[0], expected);
+        }
     }
 }

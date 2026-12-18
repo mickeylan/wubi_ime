@@ -169,7 +169,10 @@ $gpuFiles = @(Get-PayloadFiles (Join-Path $PSScriptRoot 'gpu-payload.nsh'))
 
 if ($baseFiles.Count -eq 0) { throw 'base-payload.nsh has no File directives' }
 foreach ($name in @('wubi_tsf.dll', 'wubi-settings.exe', 'wubi.exe', 'mulong.ico', 'wubi-roots.jpg',
-        'wubi-ai.exe', 'llama.dll', 'ggml.dll', 'licenses\llama.cpp-LICENSE.txt')) {
+        'wubi-ai.exe', 'llama.dll', 'ggml.dll', 'licenses\llama.cpp-LICENSE.txt',
+        'licenses\qingjian-dicts-NOTICE.txt', 'licenses\CC-BY-SA-4.0.txt',
+        'licenses\GPL-3.0-or-later.txt', 'licenses\CMUdict-LICENSE.txt',
+        'licenses\ESDB-Copyright.txt', 'licenses\CSpell-LICENSE.txt', 'licenses\typos-LICENSE.txt')) {
     if ($baseFiles -notcontains $name) { throw "base-payload.nsh is missing $name" }
 }
 $expectedGpu = @('ggml-cuda.dll','cudart64_12.dll','cublas64_12.dll','cublasLt64_12.dll','licenses\NVIDIA-CUDA-EULA.txt')

@@ -1,9 +1,11 @@
 ; Base package payload: the text service, its clients and the CPU AI runtime.
 ;
-; Everything here is code or documentation produced by this project or by
-; llama.cpp (MIT). Nothing converted from Microsoft's ChsWubiNew.lex and no
-; GGUF model may be listed: the release must be redistributable, and the code
-; table is derived from the target machine at install time.
+; Everything here is code or documentation produced by this project, by
+; llama.cpp (MIT), or is the authorized qingjian-dicts English data embedded in
+; wubi_tsf.dll and its license texts under licenses\. Nothing converted from
+; Microsoft's ChsWubiNew.lex and no GGUF model may be listed: the release must
+; be redistributable, and the code table is derived from the target machine at
+; install time.
 ;
 ; The file list is explicit on purpose. build-installer.ps1 parses these lines,
 ; fails on any unlisted DLL in the AI staging directory, and the uninstaller
@@ -19,6 +21,16 @@
   File "${PAYLOAD}\wubi.exe"
   File "${PAYLOAD}\mulong.ico"
   File "${PAYLOAD}\wubi-roots.jpg"
+  ; English wordlist, glossary and IPA data embedded in wubi_tsf.dll.
+  SetOutPath "$INSTDIR\licenses"
+  File "${PAYLOAD}\licenses\qingjian-dicts-NOTICE.txt"
+  File "${PAYLOAD}\licenses\CC-BY-SA-4.0.txt"
+  File "${PAYLOAD}\licenses\GPL-3.0-or-later.txt"
+  File "${PAYLOAD}\licenses\CMUdict-LICENSE.txt"
+  File "${PAYLOAD}\licenses\ESDB-Copyright.txt"
+  File "${PAYLOAD}\licenses\CSpell-LICENSE.txt"
+  File "${PAYLOAD}\licenses\typos-LICENSE.txt"
+  SetOutPath "$INSTDIR"
 !macroend
 
 !macro WUBI_AI_PAYLOAD

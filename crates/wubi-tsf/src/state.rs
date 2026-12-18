@@ -66,6 +66,9 @@ pub struct State {
     pub candidate_window: CandidateWindow,
     /// Optional local base dictionary for per-candidate definitions.
     pub glossary: Glossary,
+    /// The saved bilingual-definition display switch. English candidates use
+    /// the embedded English glossary while this is on, even without .mldict.
+    pub bi_gloss_enabled: bool,
     /// Ctrl+digit commits a candidate's translation instead of the Chinese
     /// word. Off by default so the popup changes no input key.
     pub bi_gloss_ctrl: bool,
@@ -158,6 +161,7 @@ impl State {
             anchor: None,
             candidate_window: CandidateWindow::new(),
             glossary: Glossary::new(),
+            bi_gloss_enabled: false,
             bi_gloss_ctrl: false,
             bi_gloss_mouse: false,
             bi_gloss_style: GlossStyle::Concise,

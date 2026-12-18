@@ -25,6 +25,14 @@ pub struct Candidate {
     /// The word came from the pinyin table (mixed input); `code` then holds
     /// its Wubi code for display (编码互查), or is empty when unknown.
     pub pinyin: bool,
+    /// The word came from the English lexicon or its raw-letter fallback.
+    pub english: bool,
+}
+
+impl Candidate {
+    pub fn is_english(&self) -> bool {
+        self.english
+    }
 }
 
 /// A lexicon match before allocating its display code string. Used by the
@@ -56,6 +64,7 @@ impl CompactCandidate {
             weight: self.weight,
             exact: self.exact,
             pinyin: false,
+            english: false,
         }
     }
 }

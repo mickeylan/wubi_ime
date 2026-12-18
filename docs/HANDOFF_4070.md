@@ -8,15 +8,15 @@
 
 - 分支：`main`
 - 远端：`git@github.com:mickeylan/wubi_ime.git`
-- 当前 HEAD：`5cbf38437d6639c324e4f0e7e15e1d25a1fd196d`（`perf: 后台化热路径并优化候选池查询`，已推送至 `origin/main`）。该提交包含第一步核心热路径后台化与第二步候选池查询热路径优化。
-- 工作区包含未提交的第三步启动/内存优化增量（`crates/wubi-lex/src/pinyin.rs`、`reverse.rs`、`yaml.rs`）及对应文档；提交前以 `git status -sb` 与 `git diff --stat` 为准。前提交已包含双语候选“横排中文 + 选中详情条”以及 P5/P6 增量（三层词典管理、后台词典任务与个人词典删除备份、冲突框中文 IME、语言学习复习/排除应用）。
+- 当前 HEAD：`3279dee67ed3766fe9fa6c04ae936c6dc3e25e21`（`perf: 优化输入热路径查询与候选物化`，已推送至 `origin/main`）。
+- 工作区包含未提交的英语词库数据接入（`crates/wubi-lex/data/english/`、`crates/wubi-lex/src/english.rs`、`lookup.rs`、`crates/wubi-ime-core/src/lib.rs`、`crates/wubi-tsf/src/{glossary,state,engine}.rs`、安装包许可清单、README/路线图/发布说明）以及既有未提交的 `crates/wubi-tsf/src/lexicon.rs` 混输快照修复；提交前以 `git status -sb` 与 `git diff --stat` 为准。尚未提交/推送，也未重制或安装新安装包。
 - 已验证测试：
 
 ```powershell
 cargo test --workspace --offline -- --test-threads=1
 ```
 
-当前工作区结果：`627 passed, 0 failed, 1 ignored`（`wubi-settings` 71 单元 + 3 品牌 + 8 安装脚本；`wubi-tsf` 92；`wubi-ime-core` 56 + 2；`wubi-lex` 126 + 3 + 1；其余 `wubi-ai`、CLI、学习记录测试均通过）。近期新增合成测试覆盖三层优先级/启停回退、配置与路径往返、冲突来源、管理目标操作隔离、权限/磁盘满/版本/许可证错误引导、个人词典删除备份与冲突保护、复习列表过滤/收藏/手动掌握、应用排除规范化、TSF 排除和非文本控件 IME 约束；随后覆盖选中详情条位置与选中项切换、候选格宽度不随英文变化、占位提示与真实英文槽命中、长 CC-CEDICT 释义省略、展开与窄屏边界及 96/144/192 DPI 测量；此前新增覆盖后台用户码表发布与坏更新保留旧快照、混输加载失败可重试、联想索引非同步构建、替换过期结果与关闭释放，以及借用拼音匹配视图与既有输出/首选读音判定一致；本轮新增反查索引空表与 512 条探测/碰撞回归测试。以上均为离线合成测试，不是真机验收。另执行 `cargo build --release -p wubi-tsf -p wubi-cli -p wubi-settings -p wubi-ai --offline` 成功，仅有既存未使用代码警告；未制作安装包。
+当前工作区结果：`637 passed, 0 failed, 1 ignored`（`wubi-tsf` 95；`wubi-ime-core` 60 + 2；`wubi-lex` 129 + 3 + 1；`wubi-settings` 71 单元 + 3 品牌 + 8 安装脚本；`wubi-ai` 210 + 1 忽略；CLI、学习记录测试均通过）。本轮新增英语嵌入数据、前缀补全、候选标记与双语释义回归测试；其余近期合成测试覆盖三层优先级/启停回退、配置与路径往返、冲突来源、管理目标操作隔离、权限/磁盘满/版本/许可证错误引导、个人词典删除备份与冲突保护、复习列表过滤/收藏/手动掌握、应用排除规范化、TSF 排除和非文本控件 IME 约束、选中详情条位置与选中项切换、候选格宽度不随英文变化、占位提示与真实英文槽命中、长 CC-CEDICT 释义省略、展开与窄屏边界及 96/144/192 DPI 测量、后台用户码表发布与坏更新保留旧快照、混输加载失败可重试、联想索引非同步构建、替换过期结果与关闭释放、反查索引空表与 512 条探测/碰撞回归。以上均为离线合成测试，不是真机验收。另执行 `cargo build --release -p wubi-tsf -p wubi-cli -p wubi-settings -p wubi-ai --offline` 成功（既有未使用代码警告）；`wubi_tsf.dll` 为 6,590,976 字节；release 临时基准测得首次 `EnglishLexicon::builtin()` 约 163 ms、单字母前缀 `a` 的 `lookup(...,8)` 约 0.67 ms。未制作/安装新安装包。
 
 上一个已提交基线构建的基础安装包（未安装、未写注册表；不包含当前未提交改动）：
 
@@ -50,7 +50,7 @@ SHA-256: a0d7c576ec59d360e95558b01179a4399e1c53a6898097aeec9eac464c44708d
 
 - 可离线读取用户自行提供的本地 CC-CEDICT 文本（`--format cedict`）；不联网、不自动填许可证、不伪造词性/音标/例句/五笔码。
 - 支持 TSV、CSV、TXT、Rime 显式子集和 `.mldict` 导入导出；格式错误包含行号，防覆盖、坏哈希和截断。
-- **没有**可发行的 1,000/1 万/5 万/20 万+ 真实词库，未经真实 CC-CEDICT 文件验证，也没有许可质量台账。
+- 已按项目所有者授权（仅限英语）嵌入 `qingjian-dicts` 的英语词表 94,568 条、中文释义 44,924 条、IPA 117,470 条（另 10 个原手选技术词）；来源/哈希/独立许可见 `licenses/qingjian-dicts-NOTICE.txt`。该数据为词表/词频、LLM 生成释义和规则转换音标，未人工校订，未完成 P2 的 1,000/1 万/5 万/20 万+ 四级验收、音标难度分级、个人覆盖统计和许可质量台账，P2 仍全部未勾选；也未经真实 CC-CEDICT 文件验证。
 
 ### P3 双语候选
 
