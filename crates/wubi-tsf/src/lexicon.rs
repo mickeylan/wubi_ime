@@ -192,7 +192,7 @@ impl Runtime {
             let next_mix = if rebuild_mix {
                 self.load_mix_for(&lex)
             } else {
-                None
+                current_mix.clone()
             };
             let mix_changed = match (&current_mix, &next_mix) {
                 (None, None) => false,
@@ -473,6 +473,29 @@ mod tests {
             "a failed refresh must leave the last valid snapshot published"
         );
         assert!(mix.is_none());
+    }
+
+    #[test]
+    fn user_table_poll_keeps_the_loaded_mix_snapshot() {
+        let temp = Temp::new("poll-mix");
+        let (runtime, _store) = runtime_with_overlay(&temp);
+        let lex = runtime.current().0.clone();
+        let mix = Arc::new(Mix {
+            pinyin: PinyinLexicon::from_words(&[("ni", "你")]),
+            codes: ReverseIndex::new(&lex),
+        });
+        runtime.live.lock().unwrap().mix = Some(mix.clone());
+
+        make_poll_due(&runtime);
+        runtime.request_poll();
+        wait_until_idle(&runtime);
+        let (_, current) = runtime.current();
+        assert!(
+            current
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &mix)),
+            "a no-change user-table poll must keep the loaded mix"
+        );
     }
 
     #[test]
