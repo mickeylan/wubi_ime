@@ -382,6 +382,16 @@ impl PinyinLexicon {
             .map(|entry| self.word(entry))
     }
 
+    /// Initials of the reading stored at a stable internal entry index. The
+    /// entry index already identifies the selected reading, so hot paths can
+    /// reuse the initials carried by the match instead of running the lookup
+    /// again for every displayed candidate.
+    pub fn entry_initials(&self, entry_index: u32) -> Option<&str> {
+        let entry = self.entries.get(entry_index as usize)?;
+        let start = entry.initials_start as usize;
+        Some(&self.initials[start..start + entry.initials_len as usize])
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -936,6 +946,9 @@ mod tests {
                 assert_eq!(m.rank, candidate.rank);
                 assert_eq!(m.exact, candidate.exact);
                 assert_eq!(m.initials, initials);
+                assert_eq!(lex.entry_initials(lex.entries.iter().position(|entry| {
+                    lex.word(entry) == m.word && lex.key(entry) == m.pinyin && entry.rank == m.rank
+                }).unwrap() as u32), Some(m.initials));
                 assert_eq!(
                     m.preferred_reading,
                     lex.pinyin_of(&candidate.word) == Some(input),

@@ -82,6 +82,41 @@ pub const MAX_CANDIDATES: &str = "MaxCandidates";
 /// Emoji button on the status bar (Microsoft default 1).
 pub const EMOJI_BUTTON: &str = "ShowSymbolViewActionButton";
 
+/// Candidate popup appearance. Every new value keeps the pre-configuration
+/// default when absent, so existing installations look exactly as before.
+pub const CANDIDATE_FONT: &str = "CandidateFont";
+/// Logical pixel height; 0 keeps the scaled system GUI font metrics.
+pub const CANDIDATE_FONT_SIZE: &str = "CandidateFontSize";
+/// 0 follows Windows, 1 forces light, 2 forces dark. This is the existing
+/// `SettingsTheme` value used by the IME popups and the settings footer.
+pub const SETTINGS_THEME: &str = "SettingsTheme";
+/// 0 horizontal single row, 1 vertical list below the code header.
+pub const CANDIDATE_LAYOUT: &str = "CandidateLayout";
+/// Expanded list: 0 wraps into a grid, 1 stays a single column.
+pub const CANDIDATE_EXPAND: &str = "CandidateExpandLayout";
+/// Show IPA in candidate annotations independently of the glossary switch.
+pub const CANDIDATE_SHOW_IPA: &str = "CandidateShowIpa";
+
+/// Offered font-family choices, in settings combo order. The stored DWORD is
+/// the index; 0 keeps the system GUI face.
+pub const CANDIDATE_FONTS: [&str; 5] = ["系统默认", "微软雅黑", "宋体", "等线", "黑体"];
+/// Offered candidate font sizes, in settings combo order. 0 means default.
+pub const CANDIDATE_FONT_SIZES: [u32; 7] = [0, 12, 14, 16, 18, 20, 24];
+pub const MIN_CANDIDATE_FONT_SIZE: u32 = 8;
+pub const MAX_CANDIDATE_FONT_SIZE: u32 = 48;
+
+/// Resolves a stored font-family index to a GDI face name. None keeps the
+/// stock `DEFAULT_GUI_FONT` face.
+pub fn candidate_font_face(index: u32) -> Option<&'static str> {
+    match index {
+        1 => Some("Microsoft YaHei"),
+        2 => Some("SimSun"),
+        3 => Some("DengXian"),
+        4 => Some("SimHei"),
+        _ => None,
+    }
+}
+
 /// Local AI features through `wubi-ai.exe` (replica's own).
 pub const AI_ENABLE: &str = "AiEnable";
 pub const AI_HOTKEY_ENABLE: &str = "AiHotkeyEnable";
@@ -170,6 +205,14 @@ pub struct Config {
     pub punct_key: bool,
     pub max_candidates: u32,
     pub emoji_button: bool,
+    /// Candidate popup appearance; defaults preserve the existing layout,
+    /// system font, follow-system theme and annotations with IPA.
+    pub candidate_font: u32,
+    pub candidate_font_size: u32,
+    pub candidate_theme: u32,
+    pub candidate_layout: u32,
+    pub candidate_expand: u32,
+    pub candidate_show_ipa: bool,
     pub association: bool,
     pub association_chain: bool,
     pub association_learn: bool,
@@ -233,6 +276,12 @@ impl Default for Config {
             punct_key: true,
             max_candidates: 5,
             emoji_button: true,
+            candidate_font: 0,
+            candidate_font_size: 0,
+            candidate_theme: 0,
+            candidate_layout: 0,
+            candidate_expand: 0,
+            candidate_show_ipa: true,
             association: true,
             association_chain: true,
             association_learn: false,
@@ -309,6 +358,24 @@ impl Config {
                 .filter(|n| (MIN_CANDIDATES..=MAX_CANDIDATES_LIMIT).contains(n))
                 .unwrap_or(d.max_candidates),
             emoji_button: flag(EMOJI_BUTTON, d.emoji_button),
+            candidate_font: get(CANDIDATE_FONT)
+                .filter(|&index| (index as usize) < CANDIDATE_FONTS.len())
+                .unwrap_or(d.candidate_font),
+            candidate_font_size: get(CANDIDATE_FONT_SIZE)
+                .filter(|&size| {
+                    size == 0 || (MIN_CANDIDATE_FONT_SIZE..=MAX_CANDIDATE_FONT_SIZE).contains(&size)
+                })
+                .unwrap_or(d.candidate_font_size),
+            candidate_theme: get(SETTINGS_THEME)
+                .filter(|&mode| mode <= 2)
+                .unwrap_or(d.candidate_theme),
+            candidate_layout: get(CANDIDATE_LAYOUT)
+                .filter(|&layout| layout <= 1)
+                .unwrap_or(d.candidate_layout),
+            candidate_expand: get(CANDIDATE_EXPAND)
+                .filter(|&expand| expand <= 1)
+                .unwrap_or(d.candidate_expand),
+            candidate_show_ipa: flag(CANDIDATE_SHOW_IPA, d.candidate_show_ipa),
             association: flag(ASSOCIATION, d.association),
             association_chain: flag(ASSOCIATION_CHAIN, d.association_chain),
             association_learn: flag(ASSOCIATION_LEARN, d.association_learn),
@@ -381,6 +448,12 @@ impl Config {
             (PUNCT_KEY, self.punct_key as u32),
             (MAX_CANDIDATES, self.max_candidates),
             (EMOJI_BUTTON, self.emoji_button as u32),
+            (CANDIDATE_FONT, self.candidate_font),
+            (CANDIDATE_FONT_SIZE, self.candidate_font_size),
+            (SETTINGS_THEME, self.candidate_theme),
+            (CANDIDATE_LAYOUT, self.candidate_layout),
+            (CANDIDATE_EXPAND, self.candidate_expand),
+            (CANDIDATE_SHOW_IPA, self.candidate_show_ipa as u32),
             (ASSOCIATION, self.association as u32),
             (ASSOCIATION_CHAIN, self.association_chain as u32),
             (ASSOCIATION_LEARN, self.association_learn as u32),
@@ -451,6 +524,12 @@ mod tests {
             default_english: true,
             max_candidates: 9,
             emoji_button: false,
+            candidate_font: 4,
+            candidate_font_size: 20,
+            candidate_theme: 2,
+            candidate_layout: 1,
+            candidate_expand: 1,
+            candidate_show_ipa: false,
             association: false,
             association_chain: false,
             association_learn: true,
@@ -495,9 +574,69 @@ mod tests {
             ENTER_KEY => Some(7),
             ENGLISH_MODE => Some(3),
             BI_GLOSS_MODE => Some(4),
+            CANDIDATE_FONT => Some(9),
+            CANDIDATE_FONT_SIZE => Some(7),
+            SETTINGS_THEME => Some(4),
+            CANDIDATE_LAYOUT => Some(2),
+            CANDIDATE_EXPAND => Some(2),
             _ => None,
         });
         assert_eq!(bad, Config::default());
+    }
+
+    #[test]
+    fn candidate_appearance_defaults_and_round_trips() {
+        let default = Config::default();
+        assert_eq!(default.candidate_font, 0);
+        assert_eq!(default.candidate_font_size, 0);
+        assert_eq!(default.candidate_theme, 0);
+        assert_eq!(default.candidate_layout, 0);
+        assert_eq!(default.candidate_expand, 0);
+        assert!(default.candidate_show_ipa);
+        assert_eq!(candidate_font_face(0), None);
+        assert_eq!(candidate_font_face(1), Some("Microsoft YaHei"));
+        assert_eq!(candidate_font_face(4), Some("SimHei"));
+        assert_eq!(candidate_font_face(5), None);
+
+        for (index, face) in CANDIDATE_FONTS.iter().enumerate() {
+            let config = Config::from_values(|name| {
+                (name == CANDIDATE_FONT).then_some(index as u32)
+            });
+            assert_eq!(config.candidate_font, index as u32);
+            assert_eq!(candidate_font_face(index as u32).is_some(), *face != CANDIDATE_FONTS[0]);
+        }
+        for size in CANDIDATE_FONT_SIZES {
+            let config = Config::from_values(|name| {
+                (name == CANDIDATE_FONT_SIZE).then_some(size)
+            });
+            assert_eq!(config.candidate_font_size, size);
+        }
+        for theme in 0..=2 {
+            let config = Config::from_values(|name| {
+                (name == SETTINGS_THEME).then_some(theme)
+            });
+            assert_eq!(config.candidate_theme, theme);
+            let stored: HashMap<_, _> = config.values().into_iter().collect();
+            assert_eq!(stored.get(SETTINGS_THEME).copied(), Some(theme));
+        }
+        assert_eq!(CANDIDATE_FONT_SIZES[0], 0);
+        let changed = Config::from_values(|name| match name {
+            CANDIDATE_FONT => Some(3),
+            CANDIDATE_FONT_SIZE => Some(24),
+            SETTINGS_THEME => Some(2),
+            CANDIDATE_LAYOUT => Some(1),
+            CANDIDATE_EXPAND => Some(1),
+            CANDIDATE_SHOW_IPA => Some(0),
+            _ => None,
+        });
+        assert_eq!(changed.candidate_font, 3);
+        assert_eq!(changed.candidate_font_size, 24);
+        assert_eq!(changed.candidate_theme, 2);
+        assert_eq!(changed.candidate_layout, 1);
+        assert_eq!(changed.candidate_expand, 1);
+        assert!(!changed.candidate_show_ipa);
+        let stored: HashMap<_, _> = changed.values().into_iter().collect();
+        assert_eq!(Config::from_values(|name| stored.get(name).copied()), changed);
     }
 
     #[test]

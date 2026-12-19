@@ -1,6 +1,6 @@
 # 牧龙五笔 Windows 版优化计划
 
-本计划记录当前 Windows 版的问题、目标架构和分阶段实施顺序。**1a** 已完成并记录在提交 `66a1ab5`；**1b** 已实现于未提交工作区，已完成本地 release 构建、基础包重建、覆盖安装/卸载/重装，以及安装服务 v2 命名管道端到端和 `ensure_started` 验证；**1c** 已完成 release 基准、加载/延迟与内存实测（工作区未提交；未引入缓存格式，优化留给阶段 2）；真实桌面 TSF 交互仍待验收；2/3 留待后续逐项确认和验收。
+本计划记录当前 Windows 版的问题、目标架构和分阶段实施顺序。**1a** 已完成并记录在提交 `66a1ab5`；**1b** 已实现于未提交工作区，已完成本地 release 构建、基础包重建、覆盖安装/卸载/重装，以及安装服务 v2 命名管道端到端和 `ensure_started` 验证；**1c** 已完成 release 基准、加载/延迟与内存实测（工作区未提交；未引入缓存格式）。**2** 热路径缓存/延迟分页/单双字母 top-N 和强制 release 基准门槛已实现并完成本机 release 测量（工作区未提交，未做真机验收）；**3** 候选窗字体/字号/主题/布局/IPA 开关已配置化并接入设置页，完成离线合成测试、release 构建与 smoke（工作区未提交）；高 DPI/多屏/多宿主真机验收尚未完成，不能用合成测试替代。
 
 ## 1. 现状与问题
 
@@ -150,16 +150,38 @@
 - 服务未运行回退：TSF 回退使用与本地基准相同的 `Session`/`Mix`/英文路径；本地热路径延迟见上，唯一额外开销是服务失败后后台 `warm_mix` 首次加载（yaml 264 ms + pinyin 824 ms + reverse 128 ms + english 155 ms，后台 worker，不阻塞按键线程）。尚未在本机真实 TSF 宿主验证。
 - 回归验证：`cargo test --workspace --offline -- --test-threads=1` exit 0，**673 passed, 0 failed, 1 ignored**；`git diff --check` exit 0。
 
-### 2：按键热路径缓存与延迟分页
+### 2：按键热路径缓存与延迟分页（已实现，工作区未提交；本机 release 基准通过，未做真机验收）
 
-- 按快照/查询结果缓存候选生成与注解；首键只构造需要的候选视图，分页延迟到翻页/展开时计算。
-- 对单/双字母查询使用 top-N 路径，避免为可见候选构造完整集合。
-- 增加 release 基准门槛，覆盖连续输入、翻页、退格、候选窗刷新和双语注解批量查询。
+- 代码实现：
+  - `wubi-lex`：`PinyinLexicon::entry_initials` 支持按输入/首字母快速判定；`Lexicon::lookup_exact_compact` 供紧凑精确查询使用，`lookup_exact` 与既有排序/去重语义保持。
+  - `wubi-ime-core`：`Session` 增加查询窗口分页与 `query_total_override/query_partial`、hint 缓存（按 buffer/mix/settings 失效）、`mixed_window` 单集合精确计算 union total 和 WubiFirst 去重优先；单/双字母 top-N 仅在 `WubiFirst + dedup + 拼音混输 active mix + 学习计数为空 + buffer 长度 <= 2 的 ASCII + English mode != 2` 条件成立时启用，其他情况回退完整构建；窗口查询补全/缓存结果与 full query 一致，并新增 `window_query_matches_full_query_without_counts` 与真实数据 `y`/`sh` partial parity 断言。
+  - `wubi-lexd`：查询会话为 refresh 缓存按 cache key 的元数据和已构建查询窗口（内部窗口 72，即 `MAX_QUERY_WINDOW * 2`；请求范围超过已构建前缀时在 refresh 内补全 full pool），返回有界候选页但仍保持精确 total/分页语义；不保存输入历史。
+  - 基准工具/脚本：`crates/wubi-lexd/examples/bench.rs` 与 `scripts/bench-lexd.ps1` 增加 `--enforce`（脚本默认启用，`-NoEnforce` 可关闭）p95 门槛，覆盖 local/window/cached/pipe 批量、连续输入、翻页、退格和双语注解批量查询。
+- 回归测试（当前工作区通过）：`wubi-lex`（131+3+1）、`wubi-ime-core`（65+2，含窗口一致性测试及 hint 缓存复用/失效测试 `local_hint_cache_is_reused_and_invalidated_by_mix_and_settings`）、`wubi-lexd`（25，含 `query_cache_reuses_pages_and_invalidates_on_buffer_or_staged_change`）；全量测试见阶段 3 汇总。
+- release 基准门槛（在阶段 3 外观改动前执行；release bench 与 `wubi-lexd.exe` 已构建，bench 脚本 `-NoBuild -Iterations 20 -Hosts 4` exit 0，所有 `--enforce` 门槛通过；临时替换/恢复本机安装服务的过程已还原，未重新安装或修改注册表）：
+  - 本地完整宿主：`y` 首键 p50/p95/max 22.45/28.59/29.18 ms；窗口 refresh 110/125 µs；cached 4/6 µs；翻页 5/11 µs；`shanghai` 序列总 33.51/41.63 ms、逐键 0.785/21.04 ms；退格 0.738/20.28 ms；联想索引 692,583 项 536.18 ms。
+  - 命名管道（目标新服务）：configure generation=1 631 µs；associate hits=8 553 µs；批量预热 english=31/32、reverse_hits=79 436 µs；`y` 首键（probe+refresh）p50/p95/max 19.27/20.73/21.97 ms；probe 558/637 µs；refresh-only 18.72/20.18/21.46 ms；翻页 566/752 µs/max 794 µs；`shanghai` 序列总 43.06/45.52/48.95 ms、逐键 2.15/20.89 ms；退格 1.68/20.14 ms；批量注解 589/668 µs/max 670 µs。
+  - 对比 1c：管道 `y` 首键 p95 由 40.69 降到 20.73 ms，refresh p95 40.06→20.18 ms，翻页 p95 11.89→0.752 ms，`shanghai` 序列 p95 96.94→45.52 ms，退格 p95 34.54→20.14 ms；本地首键仍约 22–29 ms（本地完整 Session 仍走 full path）。
+- 这些是本机离线/临时服务 release 测量，不是真实 TSF 宿主或桌面环境验收；阶段 3 后未重新执行需要替换本机运行服务的 bench（热路径代码未改），也尚未重新安装新构建。
 
-### 3：候选窗外观配置化与真机验收
+### 3：候选窗外观配置化与真机验收（代码/离线测试已完成；真机验收未完成）
 
-- 将候选窗字体、字号、主题、布局和 IPA 独立开关配置化并接入设置页。
-- 完成高 DPI、多屏和不同宿主的真机验收；记录真机测试步骤和结果，不以合成测试替代真机验收。
+- 已实现（工作区未提交）：
+  - `wubi-ime-core::config`：新增 `CandidateFont`、`CandidateFontSize`、`SettingsTheme`（复用 IME 弹窗主题值）、`CandidateLayout`、`CandidateExpandLayout`、`CandidateShowIpa` DWORD 配置；`Config` 新增 `candidate_font`（0 系统默认，1–4 微软雅黑/宋体/等线/黑体）、`candidate_font_size`（0 继承原系统缩放，其他 8–48 逻辑像素；设置页提供默认/12/14/16/18/20/24）、`candidate_theme`（0 跟随系统/1 浅色/2 深色）、`candidate_layout`（0 水平单行/1 垂直列表）、`candidate_expand`（0 自动换行网格/1 单列列表）、`candidate_show_ipa`（默认开）；`from_values` 校验范围，`values` 写回并存取 `SettingsTheme`。
+  - `wubi-tsf::candidate_window`：`CandUi` 持有字体族索引/字号/横竖布局/展开单列；`layout_styled` 在垂直或单列模式把候选堆叠在编码与按钮行下方并保持 header/detail bar/hit rect；`font_logical_height`/`select_scaled_font` 按配置字体族和 DPI 缩放创建候选/注解字体；`CandidateWindow::set_style` 更新样式、失效动作缓存并在弹窗可见时立即 reflow；绘制与测量均使用配置样式；默认配置保持原有像素布局。
+  - `wubi-tsf::glossary`/`state`/`engine`：`candidate_show_ipa` 独立关闭时仅移除英语音标、中文反查音标和 `.mldict` Detailed IPA 字段，释义/截断上限/批注路径不变；`apply_config` 应用 IPA 与候选窗样式，刷新窗口使用 IPA-aware 批注；主题继续读同一 `SettingsTheme` registry 值。
+  - `wubi-settings`：外观卡片新增候选字体、字号、主题、布局、展开方式和 IPA 开关控件，回填/保存/恢复默认并与主题切换同步；新增 `appearance_controls_configure_font_size_theme_layout_and_ipa` 测试。
+- 已执行验证（离线合成测试/构建，不是真机验收）：
+  - 定向测试通过：`wubi-ime-core config` 14、`wubi-tsf glossary` 21、`wubi-tsf candidate_window` 19、`wubi-tsf` 全量 110、`wubi-settings` 72+3+8（新增主题 registry 名称一致性测试 `popup_theme_registry_name_matches_core_config`）；另对 release `wubi-settings.exe` 启动后的主窗口枚举子控件，确认新控件 ID 256–261 已创建（仅控件存在性，不是视觉/真机验收）；`cargo test --workspace --offline -- --test-threads=1` exit 0，**685 passed, 0 failed, 1 ignored**（汇总日志 `target/test-stage3.log`，忽略产物）。
+  - `cargo build --release -p wubi-tsf -p wubi-cli -p wubi-settings -p wubi-ai -p wubi-lexd --offline` exit 0；`scripts/smoke.ps1 -DllPath target/release/wubi_tsf.dll` 输出 `SMOKE TEST PASSED`，其中 `AdviseKeyEventSink` 激活检查仍因 `0x80070057` 为 SKIP；`git diff --check` exit 0。
+- **真机验收未完成**：本机当前仅检测到 1 个可见 screen（`\\.\DISPLAY1` primary，2048×1152；适配器列表含 OrayIddDriver/GameViewer 虚拟显示与 NVIDIA GeForce GTX 960，运行中的安装目录旧服务 pid 298900），TSF 激活 smoke 为 SKIP，因此无法在当前会话完成下列真机矩阵；阶段 3 的路线图项不应标记为完成。
+- 待执行真机验收步骤/指标（需在真实交互桌面逐项记录环境、步骤、预期、实际、结论）：
+  1. 分别在 100%/125%/150%/200% DPI 下打开候选窗，检查字体族（系统默认/微软雅黑/宋体/等线/黑体）与字号（默认/12/14/16/18/20/24）无裁切、候选/注解字号比例合理、点击命中与候选窗位置随 DPI 缩放。
+  2. 单屏/多屏（含负坐标、不同缩放、任务栏边缘）检查候选窗始终在可见工作区，跨屏移动后重新布局，浅色/深色/跟随系统主题即时生效。
+  3. 水平单行/垂直列表、自动换行网格/单列列表及展开翻页检查候选行、选中详情条、按钮、窄屏省略和点击提交行为。
+  4. 打开/关闭 IPA 开关检查英语候选、中文反查、`.mldict` Detailed 仅 IPA 字段变化，释义/样式截断/服务批量路径不回归。
+  5. 在记事本、浏览器、代码编辑器、微信/游戏聊天等真实 TSF 宿主逐键输入五笔/拼音/混输、翻页、退格、候选窗刷新并记录延迟与截图；当前 smokes 的激活 SKIP 不能替代该验收。
+- 未提交、未推送、未重建/安装新安装包、未重建 GPU 包；安装目录仍为阶段 1 本机构建。
 
 ## 4. 风险与对策
 

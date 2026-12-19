@@ -265,7 +265,71 @@ impl Lexicon {
 
     /// Only same-length matches (full code + wildcards).
     pub fn lookup_exact(&self, input: &str) -> Vec<Candidate> {
-        self.lookup(input).into_iter().filter(|c| c.exact).collect()
+        self.lookup_exact_compact(input)
+            .into_iter()
+            .map(CompactCandidate::into_candidate)
+            .collect()
+    }
+
+    /// Same as [`Lexicon::lookup_exact`] without building or sorting the
+    /// much larger prefix pool. Exact metadata is requested on every service
+    /// refresh, including single-letter buffers whose prefix bucket can hold
+    /// tens of thousands of records.
+    pub fn lookup_exact_compact(&self, input: &str) -> Vec<CompactCandidate> {
+        let Ok(code) = normalize_code(input) else {
+            return Vec::new();
+        };
+        if code.bucket >= BUCKET_COUNT {
+            return Vec::new();
+        }
+        let wildcard = code.as_bytes().contains(&b'z');
+        let mut exact: Vec<Pending> = Vec::new();
+        let mut collect = |index: u32, entry: &Entry| {
+            if entry.code_len as usize != code.len || (wildcard && !matches_at(entry, &code)) {
+                return;
+            }
+            exact.push(Pending {
+                entry_index: index,
+                weight: entry.weight,
+                code_len: entry.code_len,
+                code_key: packed_code_key(entry),
+                word: self.word(entry),
+            });
+        };
+        if wildcard {
+            let start = self.buckets[code.bucket].start;
+            let end = self.buckets[code.bucket].end;
+            for index in start..end {
+                collect(index as u32, &self.entries[index]);
+            }
+        } else {
+            let mut lower = 0u32;
+            for (i, &byte) in code.as_bytes().iter().enumerate() {
+                lower |= (u32::from(byte - b'a') + 1) << (15 - i * 5);
+            }
+            let start = self
+                .code_order
+                .partition_point(|&index| packed_code_key(&self.entries[index as usize]) < lower);
+            let end = self
+                .code_order
+                .partition_point(|&index| packed_code_key(&self.entries[index as usize]) < lower + 1);
+            for &index in &self.code_order[start..end] {
+                collect(index, &self.entries[index as usize]);
+            }
+        }
+        sort_and_dedup(&mut exact);
+        let keep: Vec<bool> = {
+            let mut seen = fast_set::<&str>(exact.len());
+            exact
+                .iter()
+                .map(|pending| seen.insert(pending.word.as_str()))
+                .collect()
+        };
+        exact
+            .into_iter()
+            .zip(keep)
+            .filter_map(|(pending, keep)| keep.then(|| self.materialize_one(pending, true)))
+            .collect()
     }
 
     fn materialize_one(&self, pending: Pending, exact: bool) -> CompactCandidate {
@@ -355,6 +419,28 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].word, "你");
         assert_eq!(got[0].code, "wq");
+    }
+
+    #[test]
+    fn exact_lookup_matches_full_lookup_filter_without_prefix_work() {
+        let lex = Lexicon::from_bytes(build_lexicon(&[
+            ("a", 50, "甲"),
+            ("a", 10, "乙"),
+            ("ab", 5, "甲"),
+            ("ab", 20, "丙"),
+            ("ab", 30, "丙"),
+            ("abc", 1, "丁"),
+            ("b", 2, "戊"),
+        ]))
+        .unwrap();
+        for input in ["a", "ab", "abc", "b", "az", "bd", "zz", "x", ""] {
+            let full: Vec<_> = lex
+                .lookup(input)
+                .into_iter()
+                .filter(|candidate| candidate.exact)
+                .collect();
+            assert_eq!(lex.lookup_exact(input), full, "{input}");
+        }
     }
 
     #[test]

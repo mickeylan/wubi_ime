@@ -1693,6 +1693,13 @@ fn apply_config(st: &mut State, activating: bool) {
     st.bi_gloss_ctrl = config.bi_gloss_ctrl;
     st.bi_gloss_mouse = config.bi_gloss_mouse;
     st.bi_gloss_style = GlossStyle::from_u32(config.bi_gloss_mode);
+    st.candidate_show_ipa = config.candidate_show_ipa;
+    st.candidate_window.set_style(
+        config.candidate_font,
+        config.candidate_font_size,
+        config.candidate_layout == 1,
+        config.candidate_expand == 1,
+    );
     st.bi_learn_enable = config.bi_learn_enable;
     // While off, neither the registry path nor the learning file is read.
     st.bi_learn_path = if config.bi_learn_enable {
@@ -2486,16 +2493,21 @@ fn refresh_window(st: &mut State) {
             .collect();
         if st.glossary.is_active() || st.bi_gloss_enabled {
             let mut annotations = if st.glossary.is_active() {
-                st.glossary.annotations_styled(&words, st.bi_gloss_style)
+                st.glossary.annotations_styled_with_ipa(
+                    &words,
+                    st.bi_gloss_style,
+                    st.candidate_show_ipa,
+                )
             } else {
                 vec![String::new(); words.len()]
             };
             if st.bi_gloss_enabled {
-                annotations = crate::glossary::bilingual_annotations(
+                annotations = crate::glossary::bilingual_annotations_with_ipa(
                     &words,
                     &english,
                     &annotations,
                     st.bi_gloss_style,
+                    st.candidate_show_ipa,
                 );
             }
             if st.glossary.is_active() || annotations.iter().any(|note| !note.is_empty()) {
@@ -2534,6 +2546,14 @@ mod com_object_tests {
         );
         assert!(!status_visible(false, false));
         assert!(!status_visible(false, true));
+    }
+
+    #[test]
+    fn popup_theme_registry_name_matches_core_config() {
+        assert_eq!(
+            ui_theme::THEME_VALUE,
+            wubi_ime_core::config::SETTINGS_THEME
+        );
     }
 
     #[test]

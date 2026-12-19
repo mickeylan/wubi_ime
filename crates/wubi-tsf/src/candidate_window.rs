@@ -172,6 +172,7 @@ struct DetailSpec {
 /// room to show the selected English gloss. The footer is placed below every
 /// candidate row, adds its height once, and never competes with a candidate
 /// label for horizontal space.
+#[cfg(test)]
 fn layout_with_detail(
     code_width: i32,
     widths: &[i32],
@@ -181,9 +182,39 @@ fn layout_with_detail(
     max_height: i32,
     expanded: bool,
 ) -> Layout {
+    layout_styled(
+        code_width,
+        widths,
+        row,
+        detail,
+        max_width,
+        max_height,
+        expanded,
+        false,
+        false,
+    )
+}
+
+/// Layout with configurable horizontal/vertical candidate flow and expanded
+/// wrapping. The default flags reproduce the original single-row popup.
+#[allow(clippy::too_many_arguments)]
+fn layout_styled(
+    code_width: i32,
+    widths: &[i32],
+    row: i32,
+    detail: Option<DetailSpec>,
+    max_width: i32,
+    max_height: i32,
+    expanded: bool,
+    vertical: bool,
+    expand_single_column: bool,
+) -> Layout {
     let row = row.min((max_height - 2).max(1));
+    // A collapsed vertical list still needs the header row above its items.
+    let header_above_items = expanded || vertical || expand_single_column;
+    let single_column = vertical || expand_single_column;
     // Reserve room for the footer without dropping the first candidate row.
-    let max_detail_row = (max_height - 2 - row - if expanded { row } else { 0 }).max(0);
+    let max_detail_row = (max_height - 2 - row - if header_above_items { row } else { 0 }).max(0);
     let detail_row = detail.map(|d| d.row.max(0).min(max_detail_row)).unwrap_or(0);
     let detail = detail.filter(|_| detail_row > 0).map(|d| DetailSpec {
         row: detail_row,
@@ -191,10 +222,19 @@ fn layout_with_detail(
     });
     // Only compress controls on exceptionally narrow work areas; reserve
     // positive hit widths for the header and every collapsed-page candidate.
-    let slots = 4 + if expanded { 1 } else { widths.len() as i32 + 1 };
+    let slots = 4 + if header_above_items {
+        1
+    } else {
+        widths.len() as i32 + 1
+    };
     let button = row.min(((max_width - 2) / slots).max(1));
     let controls = button * 4;
-    let natural = code_width + widths.iter().sum::<i32>() + controls + 2;
+    let natural = if single_column {
+        let widest = widths.iter().copied().max().unwrap_or(0);
+        (code_width + controls + 2).max(widest + 2)
+    } else {
+        code_width + widths.iter().sum::<i32>() + controls + 2
+    };
     let detail_desired = detail
         .map(|d| {
             d.word_width.max(0)
@@ -218,7 +258,7 @@ fn layout_with_detail(
         .max(2);
     let content_right = width - BORDER;
     let button_left = content_right - controls;
-    let header_width = code_width.min(if expanded || natural <= width {
+    let header_width = code_width.min(if header_above_items || natural <= width {
         (button_left - 1).max(0)
     } else {
         (button_left / 3).max(0)
@@ -241,27 +281,57 @@ fn layout_with_detail(
         let x = button_left + i as i32 * button;
         out.buttons.push((rect(x, 1, x + button, row + 1), action));
     }
-    let mut x = if expanded { 1 } else { 1 + header_width };
-    let mut y = if expanded { row + 1 } else { 1 };
-    let right = if expanded { content_right } else { button_left };
+    let mut x = if header_above_items {
+        1
+    } else {
+        1 + header_width
+    };
+    let mut y = if header_above_items { row + 1 } else { 1 };
+    let right = if header_above_items {
+        content_right
+    } else {
+        button_left
+    };
     let max_rows = if expanded {
         let available_bottom = max_height - BORDER - detail_row;
         (((available_bottom - (row + 1)).max(0)) / row.max(1))
             .max(1)
-            .min(6)
+            .min(if single_column { i32::MAX } else { 6 })
+    } else if single_column {
+        let available_bottom = max_height - BORDER - detail_row;
+        (((available_bottom - (row + 1)).max(0)) / row.max(1)).max(1)
     } else {
         1
     };
     let mut current_row = 0;
-    let mut item_bottom = row + 1;
+    let mut item_bottom = if header_above_items { row + 1 } else { 1 + row };
     for (i, &desired) in widths.iter().enumerate() {
-        let width = if expanded {
-            desired.min(right - 1)
+        let width = if single_column {
+            desired
+                .max(0)
+                .min((right - 1).max(1))
+        } else if expanded {
+            desired.min((right - 1).max(1))
         } else if natural <= out.width {
             desired
         } else {
             desired.min((right - x) / (widths.len() - i) as i32)
         };
+        if single_column {
+            if current_row >= max_rows {
+                break;
+            }
+            if y + row + BORDER > max_height - detail_row {
+                break;
+            }
+            let item = rect(1, y, 1 + width, y + row);
+            out.items.push(item);
+            item_bottom = item_bottom.max(item.bottom);
+            out.height = out.height.max(item.bottom + BORDER);
+            y += row;
+            current_row += 1;
+            continue;
+        }
         if expanded && x > 1 && x + width > right {
             if current_row + 1 >= max_rows {
                 break;
@@ -278,6 +348,9 @@ fn layout_with_detail(
         item_bottom = item_bottom.max(item.bottom);
         out.height = out.height.max(item.bottom + BORDER);
         x += width;
+    }
+    if !out.items.is_empty() {
+        out.height = out.height.max(row + 2);
     }
     if let Some(d) = detail {
         let top = item_bottom;
@@ -329,6 +402,12 @@ struct CandUi {
     visible: bool,
     /// Appearance resolved when the popup was last shown.
     dark: bool,
+    /// Stored font-family index and logical size (0 keeps the scaled stock
+    /// font), plus layout/expansion choices from the user configuration.
+    font: u32,
+    font_size: u32,
+    vertical: bool,
+    expand_single_column: bool,
     generation: u64,
     hover: Option<CandidateAction>,
     pressed: Option<(u64, CandidateAction)>,
@@ -351,6 +430,10 @@ impl Default for CandUi {
             expanded: false,
             visible: false,
             dark: false,
+            font: 0,
+            font_size: 0,
+            vertical: false,
+            expand_single_column: false,
             generation: 0,
             hover: None,
             pressed: None,
@@ -549,11 +632,31 @@ unsafe fn text(hdc: HDC, value: &str, mut rc: RECT, color: u32, centered: bool) 
     );
 }
 
-// Use the same enlarged system font for layout and drawing.
+/// Candidate and annotation text share the selected face and size, with the
+/// annotation kept proportionally smaller. Size 0 keeps the original scaled
+/// system-font heuristic so untouched configurations are pixel-identical.
+#[derive(Clone, Copy)]
+enum FontRole {
+    Candidate,
+    Annotation,
+}
+
+fn font_logical_height(role: FontRole, configured: u32, stock: i32) -> i32 {
+    match (configured, role) {
+        (0, FontRole::Candidate) => stock + 2,
+        (0, FontRole::Annotation) => ((stock * 5) / 6).max(8),
+        (size, FontRole::Candidate) => size as i32,
+        (size, FontRole::Annotation) => ((size as i32 * 5) / 6).max(8),
+    }
+}
+
+// Use the configured face or the system GUI font for layout and drawing.
 unsafe fn select_scaled_font(
     hdc: HDC,
     dpi: u32,
-    logical_height: fn(i32) -> i32,
+    font_index: u32,
+    font_size: u32,
+    role: FontRole,
 ) -> (HGDIOBJ, Option<HGDIOBJ>) {
     use windows::Win32::Graphics::Gdi::{CreateFontIndirectW, GetObjectW, LOGFONTW};
     let stock = GetStockObject(DEFAULT_GUI_FONT);
@@ -562,8 +665,14 @@ unsafe fn select_scaled_font(
     if GetObjectW(stock, size, Some((&mut desc as *mut LOGFONTW).cast())) == size {
         // DEFAULT_GUI_FONT is a legacy, non-scaling stock font. Always
         // start from its original metrics, never from a previous frame.
-        let height = px(logical_height(desc.lfHeight.abs()), dpi);
+        let height = px(font_logical_height(role, font_size, desc.lfHeight.abs()), dpi);
         desc.lfHeight = if desc.lfHeight < 0 { -height } else { height };
+        if let Some(face) = wubi_ime_core::config::candidate_font_face(font_index) {
+            desc.lfFaceName = [0; 32];
+            for (slot, unit) in desc.lfFaceName.iter_mut().zip(face.encode_utf16()).take(31) {
+                *slot = unit;
+            }
+        }
         let font = CreateFontIndirectW(&desc);
         if !font.is_invalid() {
             let obj = HGDIOBJ(font.0);
@@ -573,14 +682,29 @@ unsafe fn select_scaled_font(
     (SelectObject(hdc, stock), None)
 }
 
+#[cfg(test)]
 unsafe fn select_candidate_font(hdc: HDC, dpi: u32) -> (HGDIOBJ, Option<HGDIOBJ>) {
-    select_scaled_font(hdc, dpi, |base| base + 2)
+    select_scaled_font(hdc, dpi, 0, 0, FontRole::Candidate)
 }
 
 /// The selected detail bar is deliberately smaller than the candidate word
 /// while still scaling with the popup's DPI.
-unsafe fn select_annotation_font(hdc: HDC, dpi: u32) -> (HGDIOBJ, Option<HGDIOBJ>) {
-    select_scaled_font(hdc, dpi, |base| ((base * 5) / 6).max(8))
+unsafe fn select_candidate_font_for(
+    hdc: HDC,
+    dpi: u32,
+    font: u32,
+    font_size: u32,
+) -> (HGDIOBJ, Option<HGDIOBJ>) {
+    select_scaled_font(hdc, dpi, font, font_size, FontRole::Candidate)
+}
+
+unsafe fn select_annotation_font_for(
+    hdc: HDC,
+    dpi: u32,
+    font: u32,
+    font_size: u32,
+) -> (HGDIOBJ, Option<HGDIOBJ>) {
+    select_scaled_font(hdc, dpi, font, font_size, FontRole::Annotation)
 }
 
 unsafe fn restore_font(hdc: HDC, (old, owned): (HGDIOBJ, Option<HGDIOBJ>)) {
@@ -598,7 +722,7 @@ unsafe fn paint_frame(hdc: HDC, rc: RECT, ui: &CandUi) {
     if let Some(bar) = ui.layout.detail_bar {
         fill(hdc, &bar, p.surface_alt.colorref());
     }
-    let old_font = select_candidate_font(hdc, ui.dpi);
+    let old_font = select_candidate_font_for(hdc, ui.dpi, ui.font, ui.font_size);
     let inset = px(5, ui.dpi);
     let _ = SetBkMode(hdc, TRANSPARENT);
     // The code header gets a pale jade pill, so the pinyin reading stays
@@ -690,7 +814,7 @@ unsafe fn paint_frame(hdc: HDC, rc: RECT, ui: &CandUi) {
     }
     restore_font(hdc, old_font);
     if let Some(bar) = ui.layout.detail_bar {
-        let old_note = select_annotation_font(hdc, ui.dpi);
+        let old_note = select_annotation_font_for(hdc, ui.dpi, ui.font, ui.font_size);
         fill(
             hdc,
             &rect(bar.left + inset, bar.top, bar.right - inset, bar.top + BORDER),
@@ -800,6 +924,38 @@ impl CandidateWindow {
 
     pub fn set_handler(&mut self, handler: Handler) {
         self.ui.lock().unwrap_or_else(|e| e.into_inner()).handler = Some(handler);
+    }
+
+    /// Applies configured font family, logical size and layout. The current
+    /// popup reflows immediately when it is visible so a setting change never
+    /// waits for the next query.
+    pub fn set_style(
+        &mut self,
+        font: u32,
+        font_size: u32,
+        vertical: bool,
+        expand_single_column: bool,
+    ) {
+        let (changed, visible) = {
+            let mut ui = self.ui.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = ui.font != font
+                || ui.font_size != font_size
+                || ui.vertical != vertical
+                || ui.expand_single_column != expand_single_column;
+            ui.font = font;
+            ui.font_size = font_size;
+            ui.vertical = vertical;
+            ui.expand_single_column = expand_single_column;
+            if changed {
+                ui.invalidate_actions();
+            }
+            (changed, ui.visible)
+        };
+        if changed && visible && self.hwnd != 0 {
+            unsafe {
+                reflow(HWND(self.hwnd as *mut c_void), &self.ui);
+            }
+        }
     }
 
     pub fn is_expanded(&self) -> bool {
@@ -978,7 +1134,7 @@ impl Drop for CandidateWindow {
 }
 
 unsafe fn measure_popup(hdc: HDC, ui: &CandUi, dpi: u32, bounds: (i32, i32)) -> Layout {
-    let candidate_font = select_candidate_font(hdc, dpi);
+    let candidate_font = select_candidate_font_for(hdc, dpi, ui.font, ui.font_size);
     let row = (measure(hdc, "候选Ag").cy + px(12, dpi)).max(px(28, dpi));
     let code_width = measure(hdc, &ui.code).cx + px(16, dpi);
     let pad = px(16, dpi);
@@ -992,7 +1148,7 @@ unsafe fn measure_popup(hdc: HDC, ui: &CandUi, dpi: u32, bounds: (i32, i32)) -> 
     let has_any_note = ui.annotations.iter().any(|note| !note.is_empty());
     let detail = if has_any_note {
         restore_font(hdc, candidate_font);
-        let note_font = select_annotation_font(hdc, dpi);
+        let note_font = select_annotation_font_for(hdc, dpi, ui.font, ui.font_size);
         let detail_row = (measure(hdc, "Ag").cy + px(6, dpi)).max(px(20, dpi));
         let inset = px(5, dpi);
         let sep_width = measure(hdc, " · ").cx;
@@ -1025,7 +1181,7 @@ unsafe fn measure_popup(hdc: HDC, ui: &CandUi, dpi: u32, bounds: (i32, i32)) -> 
         restore_font(hdc, candidate_font);
         None
     };
-    layout_with_detail(
+    layout_styled(
         code_width,
         &widths,
         row,
@@ -1033,6 +1189,8 @@ unsafe fn measure_popup(hdc: HDC, ui: &CandUi, dpi: u32, bounds: (i32, i32)) -> 
         bounds.0,
         bounds.1,
         ui.expanded,
+        ui.vertical,
+        ui.expand_single_column,
     )
 }
 
@@ -1679,6 +1837,92 @@ mod tests {
                 Some(CandidateAction::Select(1))
             );
         }
+    }
+
+    #[test]
+    fn vertical_layout_stacks_candidates_below_the_header_and_controls() {
+        let l = layout_styled(60, &[140, 120, 160], 28, None, 800, 600, false, true, false);
+        assert_eq!(l.items.len(), 3);
+        assert_eq!(l.header.top, 1);
+        assert_eq!(l.buttons.len(), 4);
+        for (i, rc) in l.items.iter().enumerate() {
+            assert_eq!(rc.top, 29 + i as i32 * 28);
+            assert_eq!(rc.bottom - rc.top, 28);
+            assert_eq!(l.hit(rc.left + 1, rc.top + 1), Some(CandidateAction::Select(i)));
+            assert!(rc.right <= l.width - 1);
+        }
+        assert!(l.items.windows(2).all(|pair| pair[1].top >= pair[0].bottom));
+        assert_eq!(l.height, l.items.last().unwrap().bottom + 1);
+        for (rc, action) in &l.buttons {
+            assert_eq!(l.hit(rc.left + 1, rc.top + 1), Some(*action));
+        }
+    }
+
+    #[test]
+    fn expanded_can_stay_single_column_or_wrap_as_a_grid() {
+        let widths = [120; 12];
+        let grid = layout_styled(60, &widths, 28, None, 700, 500, true, false, false);
+        let column = layout_styled(60, &widths, 28, None, 700, 500, true, false, true);
+        let vertical = layout_styled(60, &widths, 28, None, 700, 500, true, true, false);
+        assert!(grid.items.len() > 6);
+        assert!(grid.items.iter().skip(1).any(|rc| rc.top == grid.items[0].top));
+        for stacked in [&column, &vertical] {
+            assert!(stacked.items.len() > 9);
+            assert!(stacked.items.windows(2).all(|pair| pair[1].top > pair[0].top));
+            for (i, rc) in stacked.items.iter().enumerate() {
+                assert_eq!(stacked.hit(rc.left + 1, rc.top + 1), Some(CandidateAction::Select(i)));
+            }
+        }
+    }
+
+    #[test]
+    fn configured_font_family_and_size_scale_with_dpi() {
+        use windows::Win32::Graphics::Gdi::{GetObjectW, LOGFONTW};
+        assert_eq!(font_logical_height(FontRole::Candidate, 0, 11), 13);
+        assert_eq!(font_logical_height(FontRole::Annotation, 0, 11), 9);
+        assert_eq!(font_logical_height(FontRole::Candidate, 20, 11), 20);
+        assert_eq!(font_logical_height(FontRole::Annotation, 20, 11), 16);
+        unsafe {
+            let hdc = GetDC(None);
+            let (old, owned) = select_candidate_font_for(hdc, 192, 1, 20);
+            let mut desc = LOGFONTW::default();
+            let size = std::mem::size_of::<LOGFONTW>() as i32;
+            assert_eq!(GetObjectW(owned.unwrap_or(old), size, Some((&mut desc as *mut LOGFONTW).cast())), size);
+            assert_eq!(desc.lfHeight.abs(), px(20, 192));
+            let face = String::from_utf16_lossy(&desc.lfFaceName[..desc.lfFaceName.iter().position(|&c| c == 0).unwrap_or(32)]);
+            assert_eq!(face, "Microsoft YaHei");
+            restore_font(hdc, (old, owned));
+            let (old, owned) = select_annotation_font_for(hdc, 192, 4, 20);
+            let mut desc = LOGFONTW::default();
+            assert_eq!(GetObjectW(owned.unwrap_or(old), size, Some((&mut desc as *mut LOGFONTW).cast())), size);
+            assert_eq!(desc.lfHeight.abs(), px(16, 192));
+            let face = String::from_utf16_lossy(&desc.lfFaceName[..desc.lfFaceName.iter().position(|&c| c == 0).unwrap_or(32)]);
+            assert_eq!(face, "SimHei");
+            restore_font(hdc, (old, owned));
+            ReleaseDC(None, hdc);
+        }
+    }
+
+    #[test]
+    fn set_style_updates_visible_popup_layout_and_defaults_stay_unchanged() {
+        let mut window = CandidateWindow::new();
+        let items: Vec<String> = (1..=5).map(|i| format!("{i}. 候选")).collect();
+        window.show("ab", &items, 0, Some(caret(100, 100)));
+        {
+            let ui = window.ui.lock().unwrap();
+            assert!(!ui.vertical);
+            assert_eq!(ui.layout.items.iter().map(|rc| rc.top).collect::<std::collections::HashSet<_>>().len(), 1);
+        }
+        window.set_style(2, 18, true, true);
+        {
+            let ui = window.ui.lock().unwrap();
+            assert_eq!(ui.font, 2);
+            assert_eq!(ui.font_size, 18);
+            assert!(ui.vertical && ui.expand_single_column);
+            assert!(ui.layout.items.windows(2).all(|pair| pair[1].top > pair[0].top));
+            assert!(ui.layout.height > ui.layout.items[0].bottom);
+        }
+        window.destroy();
     }
 
     #[test]

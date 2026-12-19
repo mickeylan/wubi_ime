@@ -23,7 +23,7 @@ use windows::core::HSTRING;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 
 /// Value the settings app writes for its appearance choice.
-const THEME_VALUE: &str = "SettingsTheme";
+pub(crate) const THEME_VALUE: &str = "SettingsTheme";
 const SETTINGS_KEY: &str = r"Software\WubiIME\Settings";
 const PERSONALIZE_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
 const PERSONALIZE_VALUE: &str = "AppsUseLightTheme";

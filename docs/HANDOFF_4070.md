@@ -1,6 +1,6 @@
 # 牧龙五笔交接与 4070 测试指南
 
-更新时间：2026-12-18（Asia/Singapore）
+更新时间：2026-12-19（Asia/Singapore）
 
 本文件用于把工作区交接回 RTX 4070 机器继续开发与真机测试。它记录当前代码基线、已验证范围、未完成工作与阻塞项。路线图 checkbox 继续保持未勾选；合成测试、构建成功和安装包校验都不等于真机验收。
 
@@ -8,17 +8,18 @@
 
 - 分支：`main`
 - 远端：`git@github.com:mickeylan/wubi_ime.git`
-- 当前提交基线：`66a1ab59dd8ddf215f3aeaf5ca1309ee8ca276e6`（`Record lexicon service acceptance and editable table constraints`，已推送至 `origin/main`）。
+- 当前提交基线：`3777a3f59e88fa8fe8928f2381e7bdc452a7024c`（`Add lexicon service query protocol, TSF integration and release benchmark`，已推送至 `origin/main`）；1a/1b/1c 已包含在该提交中。
 - 1a 每用户词库服务包含 `crates/wubi-lexd`、TSF 批量服务查询与本地回退、安装/卸载脚本和 [`docs/LEXICON_SERVICE_PLAN.md`](LEXICON_SERVICE_PLAN.md)。`.rscode/` 已加入 `.gitignore` 保持忽略、不提交。
-- **1b 已实现于未提交工作区**（协议 v2、五笔/拼音/联想服务查询会话、按配置懒加载/释放、用户码表 generation、失败熔断与本地回退）。已完成本地 release 构建、基础包重建、覆盖安装/卸载/重装、安装服务 v2 真实命名管道端到端和 `ensure_started` 验证；尚未提交、推送；真实桌面 TSF 交互仍待验收。
-- **1c release 基准与实测已完成于未提交工作区**：新增未跟踪 `crates/wubi-lexd/examples/bench.rs` 与 `scripts/bench-lexd.ps1`；本地/管道延迟、加载耗时、服务进程内存及 4 宿主私有内存代理测量见下方 1c 记录。未引入紧凑二进制缓存/mmap/共享内存，未修改产品代码、安装包或本机安装状态；服务路径首键/翻页延迟接近 50 ms 预算，优化留待阶段 2。
-- 已验证测试：
+- **阶段 2 已实现于未提交工作区**（五笔紧凑精确查询/拼音首字母、核心窗口查询与 hint 缓存、单/双字母 top-N、服务 refresh 查询缓存、release 基准 p95 门槛）。已完成离线测试与 `scripts/bench-lexd.ps1 -NoBuild -Iterations 20 -Hosts 4` 强制基准（exit 0）；尚未提交/推送、未重新安装或重建安装包；真实 TSF 宿主/桌面性能未验收。
+- **阶段 3 已实现于未提交工作区**（候选窗字体/字号/主题/横竖布局/展开方式/IPA 独立开关 Config/设置页接入；DPI 字体缩放与布局 reflow）。已完成离线合成测试、release 构建与 smoke（激活检查 SKIP），**高 DPI/多屏/多宿主真机验收未完成**；不得把合成测试当作真机验收。
+- 阶段 2+3 当前工作区尚未提交、推送；安装目录 `C:\Program Files\WubiIME` 仍对应阶段 1 本机构建（运行中旧服务 pid 298900），本阶段未安装新二进制、未修改注册表/启动项、未重建/发布 GPU 包。
+- 当前工作区已验证测试：
 
 ```powershell
 cargo test --workspace --offline -- --test-threads=1
 ```
 
-当前提交基线（`66a1ab5`）结果：`663 passed, 0 failed, 1 ignored`（新增 `wubi-lexd` 20 项协议/管道/客户端测试；`wubi-tsf` 100；`wubi-ime-core` 60 + 2；`wubi-lex` 130 + 3 + 1；`wubi-settings` 71 单元 + 3 品牌 + 8 安装脚本；`wubi-ai` 210 + 1 忽略；CLI、学习记录测试均通过）。新增 1a 测试覆盖：协议帧往返、坏 magic/版本/截断/非法 UTF-8、帧/字段/数量上限、命名管道 owner 校验、Hello/Ping 不加载词库而 Batch 懒加载、服务端批量数据与内置 `EnglishLexicon` 一致、坏请求不停止服务、版本不匹配错误、客户端缺失服务快速失败/超时/版本不匹配、`ensure_started` 缺失二进制安全返回、TSF 批量注解与本地回退一致及 `.mldict` 覆盖保留。其余既有覆盖：英语嵌入数据、前缀补全、候选标记与双语释义；内置中文→英文精确反查、词频排序、大小写/词性/IPA；英文/中文候选在所有样式显示内置 IPA 与释义、`.mldict` 覆盖、关闭开关隐藏；无 `.mldict` 时 Ctrl/点击译词只提交显示的首词；三层优先级/启停回退、配置与路径往返、冲突来源、管理目标操作隔离、权限/磁盘满/版本/许可证错误引导、个人词典删除备份与冲突保护、复习列表过滤/收藏/手动掌握、应用排除规范化、TSF 排除和非文本控件 IME 约束、选中详情条位置与选中项切换、候选格宽度不随英文变化、占位提示与真实英文槽命中、长 CC-CEDICT 释义省略、展开与窄屏边界及 96/144/192 DPI 测量、后台用户码表发布与坏更新保留旧快照、混输加载失败可重试、联想索引非同步构建、替换过期结果与关闭释放、反查索引空表与 512 条探测/碰撞回归。以上均为离线合成测试，不是真机验收。另执行 `cargo build --release -p wubi-tsf -p wubi-lexd --offline` 成功；`wubi_tsf.dll` 为 6,626,304 字节，`wubi-lexd.exe` 为 6,114,816 字节；`scripts/smoke.ps1 -DllPath target/release/wubi_tsf.dll` 输出 `SMOKE TEST PASSED`（激活检查仍因 `AdviseKeyEventSink` 返回 `0x80070057` 为 SKIP）；release 服务临时冒烟为 `ping=0 alive=True`（该次临时启动未安装/未写注册表）；随后执行 `cargo build --release -p wubi-tsf -p wubi-cli -p wubi-settings -p wubi-ai -p wubi-lexd --offline` 成功，并完成下面的安装包及本机验收。release 临时基准（程序已删除）测得首次 `EnglishLexicon::builtin()` 约 208 ms，首次内置反查懒构建索引约 71 ms，之后 1,000 次反查约 129 µs。
+阶段 2+3 当前工作区结果：`685 passed, 0 failed, 1 ignored`（`wubi-ai` 210 + 1 忽略、`wubi-ime-core` 65 + 2、`wubi-lex` 131 + 3 + 1、`wubi-lexd` 25、`wubi-settings` 72 + 3 + 8、`wubi-tsf` 110；阶段 1a 提交 `66a1ab5` 基线为 `663 passed, 0 failed, 1 ignored`；新增 1a 测试覆盖：协议帧往返、坏 magic/版本/截断/非法 UTF-8、帧/字段/数量上限、命名管道 owner 校验、Hello/Ping 不加载词库而 Batch 懒加载、服务端批量数据与内置 `EnglishLexicon` 一致、坏请求不停止服务、版本不匹配错误、客户端缺失服务快速失败/超时/版本不匹配、`ensure_started` 缺失二进制安全返回、TSF 批量注解与本地回退一致及 `.mldict` 覆盖保留。其余既有覆盖：英语嵌入数据、前缀补全、候选标记与双语释义；内置中文→英文精确反查、词频排序、大小写/词性/IPA；英文/中文候选在所有样式显示内置 IPA 与释义、`.mldict` 覆盖、关闭开关隐藏；无 `.mldict` 时 Ctrl/点击译词只提交显示的首词；三层优先级/启停回退、配置与路径往返、冲突来源、管理目标操作隔离、权限/磁盘满/版本/许可证错误引导、个人词典删除备份与冲突保护、复习列表过滤/收藏/手动掌握、应用排除规范化、TSF 排除和非文本控件 IME 约束、选中详情条位置与选中项切换、候选格宽度不随英文变化、占位提示与真实英文槽命中、长 CC-CEDICT 释义省略、展开与窄屏边界及 96/144/192 DPI 测量、后台用户码表发布与坏更新保留旧快照、混输加载失败可重试、联想索引非同步构建、替换过期结果与关闭释放、反查索引空表与 512 条探测/碰撞回归。以上均为离线合成测试，不是真机验收。另执行 `cargo build --release -p wubi-tsf -p wubi-lexd --offline` 成功；`wubi_tsf.dll` 为 6,626,304 字节，`wubi-lexd.exe` 为 6,114,816 字节；`scripts/smoke.ps1 -DllPath target/release/wubi_tsf.dll` 输出 `SMOKE TEST PASSED`（激活检查仍因 `AdviseKeyEventSink` 返回 `0x80070057` 为 SKIP）；release 服务临时冒烟为 `ping=0 alive=True`（该次临时启动未安装/未写注册表）；随后执行 `cargo build --release -p wubi-tsf -p wubi-cli -p wubi-settings -p wubi-ai -p wubi-lexd --offline` 成功，并完成下面的安装包及本机验收。release 临时基准（程序已删除）测得首次 `EnglishLexicon::builtin()` 约 208 ms，首次内置反查懒构建索引约 71 ms，之后 1,000 次反查约 129 µs。
 
 1a 基础包已重新构建并在本机完成覆盖安装、服务握手/批量查询、按需启动、卸载和重新安装验收：
 
@@ -92,6 +93,14 @@ SHA-256: 7d099385cbdd604ed64994c5a80aee54bd26f1d61f5cca20e7399dc26af91038
 - `docs/MLDICT.md`：词典格式、CC-CEDICT 离线转换与许可说明。
 - `docs/BILINGUAL_ROADMAP.md`：P0–P11 路线图与已完成增量记录。
 
+#### 阶段 2+3 工作区记录（未提交、未发布；未做真机验收）
+
+- 阶段 2 热路径：`wubi-lex` 新增 `PinyinLexicon::entry_initials` 与 `Lexicon::lookup_exact_compact`；`wubi-ime-core` 的 `Session` 增加窗口查询/total 精确计算/union 与 WubiFirst 去重优先、按 buffer/mix/settings 失效的 hint 缓存、单/双字母 top-N（仅 `WubiFirst + dedup + active mix + 空学习计数 + ASCII buffer<=2 + English mode!=2`，其他回退 full build）和 `window_query_matches_full_query_without_counts` 及真实数据 `y`/`sh` parity 测试；`wubi-lexd` refresh 按 cache key 缓存查询元数据与内部窗口 72（`MAX_QUERY_WINDOW*2`），请求超出已构建前缀时补全 full pool；`bench.rs`/`bench-lexd.ps1` 默认 `--enforce` p95 门槛。
+- 阶段 2 release 基准（阶段 3 外观改动前执行；本机离线/临时服务测量，非真机验收）：`scripts/bench-lexd.ps1 -NoBuild -Iterations 20 -Hosts 4` exit 0。关键 p50/p95：本地 `y` 首键 22.45/28.59 ms、refresh 110/125 µs、cached 4/6 µs、翻页 5/11 µs、`shanghai` 序列 33.51/41.63 ms、退格 0.738/20.28 ms；管道 `y` 首键（probe+refresh）19.27/20.73 ms、refresh-only 18.72/20.18 ms、翻页 566/752 µs、`shanghai` 序列 43.06/45.52 ms、退格 1.68/20.14 ms、批量注解 589/668 µs；对比 1c 管道 `y` 首键 p95 40.69→20.73 ms、翻页 11.89→0.752 ms、`shanghai` 序列 96.94→45.52 ms。基准临时启动/恢复服务后已还原安装目录旧服务，未修改安装目录/注册表。
+- 阶段 3 代码：`wubi-ime-core::config` 新增 `CandidateFont`/`CandidateFontSize`/`SettingsTheme`/`CandidateLayout`/`CandidateExpandLayout`/`CandidateShowIpa` DWORD 与范围校验/往返；`wubi-tsf::candidate_window` 支持配置字体族、逻辑字号（按 DPI 缩放，字号 0 保留原启发式）、水平和垂直布局、网格或单列展开、可见弹窗即时 reflow，默认保持原像素布局；`glossary`/`engine`/`state` 支持 IPA 独立开关（仅移除音标字段，其余释义/截断/批注/服务路径不变）；`wubi-settings` 外观页新增字体、字号、主题、布局、展开方式、IPA 控件及保存/恢复/主题同步，新增合成测试。
+- 阶段 3 验证：定向 `wubi-ime-core config` 14、`wubi-tsf glossary` 21、`wubi-tsf candidate_window` 19、`wubi-tsf` 110、`wubi-settings` 72+3+8 均通过（另加 `local_hint_cache_is_reused_and_invalidated_by_mix_and_settings`、`popup_theme_registry_name_matches_core_config` 与 `query_cache_reuses_pages_and_invalidates_on_buffer_or_staged_change`）；启动 release `wubi-settings.exe` 并用 Win32 枚举主窗口子控件，确认新控件 ID 256–261 已创建（仅存在性检查，非视觉/真机验收）；`cargo test --workspace --offline -- --test-threads=1` exit 0，**685 passed, 0 failed, 1 ignored**（日志 `target/test-stage3.log`，忽略产物）；`cargo build --release -p wubi-tsf -p wubi-cli -p wubi-settings -p wubi-ai -p wubi-lexd --offline` exit 0；`scripts/smoke.ps1 -DllPath target/release/wubi_tsf.dll` 输出 `SMOKE TEST PASSED`（`AdviseKeyEventSink` 激活检查仍 `0x80070057` SKIP）；`git diff --check` exit 0。
+- 真机验收缺口：当前环境仅 1 个可见 screen（`\\.\DISPLAY1` primary 2048×1152；适配器含 OrayIddDriver/GameViewer 虚拟显示与 NVIDIA GeForce GTX 960），TSF 激活 smoke 为 SKIP，未能进行真实 100/125/150/200% DPI、多屏/负坐标/任务栏边缘、浅/深/系统主题、字体/字号/横竖排/展开/IPA 开关与多宿主（记事本/浏览器/编辑器/微信/游戏聊天）交互验收；阶段 3 路线图保持未勾选，需在真实交互桌面按计划记录环境、步骤、预期、实际、结论。
+
 ## 2. 已实现但仍需真机确认的部分
 
 ### P2 词典工具
@@ -148,7 +157,7 @@ SHA-256: 7d099385cbdd604ed64994c5a80aee54bd26f1d61f5cca20e7399dc26af91038
 | --- | --- | --- |
 | P1 | 未验收 | 大文件后台导入已有库级/CLI 进度与取消；没有真实 GUI/TSF 导入进度、CLI Ctrl+C 处理、真实 20 万词 GUI 压力；`.mldict` revision 未持久化；Rime/CC-CEDICT 未进入 `ImportJob`。 |
 | P2 | 未验收 | 缺真实 1000/1 万/5 万/20 万+ 词库、来源/版本/许可记录、音标英式/美式区分、难度分级、个人覆盖统计、质量抽检。CC-CEDICT 官方要求人工获取并确认署名/相同方式共享许可，不能用脚本自动抓取。 |
-| P3 | 部分 | “横排中文 + 选中详情条”布局已实现并有合成测试；五种模式中“传统独立末尾区域”未做，布局/字体控件与真实 DPI/主题截图未验收；真实 1000 词库前置未满足。 |
+| P3 | 部分 | “横排中文 + 选中详情条”布局已实现并有合成测试；阶段 3 字体/字号/主题/横竖布局/展开/IPA 开关已配置化并接入设置页，有离线合成测试；五种模式中“传统独立末尾区域”未做，真实 DPI 100–200%/多屏/主题/多宿主截图与交互未验收；真实 1000 词库前置未满足。 |
 | P4 | 部分 | 英文连续空格、句首/句号大写、专有名词、有意多空格、退格恢复、代码/URL/邮箱保护未统一；真实应用逐键对照和游戏聊天真机记录未完成。 |
 | P5 | 部分 | 三层启停/排序/冲突、错误引导、后台状态/操作、个人整层删除到 `.deleted.bak` 与 IME 子类已实现并有合成测试，未真机验收；逐词条编辑删除、真实对话框与中文冲突输入、20 万词典压力仍未完成。 |
 | P6 | 部分 | 复习列表/搜索/排序/收藏/手动掌握/单条删除、进程名排除和 TSF 排除已实现并有合成测试；真实对话框、真实桌面进程查询、TSF 输入与隐私验收未完成。 |

@@ -41,6 +41,7 @@ mod win {
         hold: Option<String>,
         skip_local: bool,
         skip_pipe: bool,
+        enforce: bool,
     }
 
     fn parse_args() -> Options {
@@ -54,6 +55,7 @@ mod win {
             hold: None,
             skip_local: false,
             skip_pipe: false,
+            enforce: false,
         };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -69,6 +71,7 @@ mod win {
                 "--hold" => options.hold = Some(args.next().expect("--hold local|service")),
                 "--skip-local" => options.skip_local = true,
                 "--skip-pipe" => options.skip_pipe = true,
+                "--enforce" => options.enforce = true,
                 other => panic!("unknown option: {other}"),
             }
         }
@@ -102,6 +105,16 @@ mod win {
             format_duration(p95),
             format_duration(max)
         );
+    }
+
+    fn enforce_p95(label: &str, samples: &[Duration], max_ms: f64, failures: &mut Vec<String>) {
+        let p95 = percentile(samples.to_vec(), 0.95);
+        if p95 > Duration::from_secs_f64(max_ms / 1000.0) {
+            failures.push(format!(
+                "{label}: p95 {} exceeds {max_ms:.1} ms",
+                format_duration(p95)
+            ));
+        }
     }
 
     fn load_local(options: &Options) -> (Arc<Lexicon>, Arc<Mix>, Arc<EnglishLexicon>) {
@@ -148,7 +161,7 @@ mod win {
         session
     }
 
-    fn local_bench(options: &Options) {
+    fn local_bench(options: &Options, failures: &mut Vec<String>) {
         let (lex, mix, _english) = load_local(options);
         let config = Config::default();
 
@@ -159,6 +172,8 @@ mod win {
 
         let mut first_key = Vec::with_capacity(options.iterations);
         let mut y_page = Vec::with_capacity(options.iterations);
+        let mut y_window = Vec::with_capacity(options.iterations);
+        let mut y_window_cached = Vec::with_capacity(options.iterations);
         let mut sequence_total = Vec::with_capacity(options.iterations);
         let mut sequence_key = Vec::with_capacity(options.iterations);
         let mut backspace = Vec::with_capacity(options.iterations);
@@ -167,6 +182,19 @@ mod win {
             let started = Instant::now();
             session.type_letter('y', &lex);
             first_key.push(started.elapsed());
+
+            let started = Instant::now();
+            let visible = session.display_candidates(VISIBLE_WINDOW as usize);
+            let hints: Vec<_> = visible.iter().map(|candidate| session.hint(candidate)).collect();
+            for offset in 0..visible.len() {
+                let _ = session.candidate_group_start(offset);
+            }
+            std::hint::black_box(&hints);
+            y_window.push(started.elapsed());
+            let started = Instant::now();
+            let hints: Vec<_> = visible.iter().map(|candidate| session.hint(candidate)).collect();
+            std::hint::black_box(&hints);
+            y_window_cached.push(started.elapsed());
 
             for _ in 0..4 {
                 let started = Instant::now();
@@ -195,10 +223,18 @@ mod win {
             }
         }
         report("local y first key", &first_key);
+        report("local y window refresh", &y_window);
+        report("local y window refresh cached", &y_window_cached);
         report("local y page next", &y_page);
         report("local shanghai sequence total", &sequence_total);
         report("local shanghai per key", &sequence_key);
         report("local shanghai backspace", &backspace);
+        enforce_p95("local y first key", &first_key, 35.0, failures);
+        enforce_p95("local y window refresh", &y_window, 2.0, failures);
+        enforce_p95("local y window refresh cached", &y_window_cached, 1.0, failures);
+        enforce_p95("local y page next", &y_page, 2.0, failures);
+        enforce_p95("local shanghai sequence total", &sequence_total, 55.0, failures);
+        enforce_p95("local shanghai backspace", &backspace, 40.0, failures);
 
         // Loading the association index is lazy in the service; measure it
         // separately rather than adding it to key-path timings.
@@ -251,9 +287,10 @@ mod win {
         started.elapsed()
     }
 
-    fn pipe_bench(options: &Options) {
+    fn pipe_bench(options: &Options, failures: &mut Vec<String>) {
         if client::hello(Duration::from_millis(200)).is_err() {
             println!("pipe: service unavailable; skipping");
+            failures.push("pipe: service unavailable".into());
             return;
         }
         let session = ((std::process::id() as u64) << 32) | 0xBE11;
@@ -272,6 +309,7 @@ mod win {
             ),
             Err(error) => {
                 println!("pipe: configure failed ({error}); skipping");
+                failures.push(format!("pipe: configure failed ({error})"));
                 return;
             }
         }
@@ -291,6 +329,51 @@ mod win {
             Err(error) => println!("pipe-associate: failed ({error})"),
         }
 
+        let batch_english: Vec<String> = [
+            "computer", "language", "input", "method", "service", "dictionary",
+            "learning", "bilingual", "keyboard", "window", "candidate", "pinyin",
+            "character", "system", "memory", "network", "program", "design",
+            "search", "query", "answer", "question", "example", "release",
+            "performance", "process", "session", "buffer", "screen", "display",
+            "translate", "glossary",
+        ]
+        .iter()
+        .map(|word| (*word).to_string())
+        .collect();
+        let batch_reverse: Vec<String> = [
+            "中国", "上海", "工作", "学习", "输入", "方法", "词典", "双语",
+            "键盘", "窗口", "候选", "拼音", "汉字", "系统", "内存", "网络",
+            "程序", "设计", "搜索", "查询", "回答", "问题", "例子", "发布",
+            "性能", "进程", "会话", "缓冲", "屏幕", "显示", "翻译", "词汇",
+        ]
+        .iter()
+        .map(|word| (*word).to_string())
+        .collect();
+        let started = Instant::now();
+        match client::batch(&batch_english, &batch_reverse, 4, Duration::from_secs(2)) {
+            Ok(result) => {
+                let english_info = result
+                    .english
+                    .iter()
+                    .filter(|info| info.ipa.is_some() || info.gloss.is_some())
+                    .count();
+                let reverse_hits: usize = result.reverse.iter().map(Vec::len).sum();
+                println!(
+                    "pipe-batch warmup: english={}/{} reverse_hits={} in {}",
+                    english_info,
+                    batch_english.len(),
+                    reverse_hits,
+                    format_duration(started.elapsed())
+                );
+            }
+            Err(error) => {
+                println!("pipe-batch warmup failed: {error}");
+                failures.push(format!("pipe-batch warmup failed: {error}"));
+                let _ = client::query_close(session, RECENT_WINDOW_US);
+                return;
+            }
+        }
+
         let mut y_key = Vec::with_capacity(options.iterations);
         let mut y_page = Vec::with_capacity(options.iterations);
         let mut sequence_key = Vec::with_capacity(options.iterations);
@@ -298,6 +381,7 @@ mod win {
         let mut backspace = Vec::with_capacity(options.iterations);
         let mut refresh_only = Vec::with_capacity(options.iterations);
         let mut probe_only = Vec::with_capacity(options.iterations);
+        let mut batch = Vec::with_capacity(options.iterations);
         for _ in 0..options.iterations {
             let mut key_time = Duration::ZERO;
             let started = Instant::now();
@@ -325,6 +409,16 @@ mod win {
             for buffer in ["shangha", "shangh", "shang", "shan", "sha", "sh", "s"] {
                 backspace.push(pipe_refresh(session, buffer, 0));
             }
+
+            let started = Instant::now();
+            let result = client::batch(&batch_english, &batch_reverse, 4, RECENT_WINDOW_US);
+            batch.push(started.elapsed());
+            if let Ok(result) = result {
+                std::hint::black_box(result);
+            } else {
+                failures.push("pipe batch query failed".into());
+                break;
+            }
         }
         report("pipe y first key (probe+refresh)", &y_key);
         report("pipe y probe only", &probe_only);
@@ -333,6 +427,14 @@ mod win {
         report("pipe shanghai sequence total", &sequence_total);
         report("pipe shanghai per key", &sequence_key);
         report("pipe shanghai backspace", &backspace);
+        report("pipe batch annotations", &batch);
+        enforce_p95("pipe y first key", &y_key, 35.0, failures);
+        enforce_p95("pipe y probe only", &probe_only, 5.0, failures);
+        enforce_p95("pipe y refresh only", &refresh_only, 35.0, failures);
+        enforce_p95("pipe y page next", &y_page, 5.0, failures);
+        enforce_p95("pipe shanghai sequence total", &sequence_total, 70.0, failures);
+        enforce_p95("pipe shanghai backspace", &backspace, 40.0, failures);
+        enforce_p95("pipe batch annotations", &batch, 5.0, failures);
         let _ = client::query_close(session, RECENT_WINDOW_US);
     }
 
@@ -380,11 +482,18 @@ mod win {
             hold(mode, &options);
             return;
         }
+        let mut failures = Vec::new();
         if !options.skip_local {
-            local_bench(&options);
+            local_bench(&options, &mut failures);
         }
         if !options.skip_pipe {
-            pipe_bench(&options);
+            pipe_bench(&options, &mut failures);
+        }
+        if options.enforce && !failures.is_empty() {
+            for failure in &failures {
+                eprintln!("benchmark threshold failed: {failure}");
+            }
+            std::process::exit(1);
         }
     }
 }

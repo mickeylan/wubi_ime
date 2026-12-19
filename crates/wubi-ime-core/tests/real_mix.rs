@@ -162,6 +162,25 @@ fn real_mixed_input() {
     let (s, _) = typed(off, &lex, &mix, "xiang");
     assert!(s.candidates().iter().any(|c| c.word == "想"));
 
+    // Top-N service query windows must match the full pool exactly.
+    for input in ["y", "sh"] {
+        let mut full = Session::new(Settings::default());
+        full.set_mix(Some(Arc::clone(&mix)));
+        full.query_build(&lex, input, false);
+        let mut partial = Session::new(Settings::default());
+        partial.set_mix(Some(Arc::clone(&mix)));
+        assert!(partial.query_build_window(&lex, input, false, 72));
+        assert_eq!(partial.query_total(), full.query_total(), "{input}");
+        assert_eq!(partial.query_has_wubi(), full.query_has_wubi(), "{input}");
+        assert_eq!(partial.query_top_pinyin(), full.query_top_pinyin(), "{input}");
+        let compare = 72.min(full.query_total());
+        assert_eq!(
+            partial.query_candidates(0, compare),
+            full.query_candidates(0, compare),
+            "{input}"
+        );
+    }
+
     // One keystroke must stay fast, even for the widest one-letter prefix.
     let mut slowest = Duration::ZERO;
     for letter in 'a'..='z' {

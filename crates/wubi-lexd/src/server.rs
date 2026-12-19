@@ -189,11 +189,21 @@ impl LexiconEngine {
     }
 }
 
+struct QueryCache {
+    key: (String, bool, u64, bool),
+    total: usize,
+    exact_count: usize,
+    exact_top: Option<String>,
+    has_wubi: bool,
+    top_pinyin: bool,
+    english_prefix: bool,
+}
+
 struct EngineSession {
     engine: Session,
     settings: QuerySettings,
     generation: u64,
-    cache: Option<(String, bool, u64, bool)>,
+    cache: Option<QueryCache>,
     last_used: Instant,
 }
 
@@ -392,32 +402,60 @@ impl Service {
         }
         let mix_available = mix.is_some();
         let key = (buffer.clone(), staged_nonempty, generation, mix_available);
-        if session.cache.as_ref() != Some(&key) {
-            session.engine.query_build(&lex, &buffer, staged_nonempty);
-            session.cache = Some(key);
+        if session.cache.as_ref().map(|cache| &cache.key) != Some(&key) {
+            session.engine.query_build_window(
+                &lex,
+                &buffer,
+                staged_nonempty,
+                MAX_QUERY_WINDOW * 2,
+            );
+            let total = session.engine.query_total();
+            let (exact_count, exact_top) = session.engine.query_exact(&lex, &buffer);
+            let probe = session.engine.query_probe_local(&buffer);
+            session.cache = Some(QueryCache {
+                key,
+                total,
+                exact_count,
+                exact_top,
+                has_wubi: session.engine.query_has_wubi(),
+                top_pinyin: session.engine.query_top_pinyin(),
+                english_prefix: probe.english_prefix,
+            });
         }
-        let total = session.engine.query_total();
+        let (total, exact_count, exact_top, has_wubi, top_pinyin, english_prefix) = {
+            let cache = session.cache.as_ref().expect("query cache filled");
+            (
+                cache.total,
+                cache.exact_count,
+                cache.exact_top.clone(),
+                cache.has_wubi,
+                cache.top_pinyin,
+                cache.english_prefix,
+            )
+        };
         let total_u32 = u32::try_from(total).unwrap_or(u32::MAX);
         let actual_start = (start as usize).min(total);
         let actual_start_u32 = u32::try_from(actual_start).unwrap_or(u32::MAX);
+        let end = actual_start.saturating_add(limit as usize);
+        if actual_start < total && session.engine.query_is_partial() && end > session.engine.query_window_len() {
+            session.engine.query_build(&lex, &buffer, staged_nonempty);
+        }
         let candidates = session
             .engine
             .query_candidates(actual_start, limit as usize)
             .into_iter()
             .map(wire_candidate)
             .collect();
-        let (exact_count, exact_top) = session.engine.query_exact(&lex, &buffer);
-        let probe = session.engine.query_probe_local(&buffer);
         Response::QueryPage(QueryPage {
             total: total_u32,
             start: actual_start_u32,
             candidates,
             exact_count: u32::try_from(exact_count).unwrap_or(u32::MAX),
             exact_top,
-            has_wubi: session.engine.query_has_wubi(),
-            top_pinyin: session.engine.query_top_pinyin(),
+            has_wubi,
+            top_pinyin,
             mix_available: session.settings.pinyin_mix && mix_available,
-            english_prefix: probe.english_prefix,
+            english_prefix,
             generation,
         })
     }
@@ -1085,6 +1123,93 @@ mod tests {
             limit: 8,
         });
         assert!(matches!(associations, Response::Associations(_)));
+    }
+
+    #[test]
+    fn query_cache_reuses_pages_and_invalidates_on_buffer_or_staged_change() {
+        let temp = TempPaths::new("cache", "a: [工, 式, 王, 土, 干, 五]\nab: [工]\n");
+        let service = Service::with_paths(temp.paths.clone());
+        assert_eq!(
+            service.handle(Request::QueryConfigure {
+                session: 12,
+                settings: query_settings(false),
+                english: None,
+                learning: String::new(),
+            }),
+            Response::QueryConfigured { generation: 1 }
+        );
+        let Response::QueryPage(first) = service.handle(Request::QueryRefresh {
+            session: 12,
+            buffer: "a".into(),
+            staged_nonempty: false,
+            start: 0,
+            limit: 2,
+        }) else {
+            panic!("expected first page");
+        };
+        assert_eq!(first.candidates.len(), 2);
+        let first_key = {
+            let queries = service.queries.lock().unwrap();
+            let cache = queries.get(&12).unwrap().cache.as_ref().unwrap();
+            assert_eq!(cache.key, ("a".to_string(), false, 1, false));
+            cache.key.clone()
+        };
+
+        // Paging and probing with the same buffer reuse the cached metadata.
+        assert!(matches!(
+            service.handle(Request::QueryRefresh {
+                session: 12,
+                buffer: "a".into(),
+                staged_nonempty: false,
+                start: 2,
+                limit: 2,
+            }),
+            Response::QueryPage(_)
+        ));
+        assert!(matches!(
+            service.handle(Request::QueryProbe {
+                session: 12,
+                buffer: "a".into(),
+            }),
+            Response::QueryProbed(_)
+        ));
+        {
+            let queries = service.queries.lock().unwrap();
+            let cache = queries.get(&12).unwrap().cache.as_ref().unwrap();
+            assert_eq!(cache.key, first_key);
+        }
+
+        // Staged text and a different buffer both invalidate the cache key.
+        assert!(matches!(
+            service.handle(Request::QueryRefresh {
+                session: 12,
+                buffer: "a".into(),
+                staged_nonempty: true,
+                start: 0,
+                limit: 2,
+            }),
+            Response::QueryPage(_)
+        ));
+        {
+            let queries = service.queries.lock().unwrap();
+            let cache = queries.get(&12).unwrap().cache.as_ref().unwrap();
+            assert_eq!(cache.key, ("a".to_string(), true, 1, false));
+        }
+        assert!(matches!(
+            service.handle(Request::QueryRefresh {
+                session: 12,
+                buffer: "ab".into(),
+                staged_nonempty: false,
+                start: 0,
+                limit: 2,
+            }),
+            Response::QueryPage(_)
+        ));
+        {
+            let queries = service.queries.lock().unwrap();
+            let cache = queries.get(&12).unwrap().cache.as_ref().unwrap();
+            assert_eq!(cache.key, ("ab".to_string(), false, 1, false));
+        }
     }
 
     #[test]

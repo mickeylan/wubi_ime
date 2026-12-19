@@ -90,8 +90,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use wubi_ai_proto::{ErrorCode, ManageAction, Purpose, Response, StatusSnapshot};
 use wubi_ime_core::config::{
     valid_global_hotkey, valid_hotkey, Config, AI_IDLE_SECONDS_VALUES, AI_MODEL_PATH,
-    DEFAULT_AI_MODEL, HOTKEY_ALT, HOTKEY_CTRL, HOTKEY_SHIFT, KEY, MAX_CANDIDATES_LIMIT,
-    MIN_CANDIDATES,
+    CANDIDATE_FONTS, CANDIDATE_FONT_SIZES, DEFAULT_AI_MODEL, HOTKEY_ALT, HOTKEY_CTRL,
+    HOTKEY_SHIFT, KEY, MAX_CANDIDATES_LIMIT, MIN_CANDIDATES, SETTINGS_THEME,
 };
 use wubi_ime_core::{CandidateOrder, EnterAction};
 use wubi_lex::mldict::{Coverage, Dictionary, MldictError};
@@ -157,6 +157,24 @@ const ID_LEARN_SELECTED: i32 = 250;
 const ID_LEARN_EXCLUDE: i32 = 251;
 const ID_LEARN_EXCLUDE_SAVE: i32 = 252;
 const ID_DICT_DELETE: i32 = 253;
+const ID_CAND_FONT: i32 = 256;
+const ID_CAND_FONT_SIZE: i32 = 257;
+const ID_CAND_THEME: i32 = 258;
+const ID_CAND_LAYOUT: i32 = 259;
+const ID_CAND_EXPAND: i32 = 260;
+const ID_CAND_IPA: i32 = 261;
+const CANDIDATE_FONT_SIZE_LABELS: [&str; 7] = [
+    "默认（跟随系统）",
+    "12",
+    "14",
+    "16",
+    "18",
+    "20",
+    "24",
+];
+const CANDIDATE_THEME_LABELS: [&str; 3] = ["跟随系统", "浅色", "深色"];
+const CANDIDATE_LAYOUT_LABELS: [&str; 2] = ["水平单行", "垂直列表"];
+const CANDIDATE_EXPAND_LABELS: [&str; 2] = ["自动换行（网格）", "单列列表"];
 const BI_LEARN_EXCLUDED_APPS: &str = "BiLearnExcludedApps";
 const LEARNING_SORTS: [&str; 3] = ["最近接触", "接触次数", "词条"];
 const LEARNING_SELECTED_EMPTY: &str =
@@ -251,7 +269,18 @@ const WM_DICT_OP_DONE: u32 = 0x8000 + 6;
 
 const CLASS_NAME: PCWSTR = w!("WubiReplicaSettings");
 const TITLE: &str = "牧龙五笔 设置";
-const THEME_VALUE: &str = "SettingsTheme";
+const THEME_VALUE: &str = SETTINGS_THEME;
+
+fn candidate_font_size_index(size: u32) -> usize {
+    CANDIDATE_FONT_SIZES
+        .iter()
+        .position(|&value| value == size)
+        .unwrap_or(0)
+}
+
+fn binary_index(value: u32) -> usize {
+    usize::from(value == 1)
+}
 
 const ID_DEFAULT_MODE: i32 = 101;
 const ID_INPUT_MODE: i32 = 102;
@@ -1372,6 +1401,16 @@ fn show_config(hwnd: HWND, config: &Config) {
         ID_CANDIDATES,
         (config.max_candidates - MIN_CANDIDATES) as usize,
     );
+    select(hwnd, ID_CAND_FONT, config.candidate_font as usize);
+    select(
+        hwnd,
+        ID_CAND_FONT_SIZE,
+        candidate_font_size_index(config.candidate_font_size),
+    );
+    select(hwnd, ID_CAND_THEME, config.candidate_theme.min(2) as usize);
+    select(hwnd, ID_CAND_LAYOUT, binary_index(config.candidate_layout));
+    select(hwnd, ID_CAND_EXPAND, binary_index(config.candidate_expand));
+    set_checked(hwnd, ID_CAND_IPA, config.candidate_show_ipa);
     set_checked(hwnd, ID_EMOJI, config.emoji_button);
     set_checked(hwnd, ID_BI_GLOSS, config.bi_gloss);
     select(hwnd, ID_BI_GLOSS_MODE, config.bi_gloss_mode.min(3) as usize);
@@ -2027,6 +2066,12 @@ fn build_at_scale(hwnd: HWND, scale: f32) -> i32 {
         .collect();
     let counts: Vec<&str> = counts.iter().map(String::as_str).collect();
     ui.combo(ID_CANDIDATES, "候选词数", &counts);
+    ui.combo(ID_CAND_FONT, "候选窗字体", &CANDIDATE_FONTS);
+    ui.combo(ID_CAND_FONT_SIZE, "候选窗字号", &CANDIDATE_FONT_SIZE_LABELS);
+    ui.combo(ID_CAND_THEME, "候选窗主题", &CANDIDATE_THEME_LABELS);
+    ui.combo(ID_CAND_LAYOUT, "候选窗布局", &CANDIDATE_LAYOUT_LABELS);
+    ui.combo(ID_CAND_EXPAND, "展开方式", &CANDIDATE_EXPAND_LABELS);
+    ui.check(ID_CAND_IPA, "在候选释义中显示 IPA 音标");
     ui.check(ID_EMOJI, "显示表情及符号面板按钮");
     ui.check(ID_BI_GLOSS, "显示候选词双语释义（默认关闭）");
     ui.combo(ID_BI_GLOSS_MODE, "释义显示模式", &BI_GLOSS_MODES);
@@ -3011,6 +3056,7 @@ fn update_native_controls(hwnd: HWND) {
         ID_PUNCT_KEY,
         ID_SHAPE_KEY,
         ID_EMOJI,
+        ID_CAND_IPA,
         ID_BI_GLOSS,
         ID_LEARN_ENABLE,
         ID_ASSOCIATION,
@@ -3031,6 +3077,8 @@ fn update_native_controls(hwnd: HWND) {
 fn cycle_theme(hwnd: HWND) {
     let next = current_mode().next();
     THEME_MODE.with(|mode| mode.set(next));
+    CONFIG.with(|config| config.borrow_mut().candidate_theme = next.setting());
+    select(hwnd, ID_CAND_THEME, next.setting() as usize);
     let _ = save_dword(THEME_VALUE, next.setting());
     update_theme_text(hwnd);
     apply_theme(hwnd);
@@ -5143,6 +5191,26 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
                 config.max_candidates =
                     (MIN_CANDIDATES + selection(hwnd, id) as u32).min(MAX_CANDIDATES_LIMIT);
             }
+            ID_CAND_FONT if picked => {
+                config.candidate_font =
+                    (selection(hwnd, id) as u32).min(CANDIDATE_FONTS.len() as u32 - 1);
+            }
+            ID_CAND_FONT_SIZE if picked => {
+                config.candidate_font_size = CANDIDATE_FONT_SIZES
+                    [selection(hwnd, id).min(CANDIDATE_FONT_SIZES.len() - 1)];
+            }
+            ID_CAND_THEME if picked => {
+                let mode = ThemeMode::from_setting(selection(hwnd, id) as u32);
+                config.candidate_theme = mode.setting();
+                THEME_MODE.with(|slot| slot.set(mode));
+            }
+            ID_CAND_LAYOUT if picked => {
+                config.candidate_layout = selection(hwnd, id).min(1) as u32;
+            }
+            ID_CAND_EXPAND if picked => {
+                config.candidate_expand = selection(hwnd, id).min(1) as u32;
+            }
+            ID_CAND_IPA if clicked => config.candidate_show_ipa = checked(hwnd, id),
             ID_EMOJI if clicked => config.emoji_button = checked(hwnd, id),
             ID_BI_GLOSS if clicked => config.bi_gloss = checked(hwnd, id),
             ID_BI_GLOSS_MODE if picked => {
@@ -5216,9 +5284,16 @@ fn on_command(hwnd: HWND, id: i32, code: u32) {
     });
     if let Some(config) = changed {
         if id == ID_RESTORE {
+            THEME_MODE.with(|slot| slot.set(ThemeMode::from_setting(config.candidate_theme)));
+            update_theme_text(hwnd);
+            apply_theme(hwnd);
             show_config(hwnd, &config);
             update_autosave_state(hwnd);
             show_bi_gloss(hwnd);
+        }
+        if id == ID_CAND_THEME {
+            update_theme_text(hwnd);
+            apply_theme(hwnd);
         }
         if id == ID_BI_GLOSS {
             update_bi_gloss_state(hwnd);
@@ -7619,6 +7694,101 @@ fn clearing_learning_and_restoring_defaults_leave_dictionary_files_untouched() {
     set_test_learning_path(None);
     close_test_window(hwnd, name, module);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn appearance_controls_configure_font_size_theme_layout_and_ipa() {
+    let name = w!("WubiSettingsAppearanceTest");
+    let (hwnd, module) = open_test_window(name, 720, 760);
+    select_section(hwnd, 2);
+    for id in [
+        ID_CAND_FONT,
+        ID_CAND_FONT_SIZE,
+        ID_CAND_THEME,
+        ID_CAND_LAYOUT,
+        ID_CAND_EXPAND,
+        ID_CAND_IPA,
+    ] {
+        let control = item(hwnd, id);
+        assert!(!control.is_invalid(), "missing control {id}");
+        assert_eq!(page_of(control).section, 2);
+        assert!(
+            page_tab_stops().contains(&control),
+            "control {id} must be keyboard reachable"
+        );
+    }
+    let original = CONFIG.with(|config| config.borrow().clone());
+    let original_mode = current_mode();
+    let defaults = Config::default();
+    CONFIG.with(|config| *config.borrow_mut() = defaults.clone());
+    show_config(hwnd, &defaults);
+    assert_eq!(selection(hwnd, ID_CAND_FONT), 0);
+    assert_eq!(selection(hwnd, ID_CAND_FONT_SIZE), 0);
+    assert_eq!(selection(hwnd, ID_CAND_THEME), 0);
+    assert_eq!(selection(hwnd, ID_CAND_LAYOUT), 0);
+    assert_eq!(selection(hwnd, ID_CAND_EXPAND), 0);
+    assert!(checked(hwnd, ID_CAND_IPA));
+
+    let notify = |id: i32, code: u32| unsafe {
+        SendMessageW(
+            viewport(hwnd),
+            WM_COMMAND,
+            Some(WPARAM(id as usize | ((code as usize) << 16))),
+            Some(LPARAM(item(hwnd, id).0 as isize)),
+        );
+    };
+    TEST_SAVES.with(|saves| saves.borrow_mut().clear());
+    select(hwnd, ID_CAND_FONT, 2);
+    notify(ID_CAND_FONT, CBN_SELCHANGE);
+    select(hwnd, ID_CAND_FONT_SIZE, 4);
+    notify(ID_CAND_FONT_SIZE, CBN_SELCHANGE);
+    select(hwnd, ID_CAND_THEME, 2);
+    notify(ID_CAND_THEME, CBN_SELCHANGE);
+    select(hwnd, ID_CAND_LAYOUT, 1);
+    notify(ID_CAND_LAYOUT, CBN_SELCHANGE);
+    select(hwnd, ID_CAND_EXPAND, 1);
+    notify(ID_CAND_EXPAND, CBN_SELCHANGE);
+    set_checked(hwnd, ID_CAND_IPA, false);
+    notify(ID_CAND_IPA, BN_CLICKED);
+
+    let changed = CONFIG.with(|config| config.borrow().clone());
+    assert_eq!(changed.candidate_font, 2);
+    assert_eq!(changed.candidate_font_size, 18);
+    assert_eq!(changed.candidate_theme, 2);
+    assert_eq!(changed.candidate_layout, 1);
+    assert_eq!(changed.candidate_expand, 1);
+    assert!(!changed.candidate_show_ipa);
+    assert_eq!(current_mode(), ThemeMode::Dark);
+    TEST_SAVES.with(|saves| {
+        let last = saves.borrow().last().cloned().expect("save");
+        assert_eq!(last, changed);
+    });
+
+    // Stored values come back into every control.
+    show_config(hwnd, &changed);
+    assert_eq!(selection(hwnd, ID_CAND_FONT), 2);
+    assert_eq!(selection(hwnd, ID_CAND_FONT_SIZE), 4);
+    assert_eq!(selection(hwnd, ID_CAND_THEME), 2);
+    assert_eq!(selection(hwnd, ID_CAND_LAYOUT), 1);
+    assert_eq!(selection(hwnd, ID_CAND_EXPAND), 1);
+    assert!(!checked(hwnd, ID_CAND_IPA));
+
+    let mut restored = changed;
+    restore_defaults(hwnd, &mut restored);
+    assert_eq!(restored, defaults);
+    show_config(hwnd, &restored);
+    assert_eq!(selection(hwnd, ID_CAND_FONT), 0);
+    assert_eq!(selection(hwnd, ID_CAND_FONT_SIZE), 0);
+    assert_eq!(selection(hwnd, ID_CAND_THEME), 0);
+    assert_eq!(selection(hwnd, ID_CAND_LAYOUT), 0);
+    assert_eq!(selection(hwnd, ID_CAND_EXPAND), 0);
+    assert!(checked(hwnd, ID_CAND_IPA));
+
+    THEME_MODE.with(|slot| slot.set(original_mode));
+    CONFIG.with(|config| *config.borrow_mut() = original.clone());
+    show_config(hwnd, &original);
+    apply_theme(hwnd);
+    close_test_window(hwnd, name, module);
 }
 
 fn main() {

@@ -4,7 +4,8 @@ param(
     [string]$Table = "",
     [string]$Pinyin = "",
     [string]$WubiLexdProcess = "wubi-lexd",
-    [switch]$NoBuild
+    [switch]$NoBuild,
+    [switch]$NoEnforce
 )
 
 $ErrorActionPreference = "Stop"
@@ -23,7 +24,9 @@ try {
     if ($Pinyin) { $CommonArgs += @("--pinyin", $Pinyin) }
 
     Write-Output "=== release benchmark (iterations=$Iterations) ==="
-    $ArgsList = @("--iterations", "$Iterations") + $CommonArgs
+    $ArgsList = @("--iterations", "$Iterations")
+    if (-not $NoEnforce) { $ArgsList += "--enforce" }
+    $ArgsList += $CommonArgs
     & $Bench @ArgsList
     if ($LASTEXITCODE -ne 0) { throw "benchmark failed with exit $LASTEXITCODE" }
 

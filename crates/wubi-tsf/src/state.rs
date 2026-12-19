@@ -81,6 +81,9 @@ pub struct State {
     pub bi_gloss_mouse: bool,
     /// How much of the first sense each annotation shows; concise by default.
     pub bi_gloss_style: GlossStyle,
+    /// Include IPA in candidate annotations, independently of the glossary
+    /// switch (default on, preserving the existing display).
+    pub candidate_show_ipa: bool,
     /// Count successfully committed words in the local P6 learning record.
     /// Off by default; nothing is enqueued while it is off.
     pub bi_learn_enable: bool,
@@ -170,6 +173,7 @@ impl State {
             bi_gloss_ctrl: false,
             bi_gloss_mouse: false,
             bi_gloss_style: GlossStyle::Concise,
+            candidate_show_ipa: true,
             bi_learn_enable: false,
             bi_learn_path: None,
             bi_learn_excluded: String::new(),
