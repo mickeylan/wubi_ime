@@ -25,6 +25,9 @@ swiftc -O \
 if [ -f "$ROOT/data/wubi.yaml" ]; then
     cp "$ROOT/data/wubi.yaml" "$APP/Contents/Resources/wubi.yaml"
 fi
+if [ -f "$ROOT/assets/wubi-roots.jpg" ]; then
+    cp "$ROOT/assets/wubi-roots.jpg" "$APP/Contents/Resources/wubi-roots.jpg"
+fi
 
 if command -v codesign >/dev/null 2>&1; then
     codesign --force --deep --sign - "$APP"

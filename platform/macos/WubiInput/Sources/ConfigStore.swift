@@ -14,7 +14,7 @@ enum ConfigStore {
         "MaxCandidates": 5,
         "Wubi Auto-finalize Enable": 1,
         "WubiEnterKeyAction": 2,
-        "PinyinMixEnable": 0,
+        "PinyinMixEnable": 1,
         "WubiAutoFinalizeForMixEnable": 1,
         "Enable Wubi Intelligent Punctuation Adjustment": 1,
         "EnableFullHalfWidthSwitchKey": 0,

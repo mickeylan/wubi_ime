@@ -8,6 +8,9 @@ enum ConfigEngine {
     static func setup() {
         if engine == nil, let lexicon = LexiconStore.load() {
             engine = wubi_engine_new_with_lexicon(lexicon)
+            if let engine = engine {
+                _ = wubi_engine_set_mix(engine, LexiconStore.mixHandle)
+            }
         }
         apply()
     }
@@ -127,6 +130,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         menu.addItem(enterItem)
 
         menu.addItem(.separator())
+        addSimpleItem("设置…", action: #selector(openSettings))
+        addSimpleItem("五笔字型字根表", action: #selector(openRoots))
+        menu.addItem(.separator())
         addSimpleItem("重新加载码表", action: #selector(reloadLexicon))
         addSimpleItem("打开码表文件夹", action: #selector(openSupportFolder))
         addSimpleItem("退出", action: #selector(quit))
@@ -193,6 +199,14 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         ConfigStore.set("WubiEnterKeyAction", UInt32(sender.tag))
         ConfigEngine.apply()
         rebuildMenu()
+    }
+
+    @objc private func openSettings() {
+        SettingsWindowController.shared.show()
+    }
+
+    @objc private func openRoots() {
+        RootsWindowController.shared.show()
     }
 
     @objc private func reloadLexicon() {

@@ -15,8 +15,8 @@ use std::ptr;
 use std::sync::Arc;
 use wubi_ime_core::config::Config;
 use wubi_ime_core::punct::{full_shape, has_full_width, Punctuator};
-use wubi_ime_core::{Outcome, Session};
-use wubi_lex::Lexicon;
+use wubi_ime_core::{Mix, Outcome, Session};
+use wubi_lex::{Lexicon, PinyinLexicon, ReverseIndex};
 
 pub const WUBI_OUTCOME_CONSUMED: u32 = 1;
 pub const WUBI_OUTCOME_CANCELLED: u32 = 2;
@@ -28,6 +28,7 @@ pub struct WubiEngine {
     config: Config,
     config_values: HashMap<String, u32>,
     pending_commit: Option<String>,
+    mix: Option<Arc<Mix>>,
     chinese: bool,
     full_width_punct: bool,
     full_shape: bool,
@@ -38,6 +39,11 @@ pub struct WubiEngine {
 /// A loaded code table shared between engines/controllers.
 pub struct WubiLexicon {
     lexicon: Arc<Lexicon>,
+}
+
+/// Pinyin word list plus the Wubi reverse index used for mixed input.
+pub struct WubiMix {
+    mix: Arc<Mix>,
 }
 
 fn write_error(error: *mut c_char, error_len: usize, message: &str) {
@@ -101,6 +107,7 @@ impl WubiEngine {
             config,
             config_values,
             pending_commit: None,
+            mix: None,
             chinese,
             full_width_punct: true,
             full_shape: false,
@@ -113,6 +120,15 @@ impl WubiEngine {
         let values = &self.config_values;
         self.config = Config::from_values(|k| values.get(k).copied());
         self.session.set_settings(self.config.settings());
+        self.apply_mix();
+    }
+
+    fn apply_mix(&mut self) {
+        if self.config.pinyin_mix {
+            self.session.set_mix(self.mix.clone());
+        } else {
+            self.session.set_mix(None);
+        }
     }
 
     fn reset_digit_tracking(&mut self) {
@@ -266,6 +282,127 @@ pub unsafe extern "C" fn wubi_lexicon_free(lexicon: *mut WubiLexicon) {
     if !lexicon.is_null() {
         drop(Box::from_raw(lexicon));
     }
+}
+
+fn parse_pinyin_text(text: &str) -> PinyinLexicon {
+    let mut owned: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (key, word) = match line.split_once('\t') {
+            Some((key, word)) => (key.trim(), word.trim()),
+            None => {
+                let mut fields = line.split_whitespace();
+                match (fields.next(), fields.next()) {
+                    (Some(key), Some(word)) => (key, word),
+                    _ => continue,
+                }
+            }
+        };
+        if key.is_empty() || word.is_empty() {
+            continue;
+        }
+        owned.push((key.to_string(), word.to_string()));
+    }
+    let pairs: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(key, word)| (key.as_str(), word.as_str()))
+        .collect();
+    PinyinLexicon::from_words(&pairs)
+}
+
+/// Load the pinyin word list for mixed input. Accepts the Microsoft
+/// `ChsPinyin.lex` (`IMED`) image or a UTF-8 text table with one
+/// `pinyin<TAB>word` (or whitespace separated) pair per line.
+///
+/// # Safety
+/// `lexicon` must be live; `pinyin_path` a NUL-terminated string;
+/// `error` at least `error_len` writable bytes (or null).
+#[no_mangle]
+pub unsafe extern "C" fn wubi_mix_load(
+    lexicon: *const WubiLexicon,
+    pinyin_path: *const c_char,
+    error: *mut c_char,
+    error_len: usize,
+) -> *mut WubiMix {
+    let Some(lexicon) = lexicon.as_ref() else {
+        write_error(error, error_len, "lexicon is null");
+        return ptr::null_mut();
+    };
+    if pinyin_path.is_null() {
+        write_error(error, error_len, "pinyin path is null");
+        return ptr::null_mut();
+    }
+    let path = match CStr::from_ptr(pinyin_path).to_str() {
+        Ok(path) => path,
+        Err(_) => {
+            write_error(error, error_len, "pinyin path is not valid UTF-8");
+            return ptr::null_mut();
+        }
+    };
+    let raw = match std::fs::read(path) {
+        Ok(raw) => raw,
+        Err(err) => {
+            write_error(error, error_len, &format!("{path}: {err}"));
+            return ptr::null_mut();
+        }
+    };
+    let pinyin = if raw.starts_with(b"IMED") {
+        match PinyinLexicon::from_bytes(&raw) {
+            Ok(pinyin) => pinyin,
+            Err(err) => {
+                write_error(error, error_len, &format!("{path}: {err}"));
+                return ptr::null_mut();
+            }
+        }
+    } else {
+        match String::from_utf8(raw) {
+            Ok(text) => parse_pinyin_text(&text),
+            Err(_) => {
+                write_error(error, error_len, &format!("{path}: not UTF-8 text"));
+                return ptr::null_mut();
+            }
+        }
+    };
+    let codes = ReverseIndex::new(&lexicon.lexicon);
+    Box::into_raw(Box::new(WubiMix {
+        mix: Arc::new(Mix { pinyin, codes }),
+    }))
+}
+
+/// Number of pinyin words in the loaded word list.
+///
+/// # Safety
+/// `mix` must be a live pointer from `wubi_mix_load`.
+#[no_mangle]
+pub unsafe extern "C" fn wubi_mix_word_count(mix: *const WubiMix) -> usize {
+    mix.as_ref().map_or(0, |mix| mix.mix.pinyin.len())
+}
+
+/// # Safety
+/// `mix` must come from `wubi_mix_load` and not have been freed.
+#[no_mangle]
+pub unsafe extern "C" fn wubi_mix_free(mix: *mut WubiMix) {
+    if !mix.is_null() {
+        drop(Box::from_raw(mix));
+    }
+}
+
+/// Attach (or clear, when null) the pinyin word list used by mixed input.
+/// The list only takes effect while the `PinyinMixEnable` option is on.
+///
+/// # Safety
+/// `engine` must be live; `mix` null or a live pointer from `wubi_mix_load`.
+#[no_mangle]
+pub unsafe extern "C" fn wubi_engine_set_mix(engine: *mut WubiEngine, mix: *const WubiMix) -> bool {
+    let Some(engine) = engine.as_mut() else {
+        return false;
+    };
+    engine.mix = mix.as_ref().map(|mix| Arc::clone(&mix.mix));
+    engine.apply_mix();
+    true
 }
 
 /// Create an engine using an already loaded code table. The engine keeps the

@@ -28,6 +28,7 @@ final class WubiInputController: IMKInputController {
         if let lexicon = LexiconStore.load() {
             engine = wubi_engine_new_with_lexicon(lexicon)
             if let engine = engine {
+                _ = wubi_engine_set_mix(engine, LexiconStore.mixHandle)
                 ConfigStore.apply(to: engine)
             }
         }
@@ -46,10 +47,9 @@ final class WubiInputController: IMKInputController {
             center.addObserver(
                 forName: LexiconStore.changedNotification, object: nil, queue: .main
             ) { [weak self] _ in
-                guard let self = self, let engine = self.engine,
-                    let lexicon = LexiconStore.load()
-                else { return }
-                _ = wubi_engine_replace_lexicon(engine, lexicon)
+                guard let self = self, let engine = self.engine else { return }
+                _ = LexiconStore.load()
+                LexiconStore.attach(to: engine)
             })
     }
 

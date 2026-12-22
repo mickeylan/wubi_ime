@@ -11,6 +11,7 @@ extern "C" {
 
 typedef struct WubiEngine WubiEngine;
 typedef struct WubiLexicon WubiLexicon;
+typedef struct WubiMix WubiMix;
 
 enum {
     WUBI_OUTCOME_CONSUMED = 1,
@@ -21,9 +22,14 @@ enum {
 WubiLexicon *wubi_lexicon_load(const char *yaml_path, char *error, size_t error_len);
 void wubi_lexicon_free(WubiLexicon *lexicon);
 
+WubiMix *wubi_mix_load(const WubiLexicon *lexicon, const char *pinyin_path, char *error, size_t error_len);
+size_t wubi_mix_word_count(const WubiMix *mix);
+void wubi_mix_free(WubiMix *mix);
+
 WubiEngine *wubi_engine_new(const char *yaml_path, char *error, size_t error_len);
 WubiEngine *wubi_engine_new_with_lexicon(const WubiLexicon *lexicon);
 bool wubi_engine_replace_lexicon(WubiEngine *engine, const WubiLexicon *lexicon);
+bool wubi_engine_set_mix(WubiEngine *engine, const WubiMix *mix);
 void wubi_engine_free(WubiEngine *engine);
 
 uint32_t wubi_engine_config_value(WubiEngine *engine, const char *key);

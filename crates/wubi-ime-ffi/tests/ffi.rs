@@ -120,3 +120,61 @@ fn config_values_apply_to_the_session() {
     }
     let _ = std::fs::remove_file(yaml);
 }
+
+#[test]
+fn pinyin_mix_lists_pinyin_candidates_and_hints() {
+    let yaml = temp_yaml();
+    let pinyin = std::env::temp_dir().join(format!(
+        "wubi_ffi_pinyin_{}_{}.tsv",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::write(&pinyin, "# comment\ngongzuo\t工作\nzg\t中国\n").unwrap();
+    let yaml_c = CString::new(yaml.as_str()).unwrap();
+    let pinyin_c = CString::new(pinyin.to_string_lossy().as_ref()).unwrap();
+    let mut error = [0 as std::ffi::c_char; 256];
+    unsafe {
+        let lexicon = wubi_lexicon_load(yaml_c.as_ptr(), error.as_mut_ptr(), error.len());
+        assert!(!lexicon.is_null());
+        let mix = wubi_mix_load(lexicon, pinyin_c.as_ptr(), error.as_mut_ptr(), error.len());
+        assert!(!mix.is_null());
+        assert_eq!(wubi_mix_word_count(mix), 2);
+        let engine = wubi_engine_new_with_lexicon(lexicon);
+        assert!(wubi_engine_set_mix(engine, mix));
+
+        // Default (PinyinMixEnable = 1) recalls the pinyin word.
+        for ch in "gongzuo".chars() {
+            wubi_engine_handle_char(engine, ch as u32);
+        }
+        assert!(wubi_engine_is_composing(engine));
+        let count = wubi_engine_candidate_count(engine);
+        assert!(count > 0);
+        let mut found = false;
+        for index in 0..count {
+            if take_string(wubi_engine_candidate_word(engine, index)).as_deref() == Some("工作") {
+                found = true;
+                assert_eq!(
+                    take_string(wubi_engine_candidate_hint(engine, index)).as_deref(),
+                    Some("aawt")
+                );
+            }
+        }
+        assert!(found, "pinyin candidate 工作 missing");
+        wubi_engine_escape(engine);
+
+        // Turning the option off removes pinyin candidates.
+        let key = CString::new("PinyinMixEnable").unwrap();
+        assert!(wubi_engine_config_set(engine, key.as_ptr(), 0));
+        wubi_engine_handle_char(engine, 'z' as u32);
+        assert_eq!(wubi_engine_candidate_count(engine), 0);
+
+        wubi_engine_free(engine);
+        wubi_mix_free(mix);
+        wubi_lexicon_free(lexicon);
+    }
+    let _ = std::fs::remove_file(yaml);
+    let _ = std::fs::remove_file(pinyin);
+}
