@@ -179,6 +179,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "wubi-ime-ffi"
+version = "0.1.0"
+dependencies = [
+ "wubi-ime-core",
+ "wubi-lex",
+]
+
+[[package]]
 name = "wubi-lex"
 version = "0.1.0"
 

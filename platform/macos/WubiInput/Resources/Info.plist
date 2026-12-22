@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>zh_CN</string>
+	<key>CFBundleDisplayName</key>
+	<string>五笔输入法</string>
+	<key>CFBundleExecutable</key>
+	<string>WubiInput</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.mulong.inputmethod.WubiInput</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>WubiInput</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>10.15</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>InputMethodConnectionName</key>
+	<string>com.mulong.inputmethod.WubiInput_Connection</string>
+	<key>InputMethodServerControllerClass</key>
+	<string>WubiInputController</string>
+	<key>ComponentInputModeDict</key>
+	<dict>
+		<key>tsInputModeListKey</key>
+		<dict>
+			<key>com.mulong.inputmethod.WubiInput.Wubi</key>
+			<dict>
+				<key>tsInputModeDefaultStateKey</key>
+				<true/>
+				<key>TISIntlName</key>
+				<string>五笔</string>
+				<key>tsInputModePrimaryInScriptKey</key>
+				<true/>
+			</dict>
+		</dict>
+		<key>tsVisibleInputModeOrderedArrayKey</key>
+		<array>
+			<string>com.mulong.inputmethod.WubiInput.Wubi</string>
+		</array>
+	</dict>
+</dict>
+</plist>

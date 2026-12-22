@@ -19,8 +19,9 @@
 //! available for reload. Disabling a layer also retains its path, so enabling
 //! it again restores the mapping without restarting the host.
 //!
-//! On non-Windows hosts the same API is backed by a bounded in-memory read so
-//! the module still builds and tests there; `is_memory_mapped` reports false.
+//! On macOS/Unix hosts the same API uses `mmap(PROT_READ, MAP_PRIVATE)`.
+//! On other hosts it falls back to a bounded in-memory read and
+//! `is_memory_mapped` reports false.
 
 use std::path::{Path, PathBuf};
 
@@ -662,7 +663,97 @@ mod mapped_file {
     unsafe impl Sync for MappedFile {}
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+mod mapped_file {
+    use std::ffi::c_void;
+    use std::fs::File;
+    use std::io;
+    use std::os::unix::io::AsRawFd;
+    use std::path::Path;
+
+    use crate::mldict::{MldictError, HEADER_SIZE, MAX_FILE_BYTES};
+
+    const PROT_READ: i32 = 0x1;
+    const MAP_PRIVATE: i32 = 0x2;
+
+    extern "C" {
+        fn mmap(
+            address: *mut c_void,
+            length: usize,
+            protection: i32,
+            flags: i32,
+            fd: i32,
+            offset: i64,
+        ) -> *mut c_void;
+        fn munmap(address: *mut c_void, length: usize) -> i32;
+    }
+
+    pub(crate) struct MappedFile {
+        _file: File,
+        view: *mut c_void,
+        len: usize,
+    }
+
+    impl MappedFile {
+        pub(crate) fn open(path: &Path) -> Result<Self, MldictError> {
+            let file = File::open(path)?;
+            let size = file.metadata()?.len();
+            if size < HEADER_SIZE as u64 {
+                return Err(MldictError::Truncated { what: "header" });
+            }
+            if size > MAX_FILE_BYTES {
+                return Err(MldictError::TooLarge {
+                    what: "file",
+                    size,
+                    limit: MAX_FILE_BYTES,
+                });
+            }
+            let len = usize::try_from(size).map_err(|_| MldictError::TooLarge {
+                what: "file",
+                size,
+                limit: MAX_FILE_BYTES,
+            })?;
+            // SAFETY: a read-only private mapping of an open regular file; the
+            // length is validated above and the fd stays open in `Self`.
+            let view = unsafe {
+                mmap(std::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, file.as_raw_fd(), 0)
+            };
+            if view == usize::MAX as *mut c_void || view.is_null() {
+                return Err(MldictError::Io(io::Error::last_os_error()));
+            }
+            Ok(Self {
+                _file: file,
+                view,
+                len,
+            })
+        }
+
+        pub(crate) fn bytes(&self) -> &[u8] {
+            // SAFETY: the view is valid for `len` bytes until Drop unmaps it.
+            unsafe { std::slice::from_raw_parts(self.view as *const u8, self.len) }
+        }
+
+        pub(crate) fn is_memory_mapped(&self) -> bool {
+            true
+        }
+    }
+
+    impl Drop for MappedFile {
+        fn drop(&mut self) {
+            // SAFETY: `view` came from `mmap` with `self.len` and is unmapped once.
+            unsafe {
+                munmap(self.view, self.len);
+            }
+            self.view = std::ptr::null_mut();
+        }
+    }
+
+    // The view is immutable and the owner keeps it alive while shared.
+    unsafe impl Send for MappedFile {}
+    unsafe impl Sync for MappedFile {}
+}
+
+#[cfg(not(any(windows, unix)))]
 mod mapped_file {
     use std::path::Path;
 
@@ -751,8 +842,8 @@ mod tests {
         assert_eq!(dictionary.sense_count(), 2);
         assert_eq!(
             dictionary.is_memory_mapped(),
-            cfg!(windows),
-            "Windows must use a real mapping"
+            cfg!(any(windows, unix)),
+            "Windows and Unix must use a real mapping"
         );
         assert_ne!(dictionary.body_hash(), 0);
         assert_eq!(dictionary.query_exact("词典").unwrap().unwrap().senses[0].en, "dictionary");
