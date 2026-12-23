@@ -11,11 +11,22 @@ final class ControllerRegistry {
 final class WubiInputController: IMKInputController {
     static let stateChangedNotification = Notification.Name("WubiInputStateChanged")
 
+    private enum PopupMode {
+        case candidates
+        case association
+    }
+
     private var engine: OpaquePointer?
     private var candidates: IMKCandidates?
     private var currentItems: [NSAttributedString] = []
-    private var currentWords: [String] = []
+    /// Maps each displayed item to its engine candidate/association offset.
+    /// Separators, the page indicator and the association title are nil.
+    private var itemOffsets: [Int?] = []
+    private var popupMode: PopupMode?
     private var observerTokens: [NSObjectProtocol] = []
+    /// Set when a lexicon swap arrived during a composition and must be
+    /// retried once the composition ends.
+    private var pendingLexiconAttach = false
 
     // Quick Shift tap tracking.
     private var shiftDown = false
@@ -26,10 +37,12 @@ final class WubiInputController: IMKInputController {
     override init!(server: IMKServer!, delegate: Any!, client inputClient: Any!) {
         super.init(server: server, delegate: delegate, client: inputClient)
         if let lexicon = LexiconStore.load() {
-            engine = wubi_engine_new_with_lexicon(lexicon)
-            if let engine = engine {
-                _ = wubi_engine_set_mix(engine, LexiconStore.mixHandle)
-                ConfigStore.apply(to: engine)
+            if let created = wubi_engine_new_with_lexicon(lexicon) {
+                engine = created
+                _ = wubi_engine_set_mix(created, LexiconStore.mixHandle)
+                ConfigStore.apply(to: created)
+                LearningStore.load(into: created)
+                AssociationStoreData.configure(created)
             }
         }
         let center = NotificationCenter.default
@@ -48,8 +61,11 @@ final class WubiInputController: IMKInputController {
                 forName: LexiconStore.changedNotification, object: nil, queue: .main
             ) { [weak self] _ in
                 guard let self = self, let engine = self.engine else { return }
-                _ = LexiconStore.load()
-                LexiconStore.attach(to: engine)
+                self.pendingLexiconAttach = true
+                self.attachPendingLexicon(engine)
+                if let client = self.client() {
+                    self.refresh(client)
+                }
             })
     }
 
@@ -59,6 +75,16 @@ final class WubiInputController: IMKInputController {
         }
         if let engine = engine {
             wubi_engine_free(engine)
+        }
+    }
+
+    /// Swaps in a pending code-table/user-table snapshot once no composition
+    /// is active; `wubi_engine_replace_lexicon` refuses mid-composition.
+    private func attachPendingLexicon(_ engine: OpaquePointer) {
+        guard pendingLexiconAttach else { return }
+        if wubi_engine_is_composing(engine) { return }
+        if LexiconStore.attach(to: engine) {
+            pendingLexiconAttach = false
         }
     }
 
@@ -130,6 +156,8 @@ final class WubiInputController: IMKInputController {
         guard let engine = engine, let client = sender as? IMKTextInput else {
             return false
         }
+        LexiconStore.poll()
+        attachPendingLexicon(engine)
         if event.keyCode != 56 && event.keyCode != 60 {
             shiftChord = true
         }
@@ -155,23 +183,25 @@ final class WubiInputController: IMKInputController {
         }
 
         let composing = wubi_engine_is_composing(engine)
+        let inline = wubi_engine_is_inline_ascii(engine)
+        let associating = wubi_engine_has_association(engine)
         var consumed = false
 
         switch event.keyCode {
         case 51:  // Delete / Backspace
-            if composing || wubi_engine_is_inline_ascii(engine) {
-                _ = wubi_engine_backspace(engine)
-                consumed = true
+            if composing || inline || associating {
+                let outcome = wubi_engine_backspace(engine)
+                consumed = (outcome & UInt32(WUBI_OUTCOME_CONSUMED)) != 0
             }
         case 36, 76:  // Return / keypad Enter
-            if composing || wubi_engine_is_inline_ascii(engine) {
+            if composing || inline {
                 _ = wubi_engine_enter(engine)
                 consumed = true
             }
         case 53:  // Escape
-            if composing {
-                _ = wubi_engine_escape(engine)
-                consumed = true
+            if composing || associating {
+                let outcome = wubi_engine_escape(engine)
+                consumed = (outcome & UInt32(WUBI_OUTCOME_CONSUMED)) != 0
             }
         case 49:  // Space
             let shapeKeyOn =
@@ -186,28 +216,40 @@ final class WubiInputController: IMKInputController {
                 _ = wubi_engine_space(engine)
                 consumed = true
             } else if wubi_engine_is_chinese(engine) {
-                // Full-width shape commits an ideographic space; otherwise the
-                // application inserts the ASCII space.
+                // Association space closes the list; full-width shape commits
+                // an ideographic space; otherwise the application inserts it.
                 let outcome = wubi_engine_handle_char(engine, 0x20)
                 consumed = (outcome & UInt32(WUBI_OUTCOME_CONSUMED)) != 0
             }
         case 116:  // Page Up
-            if composing {
+            if associating && !composing {
+                _ = wubi_engine_association_page(engine, -1)
+                consumed = true
+            } else if composing {
                 _ = wubi_engine_page(engine, -1)
                 consumed = true
             }
         case 121:  // Page Down
-            if composing {
+            if associating && !composing {
+                _ = wubi_engine_association_page(engine, 1)
+                consumed = true
+            } else if composing {
                 _ = wubi_engine_page(engine, 1)
                 consumed = true
             }
         case 123, 126:  // Left / Up
-            if composing {
+            if associating && !composing {
+                _ = wubi_engine_association_move(engine, -1)
+                consumed = true
+            } else if composing {
                 _ = wubi_engine_move_selection(engine, -1)
                 consumed = true
             }
         case 125, 124:  // Down / Right
-            if composing {
+            if associating && !composing {
+                _ = wubi_engine_association_move(engine, 1)
+                consumed = true
+            } else if composing {
                 _ = wubi_engine_move_selection(engine, 1)
                 consumed = true
             }
@@ -225,7 +267,7 @@ final class WubiInputController: IMKInputController {
                     // Shift+letter still types a Wubi code; Caps Lock outside a
                     // composition is uppercase English and passes through.
                     let capsLock = event.modifierFlags.contains(.capsLock)
-                    if !(capsLock && !composing && !wubi_engine_is_inline_ascii(engine)) {
+                    if !(capsLock && !composing && !inline) {
                         value = UInt32(byte + 32)
                     }
                 }
@@ -235,6 +277,13 @@ final class WubiInputController: IMKInputController {
         }
 
         guard consumed else {
+            if associating {
+                // The key closed the association list but belongs to the
+                // application (e.g. Backspace or an unhandled digit).
+                _ = wubi_engine_close_association(engine)
+                refresh(client)
+                announceState()
+            }
             return false
         }
         finishKey(client)
@@ -275,7 +324,10 @@ final class WubiInputController: IMKInputController {
         }
         if let commit = takeString(wubi_engine_take_commit(engine)) {
             commitText(commit, to: client)
+            LearningStore.save(from: engine)
+            EnglishStore.saveLearning(engine)
         }
+        attachPendingLexicon(engine)
         refresh(client)
         announceState()
     }
@@ -299,9 +351,11 @@ final class WubiInputController: IMKInputController {
                 "",
                 selectionRange: NSRange(location: 0, length: 0),
                 replacementRange: NSRange(location: NSNotFound, length: 0))
-            currentItems = []
-            currentWords = []
-            candidates?.hide()
+            if wubi_engine_has_association(engine) {
+                showAssociationWindow(engine)
+            } else {
+                hideCandidates()
+            }
             return
         }
 
@@ -318,47 +372,109 @@ final class WubiInputController: IMKInputController {
 
         let count = wubi_engine_candidate_count(engine)
         if count == 0 {
-            currentItems = []
-            currentWords = []
-            candidates?.hide()
+            hideCandidates()
             return
         }
         var items: [NSAttributedString] = []
-        var words: [String] = []
-        items.reserveCapacity(count)
-        words.reserveCapacity(count)
+        var offsets: [Int?] = []
+        items.reserveCapacity(count + 5)
+        offsets.reserveCapacity(count + 5)
         let wordAttributes: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 16)
         ]
         let hintAttributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 11),
+            .foregroundColor: NSColor.secondaryLabelColor,
+        ]
+        let separatorAttributes: [NSAttributedString.Key: Any] = [
+            .foregroundColor: NSColor.tertiaryLabelColor,
+        ]
+        let controlAttributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 14),
             .foregroundColor: NSColor.secondaryLabelColor,
         ]
         for index in 0..<count {
-            let item = NSMutableAttributedString()
+            if wubi_engine_candidate_group_start(engine, index) {
+                items.append(NSAttributedString(string: "│", attributes: separatorAttributes))
+                offsets.append(nil)
+            }
             let word = takeString(wubi_engine_candidate_word(engine, index)) ?? ""
-            words.append(word)
+            let item = NSMutableAttributedString()
+            item.append(NSAttributedString(string: "\(index + 1). ", attributes: hintAttributes))
             item.append(NSAttributedString(string: word, attributes: wordAttributes))
             if let hint = takeString(wubi_engine_candidate_hint(engine, index)), !hint.isEmpty {
-                item.append(NSAttributedString(string: " \(hint)", attributes: hintAttributes))
+                item.append(NSAttributedString(string: " (\(hint))", attributes: hintAttributes))
             }
             items.append(item)
+            offsets.append(index)
+        }
+        if wubi_engine_has_multiple_pages(engine) {
+            let page = wubi_engine_page_index(engine) + 1
+            let pages = wubi_engine_page_count(engine)
+            items.append(NSAttributedString(string: "◀", attributes: controlAttributes))
+            offsets.append(nil)
+            items.append(NSAttributedString(string: "\(page)/\(pages)", attributes: hintAttributes))
+            offsets.append(nil)
+            items.append(NSAttributedString(string: "▶", attributes: controlAttributes))
+            offsets.append(nil)
         }
         currentItems = items
-        currentWords = words
+        itemOffsets = offsets
+        popupMode = .candidates
+        presentWindow(engine, selected: Int(wubi_engine_selected(engine)))
+    }
+
+    private func showAssociationWindow(_ engine: OpaquePointer) {
+        let count = wubi_engine_association_count(engine)
+        guard count > 0 else {
+            hideCandidates()
+            return
+        }
+        let wordAttributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 16)
+        ]
+        let labelAttributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11),
+            .foregroundColor: NSColor.secondaryLabelColor,
+        ]
+        var items: [NSAttributedString] = []
+        var offsets: [Int?] = []
+        items.append(NSAttributedString(string: "联想", attributes: labelAttributes))
+        offsets.append(nil)
+        for index in 0..<count {
+            let word = takeString(wubi_engine_association_word(engine, index)) ?? ""
+            items.append(
+                NSAttributedString(
+                    string: "\(index + 1). \(word)", attributes: wordAttributes))
+            offsets.append(index)
+        }
+        currentItems = items
+        itemOffsets = offsets
+        popupMode = .association
+        presentWindow(engine, selected: Int(wubi_engine_association_selected(engine)))
+    }
+
+    private func presentWindow(_ engine: OpaquePointer, selected: Int) {
         guard let window = candidateWindow() else {
             return
         }
-        window.setCandidateData(items)
+        window.setCandidateData(currentItems)
         window.update()
         if !window.isVisible() {
             window.show(IMKCandidatesLocationHint(kIMKLocateCandidatesBelowHint))
         }
-        let selected = wubi_engine_selected(engine)
-        if selected < items.count {
-            let identifier = window.candidateStringIdentifier(items[selected])
+        if let displayIndex = itemOffsets.firstIndex(where: { $0 == selected }),
+            displayIndex < currentItems.count
+        {
+            let identifier = window.candidateStringIdentifier(currentItems[displayIndex])
             window.selectCandidate(identifier)
         }
+    }
+
+    private func hideCandidates() {
+        currentItems = []
+        itemOffsets = []
+        popupMode = nil
+        candidates?.hide()
     }
 
     // MARK: - Status bar actions
@@ -406,27 +522,60 @@ final class WubiInputController: IMKInputController {
         guard let engine = engine, let client = client() else {
             return
         }
-        guard let text = candidateString?.string,
-            let index = currentItems.firstIndex(where: { $0.string == text })
+        guard let text = candidateString?.string else {
+            return
+        }
+        if text == "◀" || text == "▶" {
+            let direction: Int32 = text == "◀" ? -1 : 1
+            switch popupMode {
+            case .candidates:
+                _ = wubi_engine_page(engine, direction)
+            case .association:
+                _ = wubi_engine_association_page(engine, direction)
+            case nil:
+                return
+            }
+            finishKey(client)
+            return
+        }
+        // Labels and separators never reach here; map the displayed item back
+        // to its engine offset so duplicate words still pick the right slot.
+        guard let displayIndex = currentItems.firstIndex(where: { $0.string == text }),
+            displayIndex < itemOffsets.count,
+            let offset = itemOffsets[displayIndex]
         else {
             return
         }
-        _ = wubi_engine_select_candidate(engine, index)
+        switch popupMode {
+        case .candidates:
+            _ = wubi_engine_select_candidate(engine, offset)
+        case .association:
+            _ = wubi_engine_association_select(engine, offset)
+        case nil:
+            return
+        }
         finishKey(client)
-        announceState()
     }
 
     override func commitComposition(_ sender: Any!) {
         guard let engine = engine else {
             return
         }
-        _ = wubi_engine_composition_terminated(engine)
         if let client = sender as? IMKTextInput {
-            if let text = takeString(wubi_engine_take_commit(engine)) {
+            _ = wubi_engine_close_association(engine)
+            if let text = takeString(wubi_engine_commit(engine)) {
                 commitText(text, to: client)
+                LearningStore.save(from: engine)
+                EnglishStore.saveLearning(engine)
             }
+            if let pending = takeString(wubi_engine_take_commit(engine)) {
+                commitText(pending, to: client)
+            }
+            attachPendingLexicon(engine)
             refresh(client)
             announceState()
+        } else {
+            _ = wubi_engine_composition_terminated(engine)
         }
     }
 
@@ -434,6 +583,8 @@ final class WubiInputController: IMKInputController {
         ControllerRegistry.active = self
         super.activateServer(sender)
         if let client = sender as? IMKTextInput, let engine = engine {
+            LexiconStore.poll()
+            attachPendingLexicon(engine)
             ConfigStore.apply(to: engine)
             refresh(client)
         }
@@ -446,6 +597,9 @@ final class WubiInputController: IMKInputController {
             return
         }
         _ = wubi_engine_escape(engine)
+        _ = wubi_engine_close_association(engine)
+        LearningStore.save(from: engine)
+        EnglishStore.saveLearning(engine)
         shiftDown = false
         shiftChord = false
         shiftDownAt = nil

@@ -8,19 +8,54 @@
 //! the digit-punctuation rule. Character events go through
 //! `wubi_engine_handle_char`, which mirrors the TSF `process_key` punctuation
 //! and full-shape path.
+//!
+//! Beyond the key loop the FFI exposes the core modules that are shared with
+//! the Windows layer: pinyin learning persistence, the user-table overlay,
+//! post-commit associations, English arbitration and the optional pinyin
+//! word list used for mixed input.
 
 use std::collections::HashMap;
 use std::ffi::{c_char, CStr, CString};
+use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use wubi_ime_core::config::Config;
 use wubi_ime_core::punct::{full_shape, has_full_width, Punctuator};
-use wubi_ime_core::{Mix, Outcome, Session};
-use wubi_lex::{Lexicon, PinyinLexicon, ReverseIndex};
+use wubi_ime_core::{Learning, Mix, Outcome, Session};
+use wubi_lex::user_table_store::{AssociationStore, UserTableCache, UserTableStore};
+use wubi_lex::{AssociationIndex, Lexicon, PinyinLexicon, ReverseIndex};
 
 pub const WUBI_OUTCOME_CONSUMED: u32 = 1;
 pub const WUBI_OUTCOME_CANCELLED: u32 = 2;
 pub const WUBI_OUTCOME_CHANGED: u32 = 4;
+
+/// How often the user-table file is polled when a host asks for changes.
+const USER_TABLE_POLL: Duration = Duration::from_secs(1);
+
+struct UserTableState {
+    cache: UserTableCache,
+    store: UserTableStore,
+    last_poll: Instant,
+}
+
+/// A loaded code table shared between engines/controllers.
+pub struct WubiLexicon {
+    lexicon: Arc<Lexicon>,
+    /// System YAML snapshot the user table overlay is applied to.
+    base: Arc<Lexicon>,
+    user_table: Option<UserTableState>,
+    /// Shared post-commit association index built once per lexicon snapshot.
+    association: Arc<Mutex<Option<Arc<AssociationIndex>>>>,
+    association_started: Arc<AtomicBool>,
+}
+
+/// Pinyin word list plus the Wubi reverse index used for mixed input.
+pub struct WubiMix {
+    mix: Arc<Mix>,
+    pinyin_path: PathBuf,
+}
 
 pub struct WubiEngine {
     session: Session,
@@ -34,16 +69,17 @@ pub struct WubiEngine {
     full_shape: bool,
     punctuator: Punctuator,
     last_char_was_digit: bool,
-}
-
-/// A loaded code table shared between engines/controllers.
-pub struct WubiLexicon {
-    lexicon: Arc<Lexicon>,
-}
-
-/// Pinyin word list plus the Wubi reverse index used for mixed input.
-pub struct WubiMix {
-    mix: Arc<Mix>,
+    association_slot: Arc<Mutex<Option<Arc<AssociationIndex>>>>,
+    association_started: Arc<AtomicBool>,
+    association_items: Vec<String>,
+    association_selected: usize,
+    association_page: usize,
+    association_committing: bool,
+    association_prefix: Option<String>,
+    association_context: String,
+    association_store: Option<AssociationStore>,
+    english_personal_path: Option<PathBuf>,
+    english_personal: Vec<String>,
 }
 
 fn write_error(error: *mut c_char, error_len: usize, message: &str) {
@@ -64,25 +100,6 @@ fn to_c_string(value: &str) -> *mut c_char {
     }
 }
 
-fn flags(outcome: Outcome, pending: &mut Option<String>) -> u32 {
-    if let Some(commit) = outcome.commit {
-        if !commit.is_empty() {
-            *pending = Some(commit);
-        }
-    }
-    let mut bits = 0;
-    if outcome.consumed {
-        bits |= WUBI_OUTCOME_CONSUMED;
-    }
-    if outcome.cancelled {
-        bits |= WUBI_OUTCOME_CANCELLED;
-    }
-    if outcome.changed {
-        bits |= WUBI_OUTCOME_CHANGED;
-    }
-    bits
-}
-
 fn commit_outcome(text: String) -> Outcome {
     if text.is_empty() {
         Outcome::default()
@@ -96,14 +113,89 @@ fn commit_outcome(text: String) -> Outcome {
     }
 }
 
+fn is_chinese_word(text: &str) -> bool {
+    !text.is_empty()
+        && text.chars().all(|c| {
+            matches!(c,
+                '\u{3007}' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}'
+                | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{2fa1f}' | '\u{30000}'..='\u{3347f}')
+        })
+}
+
+fn valid_english_word(word: &str) -> bool {
+    !word.is_empty()
+        && word.len() <= 64
+        && word.is_ascii()
+        && word.bytes().all(|b| b.is_ascii_alphabetic() || b == b'\'' || b == b'-')
+        && word.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+fn read_english_words(path: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .map(str::trim)
+        .filter(|line| valid_english_word(line))
+        .map(str::to_string)
+        .collect()
+}
+
+fn parse_pinyin_text(text: &str) -> PinyinLexicon {
+    let mut owned: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (key, word) = match line.split_once('\t') {
+            Some((key, word)) => (key.trim(), word.trim()),
+            None => {
+                let mut fields = line.split_whitespace();
+                match (fields.next(), fields.next()) {
+                    (Some(key), Some(word)) => (key, word),
+                    _ => continue,
+                }
+            }
+        };
+        if key.is_empty() || word.is_empty() {
+            continue;
+        }
+        owned.push((key.to_string(), word.to_string()));
+    }
+    let pairs: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(key, word)| (key.as_str(), word.as_str()))
+        .collect();
+    PinyinLexicon::from_words(&pairs)
+}
+
+fn load_pinyin(path: &str) -> Result<PinyinLexicon, String> {
+    let raw = std::fs::read(path).map_err(|err| format!("{path}: {err}"))?;
+    if raw.starts_with(b"IMED") {
+        PinyinLexicon::from_bytes(&raw).map_err(|err| format!("{path}: {err}"))
+    } else {
+        let text = String::from_utf8(raw).map_err(|_| format!("{path}: not UTF-8 text"))?;
+        Ok(parse_pinyin_text(&text))
+    }
+}
+
+impl WubiLexicon {
+    /// Drop a cached association index when the effective lexicon changed.
+    fn reset_association(&mut self) {
+        self.association = Arc::new(Mutex::new(None));
+        self.association_started = Arc::new(AtomicBool::new(false));
+    }
+}
+
 impl WubiEngine {
-    fn build(lexicon: Arc<Lexicon>, config_values: HashMap<String, u32>) -> Self {
+    fn build(lexicon: &WubiLexicon, config_values: HashMap<String, u32>) -> Self {
         let config = Config::from_values(|k| config_values.get(k).copied());
         let session = Session::new(config.settings());
         let chinese = !config.default_english;
-        WubiEngine {
+        let mut engine = WubiEngine {
             session,
-            lexicon,
+            lexicon: Arc::clone(&lexicon.lexicon),
             config,
             config_values,
             pending_commit: None,
@@ -113,7 +205,20 @@ impl WubiEngine {
             full_shape: false,
             punctuator: Punctuator::new(),
             last_char_was_digit: false,
-        }
+            association_slot: Arc::clone(&lexicon.association),
+            association_started: Arc::clone(&lexicon.association_started),
+            association_items: Vec::new(),
+            association_selected: 0,
+            association_page: 0,
+            association_committing: false,
+            association_prefix: None,
+            association_context: String::new(),
+            association_store: None,
+            english_personal_path: None,
+            english_personal: Vec::new(),
+        };
+        engine.ensure_association_index();
+        engine
     }
 
     fn rebuild_config(&mut self) {
@@ -121,6 +226,19 @@ impl WubiEngine {
         self.config = Config::from_values(|k| values.get(k).copied());
         self.session.set_settings(self.config.settings());
         self.apply_mix();
+        if !self.config.association {
+            self.reset_association();
+        }
+        self.ensure_association_index();
+        self.refresh_after_settings();
+    }
+
+    /// `Session::set_settings` keeps the existing pool; lookup/ranking options
+    /// only take effect on the active composition after a refresh.
+    fn refresh_after_settings(&mut self) {
+        if self.session.is_composing() && !self.session.is_inline_ascii() {
+            self.session.refresh(&self.lexicon);
+        }
     }
 
     fn apply_mix(&mut self) {
@@ -135,7 +253,187 @@ impl WubiEngine {
         self.last_char_was_digit = false;
     }
 
+    fn reset_association(&mut self) {
+        self.clear_association();
+        self.association_committing = false;
+        self.association_prefix = None;
+        self.association_context.clear();
+    }
+
+    fn clear_association(&mut self) {
+        self.association_items.clear();
+        self.association_selected = 0;
+        self.association_page = 0;
+    }
+
+    fn association_size(&self) -> usize {
+        self.config.association_size.max(1) as usize
+    }
+
+    fn association_page_len(&self) -> usize {
+        let start = self.association_page * self.association_size();
+        self.association_items
+            .len()
+            .saturating_sub(start)
+            .min(self.association_size())
+    }
+
+    fn association_index(&self) -> Option<Arc<AssociationIndex>> {
+        self.association_slot
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Build the association index once per lexicon snapshot in a worker
+    /// thread so a commit never waits for the full table scan.
+    fn ensure_association_index(&mut self) {
+        if !self.config.association || self.association_started.load(Ordering::Acquire) {
+            return;
+        }
+        if self.association_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let slot = Arc::clone(&self.association_slot);
+        let lexicon = Arc::clone(&self.lexicon);
+        let _ = std::thread::Builder::new()
+            .name("wubi-association".into())
+            .spawn(move || {
+                let index = AssociationIndex::new(&lexicon, None);
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(Arc::new(index));
+                }
+            });
+    }
+
+    fn association_commit_success(&mut self, word: &str) {
+        self.ensure_association_index();
+        let from_association = std::mem::take(&mut self.association_committing);
+        if !self.config.association || !is_chinese_word(word) {
+            self.reset_association();
+            return;
+        }
+        if self.config.association_learn {
+            if let (Some(previous), Some(store)) = (
+                self.association_prefix.as_deref(),
+                self.association_store.as_ref(),
+            ) {
+                let _ = store.record(previous, word);
+            }
+        }
+        self.association_prefix = Some(word.to_string());
+        if !from_association || self.association_context.len() > 128 {
+            self.association_context.clear();
+        }
+        self.association_context.push_str(word);
+        if (from_association && !self.config.association_chain)
+            || (!self.config.association_single && self.association_context.chars().count() == 1)
+        {
+            self.clear_association();
+            return;
+        }
+        let limit = self.association_size() * 10;
+        let mut items: Vec<String> = Vec::new();
+        if self.config.association_learn {
+            if let Some(store) = self.association_store.as_ref() {
+                if let Ok(found) = store.suggest(word, limit) {
+                    items = found;
+                }
+            }
+        }
+        if let Some(index) = self.association_index() {
+            let context = self.association_context.clone();
+            let mut prefixes = vec![context.as_str(), word];
+            if prefixes[0] == prefixes[1] {
+                prefixes.pop();
+            }
+            for prefix in prefixes {
+                for suffix in index.suggest(prefix, self.config.association_single, limit) {
+                    if items.len() >= limit {
+                        break;
+                    }
+                    if !items.iter().any(|item| item.as_str() == suffix) {
+                        items.push(suffix.to_string());
+                    }
+                }
+            }
+        }
+        self.association_items = items;
+        self.association_selected = 0;
+        self.association_page = 0;
+    }
+
+    fn association_move(&mut self, delta: i32) -> bool {
+        if self.association_items.is_empty() {
+            return false;
+        }
+        let len = self.association_items.len() as i64;
+        let next = (self.association_selected as i64 + delta as i64).rem_euclid(len) as usize;
+        let changed = next != self.association_selected;
+        self.association_selected = next;
+        self.association_page = self.association_selected / self.association_size();
+        changed
+    }
+
+    fn association_page_move(&mut self, direction: i32) -> bool {
+        if self.association_items.is_empty() {
+            return false;
+        }
+        let size = self.association_size();
+        let pages = self.association_items.len().div_ceil(size) as i32;
+        let next = (self.association_page as i32 + direction).rem_euclid(pages.max(1)) as usize;
+        let changed = next != self.association_page;
+        self.association_page = next;
+        self.association_selected = (next * size).min(self.association_items.len() - 1);
+        changed
+    }
+
+    fn association_select(&mut self, offset: usize) -> Option<Outcome> {
+        let size = self.association_size();
+        if offset >= size {
+            return None;
+        }
+        let index = self.association_page * size + offset;
+        let text = self.association_items.get(index)?.clone();
+        self.association_committing = true;
+        self.clear_association();
+        Some(commit_outcome(text))
+    }
+
+    /// Record a pending commit and update the post-commit association state,
+    /// mirroring the Windows TSF commit handler.
+    fn record_outcome(&mut self, outcome: Outcome) -> u32 {
+        if let Some(commit) = outcome.commit.as_ref().filter(|text| !text.is_empty()) {
+            let text = commit.clone();
+            self.pending_commit = Some(text.clone());
+            if self.chinese {
+                if is_chinese_word(&text) {
+                    self.association_commit_success(&text);
+                } else {
+                    self.reset_association();
+                }
+                if self.session.is_composing() {
+                    self.clear_association();
+                }
+            } else {
+                self.reset_association();
+            }
+        }
+        let mut bits = 0;
+        if outcome.consumed {
+            bits |= WUBI_OUTCOME_CONSUMED;
+        }
+        if outcome.cancelled {
+            bits |= WUBI_OUTCOME_CANCELLED;
+        }
+        if outcome.changed {
+            bits |= WUBI_OUTCOME_CHANGED;
+        }
+        bits
+    }
+
     fn toggle_mode(&mut self) -> Outcome {
+        self.reset_association();
         self.chinese = !self.chinese;
         if !self.chinese {
             if let Some(raw) = self.session.take_raw() {
@@ -157,6 +455,30 @@ impl WubiEngine {
         self.last_char_was_digit = false;
         if !self.chinese {
             return Outcome::default();
+        }
+        if !self.association_items.is_empty() {
+            if ch.is_ascii_digit() {
+                let digit = (ch as u32) - ('0' as u32);
+                let size = self.association_size();
+                if digit >= 1 && (digit as usize) <= size {
+                    if let Some(outcome) = self.association_select(digit as usize - 1) {
+                        return outcome;
+                    }
+                }
+                self.reset_association();
+            } else if ch == ' ' {
+                self.reset_association();
+                return Outcome {
+                    consumed: true,
+                    commit: None,
+                    cancelled: false,
+                    changed: true,
+                };
+            } else if ch.is_ascii_alphabetic() {
+                self.clear_association();
+            } else {
+                self.reset_association();
+            }
         }
         if self.session.is_inline_ascii() {
             if ch.is_ascii_alphanumeric() || ch.is_ascii_punctuation() || ch == ' ' {
@@ -265,14 +587,107 @@ pub unsafe extern "C" fn wubi_lexicon_load(
         }
     };
     match Lexicon::open_yaml(path) {
-        Ok(lexicon) => Box::into_raw(Box::new(WubiLexicon {
-            lexicon: Arc::new(lexicon),
-        })),
+        Ok(lexicon) => {
+            let lexicon = Arc::new(lexicon);
+            Box::into_raw(Box::new(WubiLexicon {
+                base: Arc::clone(&lexicon),
+                lexicon,
+                user_table: None,
+                association: Arc::new(Mutex::new(None)),
+                association_started: Arc::new(AtomicBool::new(false)),
+            }))
+        }
         Err(err) => {
             write_error(error, error_len, &format!("{path}: {err}"));
             ptr::null_mut()
         }
     }
+}
+
+/// Attach the per-user overlay file to a loaded code table and apply it now.
+/// Returns false (with a message in `error`) when the file exists but cannot be
+/// parsed; the current snapshot stays active and polling keeps watching it.
+///
+/// # Safety
+/// `lexicon` must be live; `path` a NUL-terminated string; `error` at least
+/// `error_len` writable bytes (or null).
+#[no_mangle]
+pub unsafe extern "C" fn wubi_lexicon_set_user_table(
+    lexicon: *mut WubiLexicon,
+    path: *const c_char,
+    error: *mut c_char,
+    error_len: usize,
+) -> bool {
+    let Some(lexicon) = lexicon.as_mut() else {
+        return false;
+    };
+    if path.is_null() {
+        write_error(error, error_len, "user table path is null");
+        return false;
+    }
+    let Ok(path) = CStr::from_ptr(path).to_str() else {
+        write_error(error, error_len, "user table path is not valid UTF-8");
+        return false;
+    };
+    let store = UserTableStore::new(path);
+    let mut cache = UserTableCache::new(Arc::clone(&lexicon.base));
+    match cache.refresh(&store) {
+        Ok(_) => {
+            let current = cache.lexicon();
+            lexicon.lexicon = current;
+            lexicon.user_table = Some(UserTableState {
+                cache,
+                store,
+                last_poll: Instant::now(),
+            });
+            lexicon.reset_association();
+            true
+        }
+        Err(err) => {
+            write_error(error, error_len, &format!("{path}: {err}"));
+            lexicon.user_table = Some(UserTableState {
+                cache,
+                store,
+                last_poll: Instant::now(),
+            });
+            false
+        }
+    }
+}
+
+/// Poll the user-table file at most once per second (or now when `force`).
+/// Returns true when the effective lexicon snapshot changed; the caller must
+/// then rebuild mixed-input data and swap both into live engines.
+///
+/// # Safety
+/// `lexicon` must be live.
+#[no_mangle]
+pub unsafe extern "C" fn wubi_lexicon_poll_user_table(
+    lexicon: *mut WubiLexicon,
+    force: bool,
+) -> bool {
+    let Some(lexicon) = lexicon.as_mut() else {
+        return false;
+    };
+    let changed = {
+        let Some(state) = lexicon.user_table.as_mut() else {
+            return false;
+        };
+        if !force && state.last_poll.elapsed() < USER_TABLE_POLL {
+            return false;
+        }
+        state.last_poll = Instant::now();
+        matches!(state.cache.refresh(&state.store), Ok(true))
+    };
+    if !changed {
+        return false;
+    }
+    let current = lexicon.user_table.as_ref().map(|state| state.cache.lexicon());
+    if let Some(current) = current {
+        lexicon.lexicon = current;
+    }
+    lexicon.reset_association();
+    true
 }
 
 /// # Safety
@@ -282,35 +697,6 @@ pub unsafe extern "C" fn wubi_lexicon_free(lexicon: *mut WubiLexicon) {
     if !lexicon.is_null() {
         drop(Box::from_raw(lexicon));
     }
-}
-
-fn parse_pinyin_text(text: &str) -> PinyinLexicon {
-    let mut owned: Vec<(String, String)> = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let (key, word) = match line.split_once('\t') {
-            Some((key, word)) => (key.trim(), word.trim()),
-            None => {
-                let mut fields = line.split_whitespace();
-                match (fields.next(), fields.next()) {
-                    (Some(key), Some(word)) => (key, word),
-                    _ => continue,
-                }
-            }
-        };
-        if key.is_empty() || word.is_empty() {
-            continue;
-        }
-        owned.push((key.to_string(), word.to_string()));
-    }
-    let pairs: Vec<(&str, &str)> = owned
-        .iter()
-        .map(|(key, word)| (key.as_str(), word.as_str()))
-        .collect();
-    PinyinLexicon::from_words(&pairs)
 }
 
 /// Load the pinyin word list for mixed input. Accepts the Microsoft
@@ -342,34 +728,42 @@ pub unsafe extern "C" fn wubi_mix_load(
             return ptr::null_mut();
         }
     };
-    let raw = match std::fs::read(path) {
-        Ok(raw) => raw,
-        Err(err) => {
-            write_error(error, error_len, &format!("{path}: {err}"));
+    let pinyin = match load_pinyin(path) {
+        Ok(pinyin) => pinyin,
+        Err(message) => {
+            write_error(error, error_len, &message);
             return ptr::null_mut();
-        }
-    };
-    let pinyin = if raw.starts_with(b"IMED") {
-        match PinyinLexicon::from_bytes(&raw) {
-            Ok(pinyin) => pinyin,
-            Err(err) => {
-                write_error(error, error_len, &format!("{path}: {err}"));
-                return ptr::null_mut();
-            }
-        }
-    } else {
-        match String::from_utf8(raw) {
-            Ok(text) => parse_pinyin_text(&text),
-            Err(_) => {
-                write_error(error, error_len, &format!("{path}: not UTF-8 text"));
-                return ptr::null_mut();
-            }
         }
     };
     let codes = ReverseIndex::new(&lexicon.lexicon);
     Box::into_raw(Box::new(WubiMix {
         mix: Arc::new(Mix { pinyin, codes }),
+        pinyin_path: PathBuf::from(path),
     }))
+}
+
+/// Rebuild the reverse (word -> Wubi code) index after the lexicon snapshot
+/// changed, keeping the already loaded pinyin word list.
+///
+/// # Safety
+/// `mix` must be live; `lexicon` must be live.
+#[no_mangle]
+pub unsafe extern "C" fn wubi_mix_rebuild(
+    mix: *mut WubiMix,
+    lexicon: *const WubiLexicon,
+) -> bool {
+    let (Some(mix), Some(lexicon)) = (mix.as_mut(), lexicon.as_ref()) else {
+        return false;
+    };
+    let Some(path) = mix.pinyin_path.to_str() else {
+        return false;
+    };
+    let Ok(pinyin) = load_pinyin(path) else {
+        return false;
+    };
+    let codes = ReverseIndex::new(&lexicon.lexicon);
+    mix.mix = Arc::new(Mix { pinyin, codes });
+    true
 }
 
 /// Number of pinyin words in the loaded word list.
@@ -417,10 +811,7 @@ pub unsafe extern "C" fn wubi_engine_new_with_lexicon(
     let Some(lexicon) = lexicon.as_ref() else {
         return ptr::null_mut();
     };
-    Box::into_raw(Box::new(WubiEngine::build(
-        Arc::clone(&lexicon.lexicon),
-        HashMap::new(),
-    )))
+    Box::into_raw(Box::new(WubiEngine::build(lexicon, HashMap::new())))
 }
 
 /// Swaps in a newly loaded code table when no composition is active.
@@ -439,6 +830,10 @@ pub unsafe extern "C" fn wubi_engine_replace_lexicon(
         return false;
     }
     engine.lexicon = Arc::clone(&lexicon.lexicon);
+    engine.association_slot = Arc::clone(&lexicon.association);
+    engine.association_started = Arc::clone(&lexicon.association_started);
+    engine.reset_association();
+    engine.ensure_association_index();
     true
 }
 
@@ -526,6 +921,174 @@ pub unsafe extern "C" fn wubi_engine_config_set(
     true
 }
 
+/// Merge saved pinyin learning counts from `path` into the engine. Missing
+/// files are ignored. Returns true when a file was read.
+///
+/// # Safety
+/// `engine` must be live; `path` a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn wubi_engine_learning_load(
+    engine: *mut WubiEngine,
+    path: *const c_char,
+) -> bool {
+    let Some(engine) = engine.as_mut() else {
+        return false;
+    };
+    if path.is_null() {
+        return false;
+    }
+    let Ok(path) = CStr::from_ptr(path).to_str() else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let saved = Learning::parse(&text);
+    engine.session.learning_mut().merge(&saved);
+    true
+}
+
+/// Save dirty pinyin learning counts to `path`, merging whatever is already
+/// stored there so concurrent sessions do not lose each other's commits.
+///
+/// # Safety
+/// `engine` must be live; `path` a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn wubi_engine_learning_save(
+    engine: *mut WubiEngine,
+    path: *const c_char,
+) -> bool {
+    let Some(engine) = engine.as_mut() else {
+        return false;
+    };
+    if !engine.session.learning_mut().take_dirty() {
+        return true;
+    }
+    if path.is_null() {
+        return false;
+    }
+    let Ok(path) = CStr::from_ptr(path).to_str() else {
+        return false;
+    };
+    if let Ok(text) = std::fs::read_to_string(path) {
+        let saved = Learning::parse(&text);
+        engine.session.learning_mut().merge(&saved);
+    }
+    let path = PathBuf::from(path);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    let result = std::fs::write(&tmp, engine.session.learning().to_text())
+        .and_then(|()| std::fs::rename(&tmp, &path));
+    match result {
+        Ok(()) => true,
+        Err(_) => {
+            let _ = std::fs::remove_file(&tmp);
+            false
+        }
+    }
+}
+
+/// Opt the session into English arbitration using the current config and the
+/// personal word list at `personal_path` (one English word per line, optional;
+/// the path is remembered for `wubi_engine_save_english_learning`).
+///
+/// # Safety
+/// `engine` must be live; `personal_path` null or a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn wubi_engine_configure_english(
+    engine: *mut WubiEngine,
+    personal_path: *const c_char,
+) -> bool {
+    let Some(engine) = engine.as_mut() else {
+        return false;
+    };
+    let path = if personal_path.is_null() {
+        None
+    } else {
+        CStr::from_ptr(personal_path)
+            .to_str()
+            .ok()
+            .map(PathBuf::from)
+    };
+    let words = path
+        .as_deref()
+        .map(read_english_words)
+        .unwrap_or_default();
+    engine.english_personal_path = path;
+    engine.english_personal = words.clone();
+    engine.session.configure_english(&engine.config, &words);
+    engine.refresh_after_settings();
+    true
+}
+
+/// Persist a word the user explicitly selected from the English candidate
+/// list. Returns true when a word was added to the personal list.
+///
+/// # Safety
+/// `engine` must be live.
+#[no_mangle]
+pub unsafe extern "C" fn wubi_engine_save_english_learning(engine: *mut WubiEngine) -> bool {
+    let Some(engine) = engine.as_mut() else {
+        return false;
+    };
+    let Some(word) = engine.session.take_english_learning() else {
+        return false;
+    };
+    if !valid_english_word(&word) {
+        return false;
+    }
+    let Some(path) = engine.english_personal_path.clone() else {
+        return false;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut words = read_english_words(&path);
+    let mut changed = false;
+    if !words.iter().any(|existing| existing.eq_ignore_ascii_case(&word)) {
+        words.push(word);
+        changed = true;
+        let text: String = words.iter().map(|word| format!("{word}\n")).collect();
+        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+        let result = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+    }
+    if changed {
+        engine.english_personal = words.clone();
+        engine.session.configure_english(&engine.config, &words);
+        engine.refresh_after_settings();
+    }
+    changed
+}
+
+/// Set the adjacent-word learning store used when `AssociationLearnEnable` is
+/// on.
+///
+/// # Safety
+/// `engine` must be live; `path` a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn wubi_engine_set_association_store(
+    engine: *mut WubiEngine,
+    path: *const c_char,
+) -> bool {
+    let Some(engine) = engine.as_mut() else {
+        return false;
+    };
+    if path.is_null() {
+        return false;
+    }
+    let Ok(path) = CStr::from_ptr(path).to_str() else {
+        return false;
+    };
+    engine.association_store = Some(AssociationStore::new(path));
+    true
+}
+
 /// # Safety
 /// `engine` must be a live pointer from `wubi_engine_new`.
 #[no_mangle]
@@ -547,12 +1110,13 @@ pub unsafe extern "C" fn wubi_engine_type_letter(
         return 0;
     }
     let outcome = engine.session.type_letter(ch, &engine.lexicon);
-    flags(outcome, &mut engine.pending_commit)
+    engine.record_outcome(outcome)
 }
 
 /// Character-level input: letters, digits, punctuation and space. Handles
-/// Chinese/English mode, full-width punctuation, digit-punctuation and
-/// full/half shape the way the Windows TSF layer does.
+/// Chinese/English mode, full-width punctuation, digit-punctuation, full/half
+/// shape and post-commit association selection the way the Windows TSF layer
+/// does.
 ///
 /// # Safety
 /// `engine` must be a live pointer from `wubi_engine_new`.
@@ -565,7 +1129,7 @@ pub unsafe extern "C" fn wubi_engine_handle_char(engine: *mut WubiEngine, code_p
         return 0;
     };
     let outcome = engine.handle_char(ch);
-    flags(outcome, &mut engine.pending_commit)
+    engine.record_outcome(outcome)
 }
 
 /// # Safety
@@ -576,8 +1140,13 @@ pub unsafe extern "C" fn wubi_engine_backspace(engine: *mut WubiEngine) -> u32 {
         return 0;
     };
     engine.reset_digit_tracking();
+    if !engine.session.is_composing() && !engine.association_items.is_empty() {
+        // Backspace closes the association list and reaches the application.
+        engine.reset_association();
+        return 0;
+    }
     let outcome = engine.session.backspace(&engine.lexicon);
-    flags(outcome, &mut engine.pending_commit)
+    engine.record_outcome(outcome)
 }
 
 /// # Safety
@@ -588,8 +1157,12 @@ pub unsafe extern "C" fn wubi_engine_space(engine: *mut WubiEngine) -> u32 {
         return 0;
     };
     engine.reset_digit_tracking();
+    if !engine.association_items.is_empty() {
+        engine.reset_association();
+        return WUBI_OUTCOME_CONSUMED | WUBI_OUTCOME_CHANGED;
+    }
     let outcome = engine.session.space();
-    flags(outcome, &mut engine.pending_commit)
+    engine.record_outcome(outcome)
 }
 
 /// # Safety
@@ -600,8 +1173,12 @@ pub unsafe extern "C" fn wubi_engine_enter(engine: *mut WubiEngine) -> u32 {
         return 0;
     };
     engine.reset_digit_tracking();
+    if !engine.session.is_composing() && !engine.association_items.is_empty() {
+        engine.reset_association();
+        return 0;
+    }
     let outcome = engine.session.enter();
-    flags(outcome, &mut engine.pending_commit)
+    engine.record_outcome(outcome)
 }
 
 /// # Safety
@@ -612,8 +1189,22 @@ pub unsafe extern "C" fn wubi_engine_escape(engine: *mut WubiEngine) -> u32 {
         return 0;
     };
     engine.reset_digit_tracking();
+    let had_association = !engine.association_items.is_empty();
+    if had_association {
+        engine.reset_association();
+    }
     let outcome = engine.session.escape();
-    flags(outcome, &mut engine.pending_commit)
+    let outcome = if !outcome.consumed && had_association {
+        Outcome {
+            consumed: true,
+            commit: None,
+            cancelled: true,
+            changed: true,
+        }
+    } else {
+        outcome
+    };
+    engine.record_outcome(outcome)
 }
 
 /// # Safety
@@ -625,7 +1216,7 @@ pub unsafe extern "C" fn wubi_engine_digit(engine: *mut WubiEngine, digit: u32) 
     };
     engine.reset_digit_tracking();
     let outcome = engine.session.digit(digit);
-    flags(outcome, &mut engine.pending_commit)
+    engine.record_outcome(outcome)
 }
 
 /// # Safety
@@ -640,7 +1231,7 @@ pub unsafe extern "C" fn wubi_engine_select_candidate(
     };
     engine.reset_digit_tracking();
     let outcome = engine.session.select_candidate(offset);
-    flags(outcome, &mut engine.pending_commit)
+    engine.record_outcome(outcome)
 }
 
 /// # Safety
@@ -652,7 +1243,7 @@ pub unsafe extern "C" fn wubi_engine_move_selection(engine: *mut WubiEngine, del
     };
     engine.reset_digit_tracking();
     let outcome = engine.session.move_selection(delta);
-    flags(outcome, &mut engine.pending_commit)
+    engine.record_outcome(outcome)
 }
 
 /// # Safety
@@ -664,7 +1255,28 @@ pub unsafe extern "C" fn wubi_engine_page(engine: *mut WubiEngine, direction: i3
     };
     engine.reset_digit_tracking();
     let outcome = engine.session.page(direction);
-    flags(outcome, &mut engine.pending_commit)
+    engine.record_outcome(outcome)
+}
+
+/// Commit the current composition (selected candidate, or raw inline text)
+/// and return the text. Used when the client asks to commit a composition.
+///
+/// # Safety
+/// `engine` must be a live pointer from `wubi_engine_new`.
+#[no_mangle]
+pub unsafe extern "C" fn wubi_engine_commit(engine: *mut WubiEngine) -> *mut c_char {
+    let Some(engine) = engine.as_mut() else {
+        return ptr::null_mut();
+    };
+    engine.reset_digit_tracking();
+    let Some(text) = engine.session.take_selection() else {
+        return ptr::null_mut();
+    };
+    engine.record_outcome(commit_outcome(text));
+    match engine.pending_commit.take() {
+        Some(text) => to_c_string(&text),
+        None => ptr::null_mut(),
+    }
 }
 
 /// # Safety
@@ -675,8 +1287,9 @@ pub unsafe extern "C" fn wubi_engine_composition_terminated(engine: *mut WubiEng
         return 0;
     };
     engine.reset_digit_tracking();
+    engine.reset_association();
     let outcome = engine.session.composition_terminated();
-    flags(outcome, &mut engine.pending_commit)
+    engine.record_outcome(outcome)
 }
 
 /// A quick Shift tap: toggles Chinese/English outside a composition, turns an
@@ -692,7 +1305,7 @@ pub unsafe extern "C" fn wubi_engine_shift_tap(engine: *mut WubiEngine, right: b
     };
     engine.reset_digit_tracking();
     let outcome = engine.shift_tap(right);
-    flags(outcome, &mut engine.pending_commit)
+    engine.record_outcome(outcome)
 }
 
 /// # Safety
@@ -713,7 +1326,7 @@ pub unsafe extern "C" fn wubi_engine_set_chinese(engine: *mut WubiEngine, chines
         return 0;
     }
     let outcome = engine.toggle_mode();
-    flags(outcome, &mut engine.pending_commit)
+    engine.record_outcome(outcome)
 }
 
 /// # Safety
@@ -850,6 +1463,20 @@ pub unsafe extern "C" fn wubi_engine_selected(engine: *mut WubiEngine) -> usize 
     engine.as_ref().map_or(0, |engine| engine.session.selected())
 }
 
+/// Whether the candidate at `index` starts a new source group (Wubi -> pinyin).
+///
+/// # Safety
+/// `engine` must be a live pointer from `wubi_engine_new`.
+#[no_mangle]
+pub unsafe extern "C" fn wubi_engine_candidate_group_start(
+    engine: *mut WubiEngine,
+    index: usize,
+) -> bool {
+    engine
+        .as_ref()
+        .is_some_and(|engine| engine.session.candidate_group_start(index))
+}
+
 /// # Safety
 /// `engine` must be a live pointer from `wubi_engine_new`.
 #[no_mangle]
@@ -859,6 +1486,28 @@ pub unsafe extern "C" fn wubi_engine_has_multiple_pages(engine: *mut WubiEngine)
         .is_some_and(|engine| engine.session.has_multiple_pages())
 }
 
+/// Zero-based index of the current candidate page.
+///
+/// # Safety
+/// `engine` must be a live pointer from `wubi_engine_new`.
+#[no_mangle]
+pub unsafe extern "C" fn wubi_engine_page_index(engine: *mut WubiEngine) -> usize {
+    engine
+        .as_ref()
+        .map_or(0, |engine| engine.session.page_index())
+}
+
+/// Total number of candidate pages (0 without candidates).
+///
+/// # Safety
+/// `engine` must be a live pointer from `wubi_engine_new`.
+#[no_mangle]
+pub unsafe extern "C" fn wubi_engine_page_count(engine: *mut WubiEngine) -> usize {
+    engine
+        .as_ref()
+        .map_or(0, |engine| engine.session.page_count())
+}
+
 /// # Safety
 /// `engine` must be a live pointer from `wubi_engine_new`.
 #[no_mangle]
@@ -866,6 +1515,133 @@ pub unsafe extern "C" fn wubi_engine_is_inline_ascii(engine: *mut WubiEngine) ->
     engine
         .as_ref()
         .is_some_and(|engine| engine.session.is_inline_ascii())
+}
+
+/// Whether a post-commit association list is currently shown.
+///
+/// # Safety
+/// `engine` must be a live pointer from `wubi_engine_new`.
+#[no_mangle]
+pub unsafe extern "C" fn wubi_engine_has_association(engine: *mut WubiEngine) -> bool {
+    engine
+        .as_ref()
+        .is_some_and(|engine| !engine.association_items.is_empty())
+}
+
+/// Close the association list. Returns true when one was visible.
+///
+/// # Safety
+/// `engine` must be a live pointer from `wubi_engine_new`.
+#[no_mangle]
+pub unsafe extern "C" fn wubi_engine_close_association(engine: *mut WubiEngine) -> bool {
+    let Some(engine) = engine.as_mut() else {
+        return false;
+    };
+    let had = !engine.association_items.is_empty();
+    engine.reset_association();
+    had
+}
+
+/// Number of association items on the visible page.
+///
+/// # Safety
+/// `engine` must be a live pointer from `wubi_engine_new`.
+#[no_mangle]
+pub unsafe extern "C" fn wubi_engine_association_count(engine: *mut WubiEngine) -> usize {
+    engine
+        .as_ref()
+        .map_or(0, |engine| engine.association_page_len())
+}
+
+/// Association suffix at a page-local index (null when out of range).
+///
+/// # Safety
+/// `engine` must be a live pointer from `wubi_engine_new`.
+#[no_mangle]
+pub unsafe extern "C" fn wubi_engine_association_word(
+    engine: *mut WubiEngine,
+    index: usize,
+) -> *mut c_char {
+    let Some(engine) = engine.as_ref() else {
+        return ptr::null_mut();
+    };
+    if index >= engine.association_page_len() {
+        return ptr::null_mut();
+    }
+    let start = engine.association_page * engine.association_size();
+    match engine.association_items.get(start + index) {
+        Some(word) => to_c_string(word),
+        None => ptr::null_mut(),
+    }
+}
+
+/// Page-local index of the selected association item.
+///
+/// # Safety
+/// `engine` must be a live pointer from `wubi_engine_new`.
+#[no_mangle]
+pub unsafe extern "C" fn wubi_engine_association_selected(engine: *mut WubiEngine) -> usize {
+    engine.as_ref().map_or(0, |engine| {
+        let len = engine.association_page_len();
+        if len == 0 {
+            return 0;
+        }
+        let start = engine.association_page * engine.association_size();
+        engine
+            .association_selected
+            .saturating_sub(start)
+            .min(len - 1)
+    })
+}
+
+/// Move the association selection; returns true when it changed.
+///
+/// # Safety
+/// `engine` must be a live pointer from `wubi_engine_new`.
+#[no_mangle]
+pub unsafe extern "C" fn wubi_engine_association_move(
+    engine: *mut WubiEngine,
+    delta: i32,
+) -> bool {
+    let Some(engine) = engine.as_mut() else {
+        return false;
+    };
+    engine.association_move(delta)
+}
+
+/// Page the association list; returns true when it changed.
+///
+/// # Safety
+/// `engine` must be a live pointer from `wubi_engine_new`.
+#[no_mangle]
+pub unsafe extern "C" fn wubi_engine_association_page(
+    engine: *mut WubiEngine,
+    direction: i32,
+) -> bool {
+    let Some(engine) = engine.as_mut() else {
+        return false;
+    };
+    engine.association_page_move(direction)
+}
+
+/// Select an association item at a page-local offset. Returns the outcome
+/// bitfield; committed text is taken with `wubi_engine_take_commit`.
+///
+/// # Safety
+/// `engine` must be a live pointer from `wubi_engine_new`.
+#[no_mangle]
+pub unsafe extern "C" fn wubi_engine_association_select(
+    engine: *mut WubiEngine,
+    offset: usize,
+) -> u32 {
+    let Some(engine) = engine.as_mut() else {
+        return 0;
+    };
+    engine.reset_digit_tracking();
+    match engine.association_select(offset) {
+        Some(outcome) => engine.record_outcome(outcome),
+        None => 0,
+    }
 }
 
 /// Release a string returned by this library.

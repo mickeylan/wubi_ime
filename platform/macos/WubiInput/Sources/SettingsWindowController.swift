@@ -30,6 +30,19 @@ final class SettingsWindowController: NSObject {
         ToggleSpec(key: "GroupCandidates", title: "候选分组显示"),
         ToggleSpec(key: "DedupCandidates", title: "候选去重"),
         ToggleSpec(key: "Default Mode", title: "新会话默认英文模式"),
+        ToggleSpec(key: "AlwaysCommitFourCode", title: "四码必上屏（不唯一也上屏首选）"),
+        ToggleSpec(key: "FinalizeAtFifthKey", title: "第五码顶屏"),
+        ToggleSpec(key: "AssociationEnable", title: "词语联想"),
+        ToggleSpec(key: "AssociationChainEnable", title: "连续联想"),
+        ToggleSpec(key: "AssociationSingleEnable", title: "单字联想"),
+        ToggleSpec(key: "AssociationLearnEnable", title: "联想学习"),
+        ToggleSpec(key: "EnglishEnable", title: "英文混输"),
+        ToggleSpec(key: "EnglishRawEnable", title: "英文原文兜底"),
+        ToggleSpec(key: "EnglishCandidatesEnable", title: "英文前缀补全"),
+        ToggleSpec(key: "EnglishProtectEnable", title: "英文前缀保护"),
+        ToggleSpec(key: "EnglishSpaceEnable", title: "选定英文词后加空格"),
+        ToggleSpec(key: "EnglishCaseEnable", title: "保留英文惯用大小写"),
+        ToggleSpec(key: "EnglishLearnEnable", title: "学习选中的英文词"),
     ]
 
     private let popups: [PopupSpec] = [
@@ -42,6 +55,12 @@ final class SettingsWindowController: NSObject {
         PopupSpec(
             key: "CandidateOrder", title: "候选排序",
             options: [("五笔优先", 0), ("拼音优先", 1), ("频率优先", 2)]),
+        PopupSpec(
+            key: "AssociationSize", title: "联想每页候选数",
+            options: (3...9).map { ("\($0)", UInt32($0)) }),
+        PopupSpec(
+            key: "EnglishMode", title: "英文优先级",
+            options: [("五笔优先", 0), ("智能优先", 1), ("英语优先", 2)]),
     ]
 
     private var window: NSWindow?
@@ -101,12 +120,31 @@ final class SettingsWindowController: NSObject {
 
         content.addArrangedSubview(separator())
 
-        for (index, spec) in toggles.enumerated() {
-            let button = NSButton(checkboxWithTitle: spec.title, target: self, action: #selector(toggleChanged(_:)))
-            button.tag = index
-            toggleButtons.append(button)
-            content.addArrangedSubview(button)
+        // Two columns keep the growing option list inside a normal window.
+        let toggleColumns = NSStackView()
+        toggleColumns.orientation = .horizontal
+        toggleColumns.alignment = .top
+        toggleColumns.spacing = 16
+        let half = (toggles.count + 1) / 2
+        for columnStart in [0, half] {
+            let column = NSStackView()
+            column.orientation = .vertical
+            column.alignment = .leading
+            column.spacing = 8
+            let end = min(columnStart + half, toggles.count)
+            if columnStart < end {
+                for index in columnStart..<end {
+                    let spec = toggles[index]
+                    let button = NSButton(
+                        checkboxWithTitle: spec.title, target: self, action: #selector(toggleChanged(_:)))
+                    button.tag = index
+                    toggleButtons.append(button)
+                    column.addArrangedSubview(button)
+                }
+            }
+            toggleColumns.addArrangedSubview(column)
         }
+        content.addArrangedSubview(toggleColumns)
 
         content.addArrangedSubview(separator())
 
@@ -122,7 +160,7 @@ final class SettingsWindowController: NSObject {
         content.addArrangedSubview(actions)
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 480, height: 500),
+            contentRect: NSRect(x: 0, y: 0, width: 660, height: 680),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered, defer: false)
         window.title = "五笔输入法设置"

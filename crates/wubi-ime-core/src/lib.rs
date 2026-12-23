@@ -844,6 +844,25 @@ impl Session {
         self.composing && self.candidate_len() > self.page_size()
     }
 
+    /// Zero-based index of the page holding the selected candidate.
+    pub fn page_index(&self) -> usize {
+        if self.candidate_len() == 0 {
+            0
+        } else {
+            self.selected / self.page_size()
+        }
+    }
+
+    /// Number of candidate pages; 0 when there are no candidates.
+    pub fn page_count(&self) -> usize {
+        let len = self.candidate_len();
+        if len == 0 {
+            0
+        } else {
+            len.div_ceil(self.page_size())
+        }
+    }
+
     /// Page-local index of the selected candidate.
     pub fn selected(&self) -> usize {
         self.selected % self.page_size()

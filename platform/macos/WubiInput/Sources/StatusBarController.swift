@@ -17,7 +17,7 @@ enum ConfigEngine {
 
     static func apply() {
         if let engine = engine {
-            ConfigStore.apply(to: engine)
+            ConfigStore.apply(to: engine, english: false)
         }
     }
 

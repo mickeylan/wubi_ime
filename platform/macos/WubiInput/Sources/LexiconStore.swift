@@ -15,6 +15,13 @@ enum LexiconStore {
     static var lexiconHandle: OpaquePointer? { lexicon }
     static var mixHandle: OpaquePointer? { mix }
 
+    /// Per-user additions merged on top of the system table.
+    static func userTablePath() -> String {
+        let directory = supportDirectory()
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory.appendingPathComponent("user_table.yaml").path
+    }
+
     static func supportDirectory() -> URL {
         let fm = FileManager.default
         let base =
@@ -98,9 +105,34 @@ enum LexiconStore {
             retired.append(old)
         }
         lexicon = loaded
+        applyUserTable(to: loaded)
         loadMix(for: loaded)
         NotificationCenter.default.post(name: changedNotification, object: nil)
         return loaded
+    }
+
+    private static func applyUserTable(to lexicon: OpaquePointer) {
+        let path = userTablePath()
+        var error = [CChar](repeating: 0, count: 512)
+        let applied = path.withCString {
+            wubi_lexicon_set_user_table(lexicon, $0, &error, error.count)
+        }
+        if !applied {
+            NSLog("WubiInput: user table %@ not applied: %@", path, String(cString: error))
+        }
+    }
+
+    /// Cheap once-per-second check of the user-table file, called from key
+    /// handling. A changed file rebuilds the pinyin reverse index and posts
+    /// `changedNotification` so live engines swap the new snapshot.
+    static func poll() {
+        guard let lexicon = lexicon else { return }
+        guard wubi_lexicon_poll_user_table(lexicon, false) else { return }
+        if let mix = mix, !wubi_mix_rebuild(mix, lexicon) {
+            NSLog("WubiInput: failed to rebuild pinyin reverse index for the new user table")
+        }
+        NSLog("WubiInput: user table changed; applying new snapshot")
+        NotificationCenter.default.post(name: changedNotification, object: nil)
     }
 
     private static func loadMix(for lexicon: OpaquePointer) {
@@ -126,10 +158,13 @@ enum LexiconStore {
     }
 
     /// Points an engine at the current code table and pinyin word list.
-    static func attach(to engine: OpaquePointer) {
-        if let lexicon = lexicon {
-            _ = wubi_engine_replace_lexicon(engine, lexicon)
-        }
+    /// Returns false while a composition is active (the swap is retried after
+    /// the composition ends) or when no table is loaded.
+    @discardableResult
+    static func attach(to engine: OpaquePointer) -> Bool {
+        guard let lexicon = lexicon else { return false }
+        guard wubi_engine_replace_lexicon(engine, lexicon) else { return false }
         _ = wubi_engine_set_mix(engine, mix)
+        return true
     }
 }

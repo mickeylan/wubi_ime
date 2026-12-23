@@ -22,6 +22,21 @@ enum ConfigStore {
         "Default Mode": 0,
         "GroupCandidates": 1,
         "DedupCandidates": 1,
+        "AlwaysCommitFourCode": 0,
+        "FinalizeAtFifthKey": 1,
+        "AssociationEnable": 1,
+        "AssociationChainEnable": 1,
+        "AssociationSingleEnable": 1,
+        "AssociationLearnEnable": 0,
+        "AssociationSize": 5,
+        "EnglishEnable": 1,
+        "EnglishRawEnable": 1,
+        "EnglishCandidatesEnable": 1,
+        "EnglishProtectEnable": 0,
+        "EnglishSpaceEnable": 0,
+        "EnglishCaseEnable": 0,
+        "EnglishLearnEnable": 0,
+        "EnglishMode": 0,
     ]
 
     static func stored() -> [String: UInt32] {
@@ -43,9 +58,14 @@ enum ConfigStore {
         NotificationCenter.default.post(name: changedNotification, object: nil)
     }
 
-    static func apply(to engine: OpaquePointer) {
+    /// Applies the stored options to an engine. The headless option engine
+    /// skips English arbitration, which is only needed by live controllers.
+    static func apply(to engine: OpaquePointer, english: Bool = true) {
         for (key, value) in stored() {
             _ = key.withCString { wubi_engine_config_set(engine, $0, value) }
+        }
+        if english {
+            EnglishStore.configure(engine)
         }
     }
 
