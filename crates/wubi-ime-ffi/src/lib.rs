@@ -18,7 +18,6 @@ use std::collections::HashMap;
 use std::ffi::{c_char, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wubi_ime_core::config::Config;
@@ -47,8 +46,87 @@ pub struct WubiLexicon {
     base: Arc<Lexicon>,
     user_table: Option<UserTableState>,
     /// Shared post-commit association index built once per lexicon snapshot.
-    association: Arc<Mutex<Option<Arc<AssociationIndex>>>>,
-    association_started: Arc<AtomicBool>,
+    association: Arc<AssociationIndexCache>,
+}
+
+/// Shared post-commit association index cache. The key pairs the lexicon
+/// snapshot (a store is replaced whenever the lexicon changes) with the
+/// pinyin word list, matching the Windows TSF snapshot key.
+#[derive(Default)]
+struct AssociationIndexCache {
+    state: Mutex<AssociationCacheState>,
+}
+
+#[derive(Default)]
+struct AssociationCacheState {
+    index: Option<Arc<AssociationIndex>>,
+    /// Outer `None` means no index yet; `Some(key)` records the pinyin
+    /// snapshot (`Arc<Mix>` address, `None` when built without a word list).
+    index_key: Option<Option<usize>>,
+    building_key: Option<Option<usize>>,
+    token: u64,
+}
+
+/// Whether a cached/building index built for `built` also satisfies a request
+/// for `requested`: an index that already includes a pinyin word list is a
+/// superset of one built without it, so engines without a mix can reuse it.
+fn association_key_satisfies(built: Option<Option<usize>>, requested: Option<usize>) -> bool {
+    match built {
+        Some(key) => key == requested || (key.is_some() && requested.is_none()),
+        None => false,
+    }
+}
+
+impl AssociationIndexCache {
+    fn ensure(self: &Arc<Self>, lexicon: Arc<Lexicon>, mix: Option<Arc<Mix>>) {
+        let mix_key = mix.as_ref().map(|mix| Arc::as_ptr(mix) as usize);
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(_) => return,
+        };
+        if state.index.is_some()
+            && association_key_satisfies(state.index_key, mix_key)
+        {
+            return;
+        }
+        if state.building_key.is_some()
+            && association_key_satisfies(state.building_key, mix_key)
+        {
+            return;
+        }
+        state.token = state.token.wrapping_add(1);
+        let token = state.token;
+        state.building_key = Some(mix_key);
+        drop(state);
+        let cache = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("wubi-association".into())
+            .spawn(move || {
+                let index =
+                    AssociationIndex::new(&lexicon, mix.as_ref().map(|mix| &mix.pinyin));
+                if let Ok(mut state) = cache.state.lock() {
+                    if state.token == token {
+                        state.index = Some(Arc::new(index));
+                        state.index_key = Some(mix_key);
+                        state.building_key = None;
+                    }
+                }
+            });
+        if spawned.is_err() {
+            if let Ok(mut state) = self.state.lock() {
+                if state.token == token {
+                    state.building_key = None;
+                }
+            }
+        }
+    }
+
+    fn current(&self) -> Option<Arc<AssociationIndex>> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|state| state.index.clone())
+    }
 }
 
 /// Pinyin word list plus the Wubi reverse index used for mixed input.
@@ -69,8 +147,7 @@ pub struct WubiEngine {
     full_shape: bool,
     punctuator: Punctuator,
     last_char_was_digit: bool,
-    association_slot: Arc<Mutex<Option<Arc<AssociationIndex>>>>,
-    association_started: Arc<AtomicBool>,
+    association_cache: Arc<AssociationIndexCache>,
     association_items: Vec<String>,
     association_selected: usize,
     association_page: usize,
@@ -183,8 +260,7 @@ fn load_pinyin(path: &str) -> Result<PinyinLexicon, String> {
 impl WubiLexicon {
     /// Drop a cached association index when the effective lexicon changed.
     fn reset_association(&mut self) {
-        self.association = Arc::new(Mutex::new(None));
-        self.association_started = Arc::new(AtomicBool::new(false));
+        self.association = Arc::new(AssociationIndexCache::default());
     }
 }
 
@@ -193,7 +269,7 @@ impl WubiEngine {
         let config = Config::from_values(|k| config_values.get(k).copied());
         let session = Session::new(config.settings());
         let chinese = !config.default_english;
-        let mut engine = WubiEngine {
+        WubiEngine {
             session,
             lexicon: Arc::clone(&lexicon.lexicon),
             config,
@@ -205,8 +281,7 @@ impl WubiEngine {
             full_shape: false,
             punctuator: Punctuator::new(),
             last_char_was_digit: false,
-            association_slot: Arc::clone(&lexicon.association),
-            association_started: Arc::clone(&lexicon.association_started),
+            association_cache: Arc::clone(&lexicon.association),
             association_items: Vec::new(),
             association_selected: 0,
             association_page: 0,
@@ -216,9 +291,7 @@ impl WubiEngine {
             association_store: None,
             english_personal_path: None,
             english_personal: Vec::new(),
-        };
-        engine.ensure_association_index();
-        engine
+        }
     }
 
     fn rebuild_config(&mut self) {
@@ -279,31 +352,17 @@ impl WubiEngine {
     }
 
     fn association_index(&self) -> Option<Arc<AssociationIndex>> {
-        self.association_slot
-            .lock()
-            .ok()
-            .and_then(|guard| guard.clone())
+        self.association_cache.current()
     }
 
-    /// Build the association index once per lexicon snapshot in a worker
-    /// thread so a commit never waits for the full table scan.
+    /// Build the association index once per lexicon + pinyin snapshot in a
+    /// worker thread so a commit never waits for the full table scan.
     fn ensure_association_index(&mut self) {
-        if !self.config.association || self.association_started.load(Ordering::Acquire) {
+        if !self.config.association {
             return;
         }
-        if self.association_started.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let slot = Arc::clone(&self.association_slot);
-        let lexicon = Arc::clone(&self.lexicon);
-        let _ = std::thread::Builder::new()
-            .name("wubi-association".into())
-            .spawn(move || {
-                let index = AssociationIndex::new(&lexicon, None);
-                if let Ok(mut guard) = slot.lock() {
-                    *guard = Some(Arc::new(index));
-                }
-            });
+        self.association_cache
+            .ensure(Arc::clone(&self.lexicon), self.mix.clone());
     }
 
     fn association_commit_success(&mut self, word: &str) {
@@ -593,8 +652,7 @@ pub unsafe extern "C" fn wubi_lexicon_load(
                 base: Arc::clone(&lexicon),
                 lexicon,
                 user_table: None,
-                association: Arc::new(Mutex::new(None)),
-                association_started: Arc::new(AtomicBool::new(false)),
+                association: Arc::new(AssociationIndexCache::default()),
             }))
         }
         Err(err) => {
@@ -796,6 +854,7 @@ pub unsafe extern "C" fn wubi_engine_set_mix(engine: *mut WubiEngine, mix: *cons
     };
     engine.mix = mix.as_ref().map(|mix| Arc::clone(&mix.mix));
     engine.apply_mix();
+    engine.ensure_association_index();
     true
 }
 
@@ -830,8 +889,7 @@ pub unsafe extern "C" fn wubi_engine_replace_lexicon(
         return false;
     }
     engine.lexicon = Arc::clone(&lexicon.lexicon);
-    engine.association_slot = Arc::clone(&lexicon.association);
-    engine.association_started = Arc::clone(&lexicon.association_started);
+    engine.association_cache = Arc::clone(&lexicon.association);
     engine.reset_association();
     engine.ensure_association_index();
     true

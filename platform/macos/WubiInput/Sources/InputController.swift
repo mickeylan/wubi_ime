@@ -39,8 +39,8 @@ final class WubiInputController: IMKInputController {
         if let lexicon = LexiconStore.load() {
             if let created = wubi_engine_new_with_lexicon(lexicon) {
                 engine = created
-                _ = wubi_engine_set_mix(created, LexiconStore.mixHandle)
                 ConfigStore.apply(to: created)
+                _ = wubi_engine_set_mix(created, LexiconStore.mixHandle)
                 LearningStore.load(into: created)
                 AssociationStoreData.configure(created)
             }

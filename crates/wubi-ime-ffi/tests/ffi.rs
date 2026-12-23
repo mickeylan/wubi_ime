@@ -346,6 +346,72 @@ fn association_lists_follow_up_words_after_commit() {
 }
 
 #[test]
+fn association_includes_pinyin_words_after_pinyin_commit() {
+    let yaml = temp_yaml();
+    let pinyin = temp_file("pinyin_association.tsv");
+    std::fs::write(&pinyin, "gongzuo\t工作\ngongzuoshi\t工作室\n").unwrap();
+    let yaml_c = CString::new(yaml.as_str()).unwrap();
+    let pinyin_c = CString::new(pinyin.to_string_lossy().as_ref()).unwrap();
+    let mut error = [0 as std::ffi::c_char; 256];
+    unsafe {
+        let lexicon = wubi_lexicon_load(yaml_c.as_ptr(), error.as_mut_ptr(), error.len());
+        assert!(!lexicon.is_null());
+        let mix = wubi_mix_load(lexicon, pinyin_c.as_ptr(), error.as_mut_ptr(), error.len());
+        assert!(!mix.is_null());
+        let engine = wubi_engine_new_with_lexicon(lexicon);
+        assert!(wubi_engine_set_mix(engine, mix));
+        // 工作室 exists only in the pinyin word list, not in the YAML table.
+        for _ in 0..100 {
+            for ch in "gongzuo".chars() {
+                wubi_engine_handle_char(engine, ch as u32);
+            }
+            let count = wubi_engine_candidate_count(engine);
+            let mut target = None;
+            for index in 0..count {
+                if take_string(wubi_engine_candidate_word(engine, index)).as_deref() == Some("工作") {
+                    target = Some(index);
+                }
+            }
+            let target = target.expect("pinyin candidate 工作 missing");
+            wubi_engine_select_candidate(engine, target);
+            wubi_engine_space(engine);
+            assert_eq!(
+                take_string(wubi_engine_take_commit(engine)).as_deref(),
+                Some("工作")
+            );
+            if wubi_engine_has_association(engine) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            wubi_engine_has_association(engine),
+            "pinyin association never appeared"
+        );
+        let count = wubi_engine_association_count(engine);
+        let mut items = Vec::new();
+        for index in 0..count {
+            items.push(take_string(wubi_engine_association_word(engine, index)).unwrap());
+        }
+        let target = items
+            .iter()
+            .position(|item| item == "室")
+            .unwrap_or_else(|| panic!("pinyin association 室 missing: {items:?}"));
+        let outcome = wubi_engine_association_select(engine, target);
+        assert_eq!(outcome & WUBI_OUTCOME_CONSUMED, 1);
+        assert_eq!(
+            take_string(wubi_engine_take_commit(engine)).as_deref(),
+            Some("室")
+        );
+        wubi_engine_free(engine);
+        wubi_mix_free(mix);
+        wubi_lexicon_free(lexicon);
+    }
+    let _ = std::fs::remove_file(yaml);
+    let _ = std::fs::remove_file(pinyin);
+}
+
+#[test]
 fn page_accessors_and_engine_commit() {
     let yaml = temp_file("pages").with_extension("yaml");
     std::fs::write(&yaml, "aa: 甲 乙 丙 丁 戊\n").unwrap();
