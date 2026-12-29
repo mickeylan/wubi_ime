@@ -332,6 +332,7 @@ impl Service {
                 config.english_space = english.space;
                 config.english_case = english.customary_case;
                 config.english_mode = english.mode;
+                config.english_mixed_raw = english.mixed_raw;
                 english.personal.as_slice()
             }
             None => {

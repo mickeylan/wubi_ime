@@ -1170,6 +1170,20 @@ fn shift_tap(st: &mut State, right: bool, lex: &Lexicon) -> DocOp {
     if !st.chinese || !st.session.is_composing() {
         return toggle_mode(st);
     }
+    if st.session.mixed_raw_active() {
+        // 中英文混输: a quick Shift tap commits the typed raw text and stays in
+        // Chinese mode. Idle taps toggle above; chords never reach a tap.
+        let op = st.session.take_raw().map_or(DocOp::None, |text| {
+            DocOp::Commit {
+                text,
+                next: None,
+            }
+        });
+        trace!("shift tap mixed raw -> chinese={} right={right}", st.chinese);
+        refresh_window(st);
+        refresh_status(st);
+        return op;
+    }
     let inline = st.session.is_inline_ascii();
     let op = if right {
         // Leaving inline English is itself the switch back to Chinese.
@@ -1634,7 +1648,10 @@ fn refresh_status(st: &mut State) {
 /// whenever the thread gets the focus, so a change takes effect when the user
 /// returns to the application. `activating` also sets the default mode.
 fn apply_config(st: &mut State, activating: bool) {
-    let config = settings_store::load();
+    let mut config = settings_store::load();
+    // Windows only: 中英文混输 enables the raw-first mixed policy in the shared
+    // core. The macOS FFI never sets this derived flag and keeps its behavior.
+    config.english_mixed_raw = config.english_enabled;
     // The appearance is a user choice too; read it here, off every key and
     // paint path, so the popups pick it up with the rest of the options.
     ui_theme::refresh();
@@ -2019,8 +2036,11 @@ fn would_consume(st: &State, vk: u16) -> bool {
         // A Caps Lock letter is English: it only ends an open composition.
         VK_A..=VK_Z if uppercase_letters() => composing,
         VK_A..=VK_Y => true,
-        VK_Z => composing || st.session.z_starts_pinyin() || (st.english_config.english_enabled
-            && (st.english_config.english_raw || st.english_config.english_candidates)),
+        VK_Z => composing
+            || st.session.mixed_raw_active()
+            || st.session.z_starts_pinyin()
+            || (st.english_config.english_enabled
+                && (st.english_config.english_raw || st.english_config.english_candidates)),
         _ => false,
     }
 }
@@ -2427,7 +2447,13 @@ fn candidate_view_limit(session: &Session, limit: usize) -> Option<(String, Vec<
         .display_candidates(limit)
         .iter()
         .enumerate()
-        .map(|(index, candidate)| candidate_label(index, candidate, session.hint(candidate)))
+        .map(|(index, candidate)| {
+            if session.candidate_is_original(index) {
+                format!("{}. {}（原文）", index + 1, candidate.word)
+            } else {
+                candidate_label(index, candidate, session.hint(candidate))
+            }
+        })
         .collect();
     Some((session.candidate_text(), items, session.selected()))
 }
@@ -3178,6 +3204,83 @@ mod com_object_tests {
         lock(&state).shift_since = Some(Instant::now() - SHIFT_TAP);
         assert!(!check_mintty_shift(&mut lock(&state)));
         assert_eq!(before, lock(&state).chinese);
+    }
+
+    #[test]
+    fn mixed_raw_shift_tap_commits_raw_and_idle_shift_still_toggles() {
+        let lex = Lexicon::from_bytes(wubi_lex::build_lexicon(&[
+            ("aawt", 1, "工作"),
+            ("aawt", 2, "工伤"),
+        ]))
+        .unwrap();
+        let mut config = wubi_ime_core::config::Config::default();
+        config.english_mixed_raw = true;
+        for right in [false, true] {
+            let mut st = State::new();
+            st.thread_focus = true;
+            st.session.configure_english(&config, &[]);
+            for ch in "aawt".chars() {
+                st.session.type_letter(ch, &lex);
+            }
+            assert!(st.chinese && st.session.is_composing());
+            let (_, items, selected) = candidate_view(&st.session).unwrap();
+            assert_eq!(items[0], "1. aawt（原文）");
+            assert_eq!(items[selected], "2. 工作");
+            let op = shift_tap(&mut st, right, &lex);
+            assert!(
+                matches!(op, DocOp::Commit { ref text, next: None } if text == "aawt"),
+                "tap commits raw text (right={right})"
+            );
+            assert!(st.chinese, "tap keeps Chinese mode");
+            assert!(!st.session.is_composing());
+            let op = shift_tap(&mut st, right, &lex);
+            assert!(matches!(op, DocOp::None));
+            assert!(!st.chinese, "idle Shift still toggles mode");
+        }
+
+        let keyboard = TestKeyboard::new();
+        keyboard.set(&[]);
+        let mut leading_z = State::new();
+        config.english_raw = false;
+        config.english_candidates = false;
+        leading_z.english_config = config.clone();
+        leading_z.session.configure_english(&config, &[]);
+        assert!(would_consume(&leading_z, VK_Z));
+        let (consumed, op) = process_key(&mut leading_z, &lex, VK_Z);
+        assert!(consumed && matches!(op, DocOp::Update { ref text } if text == "z"));
+        assert_eq!(candidate_view(&leading_z.session).unwrap().1, ["1. z（原文）"]);
+        let (consumed, op) = process_key(&mut leading_z, &lex, VK_0 + 1);
+        assert!(consumed && matches!(op, DocOp::Commit { ref text, next: None } if text == "z"));
+
+        // Shift+letter is still a chord: it starts inline English, not a tap.
+        keyboard.set(&[VK_SHIFT.0]);
+        let mut st = State::new();
+        st.thread_focus = true;
+        st.session.configure_english(&config, &[]);
+        let (consumed, op) = process_key(&mut st, &lex, VK_A);
+        assert!(consumed);
+        assert!(matches!(op, DocOp::Update { ref text } if text == "A"));
+        assert!(st.session.is_inline_ascii());
+        assert!(st.chinese);
+        keyboard.set(&[]);
+
+        // Pure Wubi keeps the previous left-Shift inline toggle.
+        let mut plain = State::new();
+        plain.thread_focus = true;
+        plain.session.set_settings(wubi_ime_core::Settings {
+            auto_finalize: false,
+            ..wubi_ime_core::Settings::default()
+        });
+        plain
+            .session
+            .configure_english(&wubi_ime_core::config::Config::default(), &[]);
+        for ch in "aa".chars() {
+            plain.session.type_letter(ch, &lex);
+        }
+        let op = shift_tap(&mut plain, false, &lex);
+        assert!(matches!(op, DocOp::Update { ref text } if text == "aa"));
+        assert!(plain.chinese && plain.session.is_inline_ascii());
+        assert!(plain.session.is_composing());
     }
 
     fn paging_test_state(count: usize) -> (State, Lexicon) {

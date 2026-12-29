@@ -161,9 +161,15 @@ mod win {
         session
     }
 
+    fn windows_config() -> Config {
+        let mut config = Config::default();
+        config.english_mixed_raw = config.english_enabled;
+        config
+    }
+
     fn local_bench(options: &Options, failures: &mut Vec<String>) {
         let (lex, mix, _english) = load_local(options);
-        let config = Config::default();
+        let config = windows_config();
 
         // One untimed session primes any lazy process state; every measured
         // run below starts from a fresh composition.
@@ -260,7 +266,7 @@ mod win {
     }
 
     fn wire_english() -> QueryEnglish {
-        let default = Config::default();
+        let default = windows_config();
         QueryEnglish {
             enabled: default.english_enabled,
             raw: default.english_raw,
@@ -270,6 +276,7 @@ mod win {
             space: default.english_space,
             customary_case: default.english_case,
             mode: default.english_mode,
+            mixed_raw: default.english_mixed_raw,
             personal: Vec::new(),
         }
     }

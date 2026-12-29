@@ -40,6 +40,7 @@ struct EnglishKey {
     space: bool,
     customary_case: bool,
     mode: u32,
+    mixed_raw: bool,
     personal_ptr: usize,
     personal_len: usize,
 }
@@ -54,6 +55,7 @@ impl EnglishKey {
             space: config.space,
             customary_case: config.customary_case,
             mode: config.mode,
+            mixed_raw: config.mixed_raw,
             personal_ptr: config.personal_words.as_ptr() as usize,
             personal_len: config.personal_words.len(),
         })
@@ -376,6 +378,7 @@ fn wire_english(config: &QueryEnglishConfig) -> QueryEnglish {
         space: config.space,
         customary_case: config.customary_case,
         mode: config.mode,
+        mixed_raw: config.mixed_raw,
         personal: config.personal_words.clone(),
     }
 }
@@ -469,6 +472,7 @@ mod tests {
             space: true,
             customary_case: false,
             mode: 1,
+            mixed_raw: false,
             personal_words: vec!["one".into()],
         };
         let first = EnglishKey::of(Some(&config));
@@ -476,5 +480,7 @@ mod tests {
         let second = EnglishKey::of(Some(&config));
         assert_ne!(first, second);
         assert_eq!(second, EnglishKey::of(Some(&config)));
+        config.mixed_raw = true;
+        assert_ne!(second, EnglishKey::of(Some(&config)));
     }
 }

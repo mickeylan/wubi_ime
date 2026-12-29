@@ -234,6 +234,10 @@ pub struct Config {
     pub english_case: bool,
     /// 0 Wubi, 1 smart, 2 English.
     pub english_mode: u32,
+    /// Windows 中英文混输策略：原文固定首页首个候选、四码/五码不自动提交、
+    /// 继续输入保留字母。由 Windows TSF 依 `english_enabled` 派生，不写入
+    /// 共享选项表、也不从选项表读取，因此 macOS FFI 与纯五笔保持旧行为。
+    pub english_mixed_raw: bool,
     /// Show a short bilingual definition beside each candidate. Off by
     /// default; no dictionary is opened while it is off.
     pub bi_gloss: bool,
@@ -302,6 +306,7 @@ impl Default for Config {
             english_space: false,
             english_case: false,
             english_mode: 0,
+            english_mixed_raw: false,
             bi_gloss: false,
             bi_gloss_ctrl: false,
             bi_gloss_mouse: false,
@@ -406,6 +411,9 @@ impl Config {
             english_mode: get(ENGLISH_MODE)
                 .filter(|&mode| mode <= 2)
                 .unwrap_or(d.english_mode),
+            // Derived by the Windows TSF only; never accepted from stored
+            // options so macOS keeps the old English behavior.
+            english_mixed_raw: false,
             bi_gloss: flag(BI_GLOSS_ENABLE, d.bi_gloss),
             bi_gloss_ctrl: flag(BI_GLOSS_CTRL, d.bi_gloss_ctrl),
             bi_gloss_mouse: flag(BI_GLOSS_MOUSE, d.bi_gloss_mouse),

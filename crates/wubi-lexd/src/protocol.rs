@@ -9,7 +9,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 
 pub const MAGIC: [u8; 2] = *b"WL";
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
 /// Largest accepted frame payload, including the four-byte header.
 pub const MAX_FRAME: usize = 64 * 1024;
 /// Largest number of words in either half of one batch query.
@@ -156,6 +156,7 @@ pub struct QueryEnglish {
     pub space: bool,
     pub customary_case: bool,
     pub mode: u32,
+    pub mixed_raw: bool,
     pub personal: Vec<String>,
 }
 
@@ -474,6 +475,7 @@ fn put_query_english(out: &mut Encoder, english: &QueryEnglish) -> Result<(), Pr
     out.put_bool(english.space);
     out.put_bool(english.customary_case);
     out.put_u32(english.mode);
+    out.put_bool(english.mixed_raw);
     out.put_u32(english.personal.len() as u32);
     for word in &english.personal {
         out.put_str(word, MAX_WORD_BYTES)?;
@@ -490,6 +492,7 @@ fn get_query_english(input: &mut Decoder<'_>) -> Result<QueryEnglish, ProtoError
     let space = input.bool()?;
     let customary_case = input.bool()?;
     let mode = input.u32()?;
+    let mixed_raw = input.bool()?;
     let count = input.u32()? as usize;
     if count > MAX_PERSONAL_WORDS {
         return Err(ProtoError::TooLarge(count));
@@ -507,6 +510,7 @@ fn get_query_english(input: &mut Decoder<'_>) -> Result<QueryEnglish, ProtoError
         space,
         customary_case,
         mode,
+        mixed_raw,
         personal,
     })
 }
@@ -1147,6 +1151,7 @@ mod tests {
             space: true,
             customary_case: false,
             mode: 2,
+            mixed_raw: true,
             personal: vec!["mesh".into(), "wubi".into()],
         };
         roundtrip_request(Request::QueryConfigure {
@@ -1286,6 +1291,7 @@ mod tests {
                 space: false,
                 customary_case: false,
                 mode: 0,
+                mixed_raw: false,
                 personal: vec!["a".into(); MAX_PERSONAL_WORDS + 1],
             }),
             learning: String::new(),
