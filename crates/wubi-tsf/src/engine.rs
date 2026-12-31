@@ -1649,8 +1649,9 @@ fn refresh_status(st: &mut State) {
 /// returns to the application. `activating` also sets the default mode.
 fn apply_config(st: &mut State, activating: bool) {
     let mut config = settings_store::load();
-    // Windows only: 中英文混输 enables the raw-first mixed policy in the shared
-    // core. The macOS FFI never sets this derived flag and keeps its behavior.
+    // Windows only: 中英文混输 enables the literal raw candidate policy in the
+    // shared core. The macOS FFI never sets this derived flag and keeps its
+    // behavior.
     config.english_mixed_raw = config.english_enabled;
     // The appearance is a user choice too; read it here, off every key and
     // paint path, so the popups pick it up with the rest of the options.
@@ -3211,6 +3212,8 @@ mod com_object_tests {
         let lex = Lexicon::from_bytes(wubi_lex::build_lexicon(&[
             ("aawt", 1, "工作"),
             ("aawt", 2, "工伤"),
+            ("jjjj", 1, "某"),
+            ("test", 1, "试"),
         ]))
         .unwrap();
         let mut config = wubi_ime_core::config::Config::default();
@@ -3224,8 +3227,10 @@ mod com_object_tests {
             }
             assert!(st.chinese && st.session.is_composing());
             let (_, items, selected) = candidate_view(&st.session).unwrap();
-            assert_eq!(items[0], "1. aawt（原文）");
-            assert_eq!(items[selected], "2. 工作");
+            assert_eq!(items[0], "1. 工作");
+            assert_eq!(items[1], "2. aawt（原文）");
+            assert_eq!(selected, 0);
+            assert_eq!(items[selected], "1. 工作");
             let op = shift_tap(&mut st, right, &lex);
             assert!(
                 matches!(op, DocOp::Commit { ref text, next: None } if text == "aawt"),
@@ -3238,8 +3243,36 @@ mod com_object_tests {
             assert!(!st.chinese, "idle Shift still toggles mode");
         }
 
+        let mut repeated = State::new();
+        repeated.thread_focus = true;
+        repeated.session.configure_english(&config, &[]);
+        for ch in "jjjj".chars() {
+            repeated.session.type_letter(ch, &lex);
+        }
+        assert_eq!(repeated.session.buffer(), "jjjj");
+        let (_, repeated_items, repeated_selected) =
+            candidate_view(&repeated.session).unwrap();
+        assert_eq!(repeated_items, ["1. 某"]);
+        assert_eq!(repeated_selected, 0);
+        let op = shift_tap(&mut repeated, false, &lex);
+        assert!(
+            matches!(op, DocOp::Commit { ref text, next: None } if text == "jjjj")
+        );
+        assert!(repeated.chinese && !repeated.session.is_composing());
+
         let keyboard = TestKeyboard::new();
         keyboard.set(&[]);
+        let mut exact = State::new();
+        exact.session.configure_english(&config, &[]);
+        for ch in "test".chars() {
+            exact.session.type_letter(ch, &lex);
+        }
+        let (_, items, selected) = candidate_view(&exact.session).unwrap();
+        assert_eq!(&items[..2], ["1. 试", "2. test"]);
+        assert_eq!(selected, 0);
+        let (consumed, op) = process_key(&mut exact, &lex, VK_0 + 2);
+        assert!(consumed && matches!(op, DocOp::Commit { ref text, next: None } if text == "test"));
+
         let mut leading_z = State::new();
         config.english_raw = false;
         config.english_candidates = false;

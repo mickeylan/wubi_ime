@@ -9,7 +9,7 @@ use std::fmt;
 use std::io::{self, Read, Write};
 
 pub const MAGIC: [u8; 2] = *b"WL";
-pub const VERSION: u8 = 3;
+pub const VERSION: u8 = 4;
 /// Largest accepted frame payload, including the four-byte header.
 pub const MAX_FRAME: usize = 64 * 1024;
 /// Largest number of words in either half of one batch query.

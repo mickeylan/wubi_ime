@@ -234,9 +234,11 @@ pub struct Config {
     pub english_case: bool,
     /// 0 Wubi, 1 smart, 2 English.
     pub english_mode: u32,
-    /// Windows 中英文混输策略：原文固定首页首个候选、四码/五码不自动提交、
-    /// 继续输入保留字母。由 Windows TSF 依 `english_enabled` 派生，不写入
-    /// 共享选项表、也不从选项表读取，因此 macOS FFI 与纯五笔保持旧行为。
+    /// Windows 中英文混输策略：似英文单词/缩略语的编码作为原文候选，有中文
+    /// 候选时排在第 2 位、否则首位，重复字母如 `jjjj` 不显示原文；四码/五码
+    /// 不自动提交，继续输入保留字母。由 Windows TSF 依 `english_enabled`
+    /// 派生，不写入共享选项表、也不从选项表读取，因此 macOS FFI 与纯五笔保持
+    /// 旧行为。
     pub english_mixed_raw: bool,
     /// Show a short bilingual definition beside each candidate. Off by
     /// default; no dictionary is opened while it is off.

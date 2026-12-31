@@ -1009,6 +1009,100 @@ mod tests {
     }
 
     #[test]
+    fn mixed_raw_query_keeps_chinese_first_and_hides_repeated_codes() {
+        let temp = TempPaths::new(
+            "mixed-raw",
+            "aawt: [甲, 乙, 丙]\njjjj: [某]\ntest: [试, 验]\n",
+        );
+        let service = Service::with_paths(temp.paths.clone());
+        let mut settings = query_settings(false);
+        settings.max_candidates = 2;
+        let english = QueryEnglish {
+            enabled: true,
+            raw: true,
+            candidates: true,
+            protect: false,
+            learn: false,
+            space: false,
+            customary_case: true,
+            mode: 0,
+            mixed_raw: true,
+            personal: vec!["Test".into()],
+        };
+        assert_eq!(
+            service.handle(Request::QueryConfigure {
+                session: 9,
+                settings,
+                english: Some(english),
+                learning: String::new(),
+            }),
+            Response::QueryConfigured { generation: 1 }
+        );
+        let first = service.handle(Request::QueryRefresh {
+            session: 9,
+            buffer: "aawt".into(),
+            staged_nonempty: false,
+            start: 0,
+            limit: 2,
+        });
+        let Response::QueryPage(first) = first else {
+            panic!("expected query page");
+        };
+        let words: Vec<_> = first
+            .candidates
+            .iter()
+            .map(|candidate| candidate.word.as_str())
+            .collect();
+        assert_eq!(words, ["甲", "aawt"]);
+        assert!(!first.candidates[0].english);
+        assert!(first.candidates[1].english);
+        assert_eq!(first.total, 4);
+        let second = service.handle(Request::QueryRefresh {
+            session: 9,
+            buffer: "aawt".into(),
+            staged_nonempty: false,
+            start: 1,
+            limit: 1,
+        });
+        let Response::QueryPage(second) = second else {
+            panic!("expected query page");
+        };
+        assert_eq!(second.start, 1);
+        assert_eq!(second.candidates.len(), 1);
+        assert_eq!(second.candidates[0].word, "aawt");
+        assert!(second.candidates[0].english);
+        assert!(!second.candidates[0].exact);
+
+        let Response::QueryPage(exact) = service.handle(Request::QueryRefresh {
+            session: 9,
+            buffer: "test".into(),
+            staged_nonempty: false,
+            start: 0,
+            limit: 3,
+        }) else {
+            panic!("expected query page");
+        };
+        let words: Vec<_> = exact.candidates.iter().map(|c| c.word.as_str()).collect();
+        assert_eq!(words, ["试", "Test", "验"]);
+        assert!(exact.candidates[1].english && exact.candidates[1].exact);
+
+        let repeated = service.handle(Request::QueryRefresh {
+            session: 9,
+            buffer: "jjjj".into(),
+            staged_nonempty: false,
+            start: 0,
+            limit: 2,
+        });
+        let Response::QueryPage(repeated) = repeated else {
+            panic!("expected query page");
+        };
+        assert_eq!(repeated.total, 1);
+        assert_eq!(repeated.candidates.len(), 1);
+        assert_eq!(repeated.candidates[0].word, "某");
+        assert!(!repeated.candidates[0].english);
+    }
+
+    #[test]
     fn query_configure_is_lazy_and_pages_match_a_local_session() {
         let temp = TempPaths::new(
             "pages",

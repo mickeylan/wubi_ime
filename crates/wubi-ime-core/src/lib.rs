@@ -347,6 +347,16 @@ fn push_english_entry(
     ));
 }
 
+/// Conservative fallback for input not matched exactly by the English table.
+/// Keep short abbreviations, but filter repeated codes and longer strings
+/// without a vowel unless the English table knows the prefix.
+fn mixed_original_visible(buffer: &str, english_prefix: bool) -> bool {
+    let bytes = buffer.as_bytes();
+    !bytes.is_empty()
+        && !(bytes.len() > 1 && bytes.iter().all(|&byte| byte == bytes[0]))
+        && (bytes.len() <= 4 || english_prefix || bytes.iter().any(|b| b"aeiouy".contains(b)))
+}
+
 /// One pool entry plus the ranking metadata used before the final stable sort.
 struct RankedEntry {
     entry: PoolEntry,
@@ -880,9 +890,12 @@ impl Session {
     }
 
     fn is_mixed_original_at(&self, index: usize) -> bool {
-        index == 0
-            && self.mixed_raw_active()
+        // Only literal input equals the buffer without being an exact
+        // dictionary match: prefix suggestions always extend the buffer.
+        self.mixed_raw_active()
+            && index <= 1
             && self.pool_is_english_at(index)
+            && !self.pool_is_exact_at(index)
             && self.pool_word_at(index) == Some(self.buffer.as_str())
     }
 
@@ -891,18 +904,6 @@ impl Session {
         self.page_start()
             .checked_add(offset)
             .is_some_and(|index| self.is_mixed_original_at(index))
-    }
-
-    fn initial_selection(&self) -> usize {
-        if self.is_mixed_original_at(0) {
-            // Keep Space selecting Chinese if there is a Chinese candidate
-            // on the first page. The literal input stays selectable by number.
-            (1..self.page_size().min(self.candidate_len()))
-                .find(|&index| !self.pool_is_english_at(index))
-                .unwrap_or(0)
-        } else {
-            0
-        }
     }
 
     fn apply_remote_page(&mut self, page: QueryPage) {
@@ -982,7 +983,7 @@ impl Session {
                 if let Some(english) = self.english.as_mut() {
                     english.release_local();
                 }
-                self.selected = self.initial_selection();
+                self.selected = 0;
                 self.sync_visible();
                 return;
             }
@@ -1049,7 +1050,7 @@ impl Session {
         };
         self.add_english_candidates();
         // A new query starts on page one; no candidate is lost to a UI limit.
-        self.selected = self.initial_selection();
+        self.selected = 0;
         self.materialize_visible();
     }
 
@@ -1224,30 +1225,49 @@ impl Session {
         self.pool.insert(at, PoolEntry::english(owned_index, exact));
     }
 
-    fn add_english_candidates(&mut self) {
-        let suggestions = self.collect_english_entries(self.pool.is_empty());
-        let raw_offset = if self.mixed_raw_active() && !self.buffer.is_empty() {
-            // A same-text code-table entry is still a different choice.
-            self.insert_distinct_english_entry(0, self.buffer.clone(), true);
-            1
+    fn mixed_english_slot(
+        &self,
+        entries: &mut std::iter::Peekable<impl Iterator<Item = (String, bool)>>,
+    ) -> Option<(String, bool)> {
+        if !self.mixed_raw_active() {
+            return None;
+        }
+        if entries.peek().is_some_and(|(_, exact)| *exact) {
+            // A dictionary match takes the English slot, not a duplicate
+            // literal candidate. Shift is still available for literal input.
+            entries.next()
+        } else if mixed_original_visible(&self.buffer, entries.peek().is_some()) {
+            Some((self.buffer.clone(), false))
         } else {
-            0
-        };
-        let Some((personal_present, mode, prioritized, entries)) = suggestions else {
-            return;
-        };
+            None
+        }
+    }
+
+    fn add_english_candidates(&mut self) {
+        let (personal_present, mode, prioritized, entries) = self
+            .collect_english_entries(self.pool.is_empty())
+            .unwrap_or_default();
+        let mut entries = entries.into_iter().peekable();
+        let mut front = usize::from(self.mixed_raw_active() && !self.pool.is_empty());
+        if let Some((word, exact)) = self.mixed_english_slot(&mut entries) {
+            // Keep the leading Chinese candidate even in English-first mode.
+            // An English entry is a separate choice from a same-text Wubi entry.
+            self.insert_distinct_english_entry(front, word, exact);
+            front += 1;
+        }
         let mut at = if prioritized && mode == 2 {
-            raw_offset
+            front
         } else if prioritized && (mode == 1 || personal_present) && self.buffer.len() > 2 {
             self.pool
                 .iter()
                 .enumerate()
                 .rev()
                 .find(|(_, entry)| !entry.is_pinyin() && entry.is_exact())
-                .map_or(raw_offset, |(index, _)| index + 1)
+                .map_or(front, |(index, _)| index + 1)
         } else {
             self.pool.len()
-        };
+        }
+        .max(front);
         for entry in entries {
             if self.insert_english_entry(at, entry) {
                 at += 1;
@@ -1644,6 +1664,7 @@ impl Session {
         let size = self.page_size();
         if self.settings.candidate_order == CandidateOrder::WubiFirst
             && size > 1
+            && size <= window
             && wubi.len() >= size
             && wubi.iter().take(size).any(|entry| !entry.is_exact())
         {
@@ -1659,37 +1680,30 @@ impl Session {
             }
         }
         let mut total = seen.len();
-        let mixed_raw = self.mixed_raw_active();
-        if mixed_raw {
+        let (_, _, _, entries) = self.collect_english_entries(seen.is_empty()).unwrap_or_default();
+        let mut entries = entries.into_iter().peekable();
+        let mut seen_english = Vec::new();
+        if let Some((word, exact)) = self.mixed_english_slot(&mut entries) {
             total += 1;
-            if window != 0 {
+            let at = usize::from(!seen.is_empty());
+            seen_english.push(word.clone());
+            if at < window {
                 let index = owned.len() as u32;
-                owned.push(OwnedPoolEntry { word: self.buffer.clone(), initials: String::new() });
-                prefix.insert(0, PoolEntry::english(index, true));
+                owned.push(OwnedPoolEntry { word, initials: String::new() });
+                prefix.insert(at, PoolEntry::english(index, exact));
                 prefix.truncate(window);
             }
         }
-        if let Some((_personal, _mode, _prioritized, entries)) =
-            self.collect_english_entries(seen.is_empty())
-        {
-            let mut seen_english = Vec::new();
-            for (word, exact) in entries {
-                if (mixed_raw && word == self.buffer)
-                    || seen.contains(word.as_str())
-                    || seen_english.iter().any(|seen| seen == &word)
-                {
-                    continue;
-                }
-                seen_english.push(word.clone());
+        for (word, exact) in entries {
+            if seen.contains(word.as_str()) || seen_english.iter().any(|seen| seen == &word) {
+                continue;
+            }
+            seen_english.push(word.clone());
+            total += 1;
+            if prefix.len() < window {
                 let owned_index = owned.len() as u32;
-                owned.push(OwnedPoolEntry {
-                    word,
-                    initials: String::new(),
-                });
-                total += 1;
-                if prefix.len() < window {
-                    prefix.push(PoolEntry::english(owned_index, exact));
-                }
+                owned.push(OwnedPoolEntry { word, initials: String::new() });
+                prefix.push(PoolEntry::english(owned_index, exact));
             }
         }
         (prefix, owned, total)
@@ -3581,7 +3595,7 @@ mod tests {
     }
 
     #[test]
-    fn mixed_raw_keeps_raw_first_and_chinese_order_without_auto_finalize() {
+    fn mixed_raw_keeps_chinese_first_and_places_raw_second_without_auto_finalize() {
         let lex = test_lexicon();
         let config = mixed_raw_config();
         let mut s = Session::new(Settings {
@@ -3597,9 +3611,10 @@ mod tests {
         }
         assert!(s.is_composing());
         assert_eq!(s.buffer(), "aawt");
-        assert_eq!(words(&s), ["aawt", "工作", "工伤", "芸芸众生"]);
+        assert_eq!(words(&s), ["工作", "aawt", "工伤", "芸芸众生"]);
 
-        // The Chinese candidates keep the pure-Wubi order after the raw text.
+        // The leading Chinese candidate stays first; the Chinese candidates
+        // keep the pure-Wubi order around the literal second candidate.
         let mut plain = Session::new(Settings {
             auto_finalize: false,
             ..Settings::default()
@@ -3607,10 +3622,11 @@ mod tests {
         for ch in "aawt".chars() {
             plain.type_letter(ch, &lex);
         }
-        assert_eq!(&words(&s)[1..], words(&plain).as_slice());
-        assert_eq!(s.selected(), 1, "Space still selects the leading Chinese candidate");
-        assert!(s.candidate_is_original(0));
-        assert!(!s.candidate_is_original(1));
+        let chinese: Vec<&str> = words(&s).into_iter().filter(|word| *word != "aawt").collect();
+        assert_eq!(chinese, words(&plain));
+        assert_eq!(s.selected(), 0, "Space selects the leading Chinese candidate");
+        assert!(!s.candidate_is_original(0));
+        assert!(s.candidate_is_original(1));
 
         // More letters extend the raw text instead of clearing or finalizing.
         for ch in "xy".chars() {
@@ -3619,6 +3635,7 @@ mod tests {
         }
         assert_eq!(s.buffer(), "aawtxy");
         assert_eq!(words(&s)[0], "aawtxy");
+        assert!(s.candidate_is_original(0));
         assert_eq!(s.digit(1).commit.as_deref(), Some("aawtxy"));
         assert!(!s.is_composing());
     }
@@ -3642,7 +3659,9 @@ mod tests {
         for ch in "aawt".chars() {
             s.type_letter(ch, &lex);
         }
-        assert_eq!(s.digit(2).commit.as_deref(), Some("工作"));
+        assert!(!s.candidate_is_original(0));
+        assert!(s.candidate_is_original(1));
+        assert_eq!(s.digit(1).commit.as_deref(), Some("工作"));
         assert!(!s.is_composing());
     }
 
@@ -3655,15 +3674,60 @@ mod tests {
         config.english_learn = true;
         for by_digit in [false, true] {
             let mut s = Session::new(Settings::default());
-            s.configure_english(&config, &["GitHub".into()]);
-            for ch in "github".chars() {
+            s.configure_english(&config, &[]);
+            for ch in "aawtxy".chars() {
                 s.type_letter(ch, &lex);
             }
             assert!(s.candidate_is_original(0));
-            assert!(words(&s).contains(&"GitHub"));
             let out = if by_digit { s.digit(1) } else { s.space() };
-            assert_eq!(out.commit.as_deref(), Some("github"));
+            assert_eq!(out.commit.as_deref(), Some("aawtxy"));
             assert_eq!(s.take_english_learning(), None);
+        }
+    }
+
+    #[test]
+    fn mixed_raw_puts_the_exact_english_word_second_instead_of_original() {
+        let lex = Arc::new(Lexicon::from_bytes(build_lexicon(&[
+            ("test", 1, "甲"), ("test", 2, "乙"), ("ai", 1, "丙"), ("ai", 2, "丁"),
+            ("jjjj", 1, "某"),
+        ])).unwrap());
+        let mix = Arc::new(Mix {
+            pinyin: PinyinLexicon::from_words(&[("tai", "台")]),
+            codes: ReverseIndex::new(&lex),
+        });
+        for mode in 0..=2 {
+            let mut config = mixed_raw_config();
+            config.english_case = true;
+            config.english_mode = mode;
+            let personal = ["Test".into(), "AI".into(), "JJJJ".into()];
+            let backend = Arc::new(LocalBackend { lex: Arc::clone(&lex), mix: Some(Arc::clone(&mix)), fail: false });
+            let mut local = Session::new(Settings::default());
+            let mut remote = Session::new(Settings::default());
+            local.set_mix(Some(Arc::clone(&mix)));
+            remote.set_query_backend(Some(backend));
+            local.configure_english(&config, &personal);
+            remote.configure_english(&config, &personal);
+            for (input, chinese, english) in [("test", "甲", "Test"), ("ai", "丙", "AI"), ("jjjj", "某", "JJJJ")] {
+                local.query_build(&lex, input, false);
+                if input == "ai" && mode != 2 {
+                    let mut bounded = Session::new(Settings::default());
+                    bounded.set_mix(Some(Arc::clone(&mix)));
+                    bounded.configure_english(&config, &personal);
+                    assert!(bounded.query_build_window(&lex, input, false, 2));
+                    assert_eq!(bounded.query_total(), local.query_total());
+                    assert_eq!(bounded.query_candidates(0, 2), local.query_candidates(0, 2));
+                }
+                local.escape();
+                for ch in input.chars() {
+                    assert_eq!(local.type_letter(ch, &lex), remote.type_letter(ch, &lex));
+                }
+                assert_same_view(&local, &remote);
+                assert_eq!(&words(&local)[..2], &[chinese, english]);
+                assert_eq!(local.selected(), 0);
+                assert!(!local.candidate_is_original(1));
+                assert_eq!(local.space().commit.as_deref(), Some(chinese));
+                assert_eq!(remote.digit(2).commit.as_deref(), Some(english));
+            }
         }
     }
 
@@ -3720,10 +3784,187 @@ mod tests {
             );
             assert_same_view(&local, &remote);
         }
-        assert_eq!(words(&local)[0], "gongzuo");
+        assert_eq!(words(&local)[0], "工作");
+        assert_eq!(words(&local)[1], "gongzuo");
+        assert!(local.candidate_is_original(1));
+        assert!(remote.candidate_is_original(1));
         assert_eq!(local.buffer(), "gongzuo");
-        assert_eq!(local.digit(1).commit.as_deref(), Some("gongzuo"));
-        assert_eq!(remote.digit(1).commit.as_deref(), Some("gongzuo"));
+        assert_eq!(local.digit(2).commit.as_deref(), Some("gongzuo"));
+        assert_eq!(remote.digit(2).commit.as_deref(), Some("gongzuo"));
+    }
+
+    #[test]
+    fn mixed_raw_hides_repeated_letter_codes_and_keeps_raw_commit() {
+        let lex = Lexicon::from_bytes(build_lexicon(&[
+            ("aawt", 1, "工作"),
+            ("jjjj", 1, "某"),
+        ]))
+        .unwrap();
+        let config = mixed_raw_config();
+        let mut s = Session::new(Settings::default());
+        s.configure_english(&config, &[]);
+        for ch in "jjjj".chars() {
+            assert!(s.type_letter(ch, &lex).consumed);
+        }
+        assert!(s.is_composing());
+        assert_eq!(s.buffer(), "jjjj");
+        assert_eq!(words(&s), ["某"]);
+        assert!(!s.candidate_is_original(0));
+        assert_eq!(s.take_raw().as_deref(), Some("jjjj"));
+
+        // Even with no Chinese candidate the repeated code shows no 原文
+        // candidate, while the literal text remains committable.
+        let no_jjjj = Lexicon::from_bytes(build_lexicon(&[("aawt", 1, "工作")])).unwrap();
+        let mut none = Session::new(Settings::default());
+        none.configure_english(&config, &[]);
+        for ch in "jjjj".chars() {
+            none.type_letter(ch, &no_jjjj);
+        }
+        assert_eq!(none.buffer(), "jjjj");
+        assert!(none.candidates().is_empty());
+        assert_eq!(none.take_raw().as_deref(), Some("jjjj"));
+    }
+
+    #[test]
+    fn mixed_raw_repeated_short_code_hidden_in_window_and_full_query() {
+        let lex = Arc::new(
+            Lexicon::from_bytes(build_lexicon(&[("jj", 1, "甲"), ("jj", 2, "乙")])).unwrap(),
+        );
+        let mix = Arc::new(Mix {
+            pinyin: PinyinLexicon::from_words(&[("ji", "机")]),
+            codes: ReverseIndex::new(&lex),
+        });
+        let settings = Settings { max_candidates: 5, ..Settings::default() };
+        let config = mixed_raw_config();
+        let mut full = Session::new(settings.clone());
+        full.configure_english(&config, &[]);
+        full.set_mix(Some(Arc::clone(&mix)));
+        full.query_build(&lex, "jj", false);
+        let mut partial = Session::new(settings);
+        partial.configure_english(&config, &[]);
+        partial.set_mix(Some(Arc::clone(&mix)));
+        assert!(partial.query_build_window(&lex, "jj", false, 36));
+        assert_eq!(partial.query_total(), full.query_total());
+        assert_eq!(full.query_total(), 2);
+        let compare = 2.min(full.query_total());
+        assert_eq!(
+            partial.query_candidates(0, compare),
+            full.query_candidates(0, compare)
+        );
+        let candidates = full.query_candidates(0, compare);
+        let expected: Vec<&str> = candidates
+            .iter()
+            .map(|candidate| candidate.word.as_str())
+            .collect();
+        assert_eq!(expected, ["甲", "乙"]);
+        assert!(!full.candidate_is_original(0));
+        assert!(!full.candidate_is_original(1));
+        assert!(!partial.candidate_is_original(0));
+
+        let mut narrow = Session::new(Settings { max_candidates: 5, ..Settings::default() });
+        narrow.configure_english(&config, &[]);
+        narrow.set_mix(Some(Arc::clone(&mix)));
+        assert!(narrow.query_build_window(&lex, "jj", false, 1));
+        assert_eq!(narrow.query_total(), 2);
+        assert!(narrow.query_is_partial());
+        assert_eq!(narrow.query_candidates(0, 1), full.query_candidates(0, 1));
+
+        let settings = Settings { max_candidates: 2, ..Settings::default() };
+        let backend = Arc::new(LocalBackend {
+            lex: Arc::clone(&lex),
+            mix: Some(Arc::clone(&mix)),
+            fail: false,
+        });
+        let mut local = Session::new(settings.clone());
+        local.configure_english(&config, &[]);
+        local.set_mix(Some(Arc::clone(&mix)));
+        let mut remote = Session::new(settings);
+        remote.set_query_backend(Some(backend));
+        remote.configure_english(&config, &[]);
+        for ch in "jj".chars() {
+            assert_eq!(local.type_letter(ch, &lex), remote.type_letter(ch, &lex));
+            assert_same_view(&local, &remote);
+        }
+        assert_eq!(words(&local), ["甲", "乙"]);
+        assert_eq!(words(&remote), ["甲", "乙"]);
+        assert!(!local.candidate_is_original(0));
+        assert!(!remote.candidate_is_original(0));
+    }
+
+    #[test]
+    fn mixed_raw_paging_keeps_original_second_and_matches_service() {
+        let lex = Arc::new(
+            Lexicon::from_bytes(build_lexicon(&[
+                ("aawt", 1, "甲"),
+                ("aawt", 2, "乙"),
+                ("aawt", 3, "丙"),
+                ("aawt", 4, "丁"),
+                ("aawt", 5, "戊"),
+            ]))
+            .unwrap(),
+        );
+        let mix = Arc::new(Mix {
+            pinyin: PinyinLexicon::from_words(&[("ni", "你")]),
+            codes: ReverseIndex::new(&lex),
+        });
+        let config = mixed_raw_config();
+        for max_candidates in [1usize, 2] {
+            let settings = Settings {
+                max_candidates,
+                auto_finalize: true,
+                auto_finalize_at_5th_key: true,
+                four_code_policy: FourCodePolicy::Always,
+                ..Settings::default()
+            };
+            let backend = Arc::new(LocalBackend {
+                lex: Arc::clone(&lex),
+                mix: Some(Arc::clone(&mix)),
+                fail: false,
+            });
+            let mut remote = Session::new(settings.clone());
+            remote.set_query_backend(Some(backend));
+            remote.configure_english(&config, &[]);
+            let mut local = Session::new(settings);
+            local.set_mix(Some(Arc::clone(&mix)));
+            local.configure_english(&config, &[]);
+            for ch in "aawt".chars() {
+                assert_eq!(
+                    local.type_letter(ch, &lex),
+                    remote.type_letter(ch, &lex)
+                );
+                assert_same_view(&local, &remote);
+            }
+            assert!(!local.candidate_is_original(0));
+            assert!(!remote.candidate_is_original(0));
+            if max_candidates == 1 {
+                assert_eq!(words(&local), ["甲"]);
+                assert_eq!(local.page(1), remote.page(1));
+                assert_same_view(&local, &remote);
+                assert!(local.candidate_is_original(0));
+                assert!(remote.candidate_is_original(0));
+                assert_eq!(local.space().commit.as_deref(), Some("aawt"));
+                assert_eq!(remote.space().commit.as_deref(), Some("aawt"));
+            } else {
+                assert_eq!(words(&local), ["甲", "aawt"]);
+                assert!(local.candidate_is_original(1));
+                assert!(remote.candidate_is_original(1));
+                for _ in 0..5 {
+                    assert_eq!(local.page(1), remote.page(1));
+                    assert_same_view(&local, &remote);
+                }
+                local.escape();
+                remote.escape();
+                for ch in "aawt".chars() {
+                    assert_eq!(
+                        local.type_letter(ch, &lex),
+                        remote.type_letter(ch, &lex)
+                    );
+                    assert_same_view(&local, &remote);
+                }
+                assert_eq!(local.digit(2).commit.as_deref(), Some("aawt"));
+                assert_eq!(remote.digit(2).commit.as_deref(), Some("aawt"));
+            }
+        }
     }
 
     #[test]
@@ -3937,6 +4178,10 @@ mod tests {
         for offset in 0..local.candidates().len() {
             assert_eq!(local.candidate_group_start(offset), remote.candidate_group_start(offset));
             assert_eq!(
+                local.candidate_is_original(offset),
+                remote.candidate_is_original(offset)
+            );
+            assert_eq!(
                 local.hint(&local.candidates()[offset]),
                 remote.hint(&remote.candidates()[offset])
             );
@@ -4135,7 +4380,8 @@ mod tests {
             english_actual.query_candidates(0, compare),
             english_expected.query_candidates(0, compare)
         );
-        // Literal input also fits in the bounded prefix without changing total.
+        // Literal input also fits in the bounded prefix without changing total:
+        // Chinese stays first and the literal `y` is second.
         let mut mixed_config = config.clone();
         mixed_config.english_mixed_raw = true;
         let mut mixed_expected = Session::new(settings.clone());
@@ -4152,7 +4398,22 @@ mod tests {
             mixed_actual.query_candidates(0, compare),
             mixed_expected.query_candidates(0, compare)
         );
-        assert_eq!(mixed_expected.query_candidates(0, 1)[0].word, "y");
+        let first = mixed_expected.query_candidates(0, 2);
+        assert!(!first[0].pinyin);
+        assert_ne!(first[0].word, "y");
+        assert_eq!(first[1].word, "y");
+        assert!(first[1].english);
+        assert_eq!(mixed_actual.query_candidates(0, 2), first);
+        let mut mixed_narrow = Session::new(settings.clone());
+        mixed_narrow.configure_english(&mixed_config, &[]);
+        mixed_narrow.set_mix(Some(Arc::clone(&mix)));
+        assert!(mixed_narrow.query_build_window(&lex, "y", false, 1));
+        assert_eq!(mixed_narrow.query_total(), mixed_expected.query_total());
+        assert!(mixed_narrow.query_is_partial());
+        assert_eq!(
+            mixed_narrow.query_candidates(0, 1),
+            mixed_expected.query_candidates(0, 1)
+        );
         // Loaded frequency counts require the sort path.
         let mut counted = Session::new(settings.clone());
         counted.configure_english(&config, &[]);
